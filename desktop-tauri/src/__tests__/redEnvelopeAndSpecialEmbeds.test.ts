@@ -137,6 +137,8 @@ describe("Red envelope, CDK & LINUX DO mini-app rendering and click routing", ()
     expect(isCompactForumPanelUrl("https://linux.do/chat")).toBe(false);
     expect(isCompactForumPanelUrl("https://credit.linux.do/redenvelope/123")).toBe(true);
     expect(isCompactForumPanelUrl("https://cdk.linux.do/receive/xyz")).toBe(true);
+    expect(isCompactForumPanelUrl("https://linux.do/apps")).toBe(false);
+    expect(isCompactForumPanelUrl("https://linux.do/apps/?sort=top")).toBe(false);
     expect(isCompactForumPanelUrl("https://linux.do/apps/019a")).toBe(true);
   });
 

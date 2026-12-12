@@ -740,6 +740,57 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
 });
 
 describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmarks, Activity & Drafts dedup", () => {
+  it("preserves the mailbox on composer cancel and ignores a late failed archive after switching folders", async () => {
+    const reads: string[] = [];
+    let writes = 0;
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd !== "site_request") return {};
+      const path = new URL(args.url).pathname;
+      if (path.endsWith("/archive-message.json")) {
+        writes++;
+        await pending;
+        return jsonResponse({ errors: ["归档失败"] }, 422);
+      }
+      if (path.startsWith("/topics/private-messages")) {
+        reads.push(path);
+        const unread = path.includes("-unread/");
+        return jsonResponse({
+          topic_list: { topics: [{ id: unread ? 92 : 91, title: unread ? "未读会话" : "普通会话",
+            posts_count: 1, posters: [{ user_id: 1 }] }] },
+          users: [{ id: 1, username: "alice" }],
+        });
+      }
+      return jsonResponse({ notifications: [], csrf: "fixture" });
+    });
+    const el = mountElement(React.createElement(MessagesView, {
+      isAuthorized: true, isDark: false, currentUser: CURRENT_USER, selectedTopicId: null,
+      onOpenNotificationTopic: vi.fn(), onUnreadCleared: vi.fn(), onOpenAuth: vi.fn(), onOpenChat: vi.fn(),
+    }));
+    await flushPromises();
+    act(() => findButtonByText(el, "私信")!.click());
+    await flushPromises();
+    const button = (name: string) => el.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+    act(() => button("写私信").click());
+    act(() => button("返回私信箱").click());
+    await flushPromises();
+    expect(reads).toEqual(["/topics/private-messages/lucas.json"]);
+    act(() => button("归档私信").click());
+    await flushPromises();
+    expect(button("归档私信").disabled).toBe(true);
+    act(() => button("归档私信").click());
+    expect(writes).toBe(1);
+    act(() => findButtonByText(el, "未读")!.click());
+    await flushPromises();
+    finish();
+    await flushPromises();
+    expect(el.textContent).toContain("未读会话");
+    expect(el.textContent).not.toContain("普通会话");
+    expect(el.textContent).not.toContain("归档失败");
+    expect(writes).toBe(1);
+  });
+
   it("supports PM pagination, PM toolbar/preview/unsaved guard, and filtered notifications pagination in MessagesView", async () => {
     const pmPage0 = Array.from({ length: 25 }, (_, i) => ({
       id: 3000 + i,
@@ -770,6 +821,7 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     }));
 
     const notifUrls: string[] = [];
+    const mailboxReads: string[] = [];
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
       if (cmd !== "site_request") return {};
       const url = String(args?.url || "");
@@ -798,6 +850,17 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
           load_more_notifications:
             "/notifications?before_created_at=2026-11-26T00%3A00%3A00.000000Z&before_id=8054&limit=60&username=lucas",
         });
+      }
+      if (url.includes("/topics/private-messages")) mailboxReads.push(new URL(url).pathname);
+      if (url.includes("private-messages-sent/")) {
+        return jsonResponse({
+          topic_list: { topics: [{ ...pmPage1[0], posters: [{ user_id: 42 }],
+            participants: [{ user_id: 42 }, { user_id: 1 }], unread: 2 }] },
+          users: [{ id: 42, username: "lucas" }, { id: 1, username: "alice", name: "小林" }],
+        });
+      }
+      if (url.includes("private-messages-new/") || url.includes("private-messages-unread/") || url.includes("private-messages-archive/")) {
+        return jsonResponse({ topic_list: { topics: [pmPage1[0]] }, users: [{ id: 1, username: "alice" }] });
       }
       if (url.includes("private-messages/lucas.json?page=1")) {
         return jsonResponse({ topic_list: { topics: pmPage1 }, users: [{ id: 1, username: "alice" }] });
@@ -860,9 +923,28 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     await flushPromises();
     expect(el.textContent).toContain("第二页私信对话");
 
+    expect(mailboxReads).toEqual(Array(2).fill("/topics/private-messages/lucas.json"));
+    expect(el.querySelector('button[aria-label="归档私信"] svg')).toBeTruthy();
+    for (const [name, segment] of [["已发送", "sent"], ["新消息", "new"], ["未读", "unread"], ["已归档", "archive"]]) {
+      const count = mailboxReads.length;
+      const tab = name === "已归档"
+        ? el.querySelector<HTMLButtonElement>('button[aria-label="已归档"]')
+        : findButtonByText(el, name);
+      expect(tab).toBeTruthy();
+      act(() => tab!.click());
+      await flushPromises();
+      expect(mailboxReads.slice(count)).toEqual(["/topics/private-messages-" + segment + "/lucas.json"]);
+      expect(el.textContent).toContain("第二页私信对话");
+      if (segment === "sent") {
+        expect(el.textContent).toContain("小林");
+        expect(el.querySelector('[data-msg-topic-id="3999"] [aria-label="未读"]')).toBeTruthy();
+      }
+    }
+    expect(el.querySelector('button[aria-label="移回收件箱"] svg')).toBeTruthy();
+
     // PM composer toolbar + preview + unsaved guard (`P1-7`)
     act(() => {
-      findButtonByText(el, "写私信")!.click();
+      el.querySelector<HTMLButtonElement>('button[aria-label="写私信"]')!.click();
     });
     expect(el.querySelector('button[title="粗体"]')).toBeTruthy();
     act(() => {
@@ -873,7 +955,7 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     });
     expect(el.innerHTML).toContain("<strong>粗体文字</strong>");
     act(() => {
-      findButtonByText(el, "返回私信箱")!.click();
+      el.querySelector<HTMLButtonElement>('button[aria-label="返回私信箱"]')!.click();
     });
     expect(el.textContent).toContain("放弃未发送的私信？");
   });

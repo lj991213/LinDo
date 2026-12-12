@@ -9,6 +9,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -255,9 +257,13 @@ class TagBrowsingUiTest {
                 }
             }
 
-            // 1. Mobile portrait compact tag button opens panel & closes category bar
+            // Icon-only controls keep the category and tag names in accessibility semantics.
             waitForTag("home_feed_category_filter_btn")
+            savePreview("home-controls")
             edt {
+                onAllNodesWithText("分类").assertCountEquals(0)
+                onNodeWithContentDescription("展开分类筛选").assertIsDisplayed()
+                onNodeWithContentDescription("按标签浏览").assertIsDisplayed()
                 onNodeWithTag("home_feed_category_filter_btn").performClick()
             }
             waitUntil(timeoutMillis = 3_000L) {
@@ -290,11 +296,12 @@ class TagBrowsingUiTest {
                 assertTrue(onAllNodesWithTag("home_tag_filter_panel").fetchSemanticsNodes().isEmpty())
             }
 
-            // 3. Opening category bar closes tag panel cleanly; wide mode displays text label
+            // 3. Opening category bar closes tag panel cleanly; wide mode uses the same accessible icons
             useWide = true
             waitForIdle()
             edt {
-                onNodeWithText("标签").assertIsDisplayed()
+                onAllNodesWithText("标签").assertCountEquals(0)
+                onNodeWithContentDescription("按标签浏览").assertIsDisplayed()
                 onNodeWithTag("home_feed_tag_filter_btn").performClick()
             }
             waitForTag("home_tag_filter_panel")

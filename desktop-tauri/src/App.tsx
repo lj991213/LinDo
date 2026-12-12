@@ -1,5 +1,8 @@
+import { chooseResumeFloor, createTopicPositions } from "./lib/topicResume";
 import { MascotIllustration } from "./components/MascotIllustration";
 import { normalizeThemeStyle, resolveUiVisualMode, UiVisualModeProvider } from "./lib/uiVisualMode";
+import { CommunityPanel } from "./components/CommunityPanel";
+import { recordApp, type CommunityRoute } from "./lib/communityTools";
 import { useDirectChatUnread } from "./lib/chatUnread";
 import { OpenTopicBar } from "./components/OpenTopicBar";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -153,6 +156,7 @@ const DEFAULT_PREFS: UserPreferences = {
   autoOpenFirstTopic: false,
   hideMascot: false,
   expandFloorRepliesByDefault: false,
+  showExactPostTime: false,
   compactAdjacentReplyQuote: true,
   floatingRefreshButton: false,
   floatingRefreshEdge: FLOATING_REFRESH_DEFAULT_EDGE,
@@ -364,9 +368,19 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const rememberOpenFloor = useCallback((id: number, floor: number) => {
-    openFloors.current.set(id, floor);
-  }, []);
+  const positionOwner = isAuthorized && preferences.rememberReadingFloor !== false ? currentUser?.userId ?? 0 : 0;
+  const positions = useMemo(() => createTopicPositions(positionOwner), [positionOwner]);
+  useEffect(() => {
+    window.addEventListener("pagehide", positions.flush);
+    return () => {
+      window.removeEventListener("pagehide", positions.flush);
+      positions.flush();
+    };
+  }, [positions]);
+  const rememberOpenFloor = useCallback((id: number, floor: number, regular: boolean) => {
+    if (preferences.keepOpenTopics) openFloors.current.set(id, floor);
+    if (regular) positions.record(id, floor);
+  }, [positions, preferences.keepOpenTopics]);
   const [activeDetail, setActiveDetail] = useState<TopicDetailModel | null>(null);
   const activeDetailRef = useRef<TopicDetailModel | null>(null);
   activeDetailRef.current = activeDetail;
@@ -537,7 +551,14 @@ export const App: React.FC = () => {
     else resumeTimingsAfterVerify();
   }, [pauseTimings]);
   const homeReady = homeReadyAccount === (currentUser?.username ?? "");
-  const chatUnread = useDirectChatUnread(isAuthorized && homeReady ? currentUser?.userId : undefined, currentUser?.username, pauseTimings || switchingBusy);
+  const communityOwner = isAuthorized ? currentUser?.username ?? "" : "";
+  const [panel, setPanel] = useState<{ owner: string; route: CommunityRoute } | null>(null);
+  const community = !switchingBusy && panel?.owner === communityOwner ? panel.route : null;
+  const setCommunity = useCallback((route: CommunityRoute | null) => {
+    setPanel(route ? { owner: communityOwner, route } : null);
+  }, [communityOwner]);
+  useEffect(() => { setPanel(null); }, [communityOwner, switchingBusy]);
+  const { unread: chatUnread, channels, updates: chatUpdates, chatList } = useDirectChatUnread(isAuthorized && homeReady ? currentUser?.userId : undefined, currentUser?.username, pauseTimings || switchingBusy);
   const [cfAttentionDismissed, setCfAttentionDismissed] = useState(false);
   const [challengeLoopHint, setChallengeLoopHint] = useState<ChallengeLoopHintEvent | null>(null);
   const [lastVerifiedAtMs, setLastVerifiedAtMs] = useState<number | null>(null);
@@ -1059,13 +1080,13 @@ export const App: React.FC = () => {
       homeReaderClosed.current = false;
       verificationBlocked.current.reader = false;
       const seq = ++topicReqSeqRef.current;
-      const savedView = opts?.resumeTab ? tabViews.get(topic.id) : undefined;
+      const savedView = opts?.resumeTab && opts.floor == null && !opts.focusFooter ? tabViews.get(topic.id) : undefined;
       const nextOnlyOp = savedView?.onlyOp ?? opts?.onlyOp ?? false;
       const nextSummary = savedView?.summaryFilter ?? (!nextOnlyOp && Boolean(opts?.summary));
-      const resumeFloor = preferences.keepOpenTopics && !opts?.inPlace && !opts?.filterSwitch && !opts?.forceRefresh
-        ? openFloors.current.get(topic.id) : undefined;
-      const desiredFloor =
-        opts?.floor ?? (opts?.focusFooter ? 1 : (resumeFloor && resumeFloor > 1 ? resumeFloor : null));
+      const remembered = positions.get(topic.id);
+      const desiredFloor = chooseResumeFloor(opts,
+        preferences.keepOpenTopics ? openFloors.current.get(topic.id) : undefined,
+        topic.highestPostNumber && remembered && remembered > topic.highestPostNumber ? undefined : remembered);
       const curDetail = activeDetailRef.current;
       const isInPlace = Boolean(
         opts?.inPlace &&
@@ -1088,9 +1109,11 @@ export const App: React.FC = () => {
         (!opts?.forceRefresh || isFilterSwitch) &&
         !isInPlace &&
         !nextOnlyOp &&
-        !nextSummary &&
-        (!desiredFloor || desiredFloor <= 1);
-      const instantCached = canHitCache ? getCachedTopicDetail(topic.id) : null;
+        !nextSummary;
+      const cached = canHitCache ? getCachedTopicDetail(topic.id) : null;
+      const instantCached = !desiredFloor || desiredFloor <= 1 ||
+        (opts?.resumeTab && opts.floor == null && cached?.posts.some(p => p.postNumber === desiredFloor))
+        ? cached : null;
 
       if (isFilterSwitch) {
         setTargetInlineReply(null);
@@ -1305,7 +1328,7 @@ export const App: React.FC = () => {
       }
     },
     [
-      preferences.keepOpenTopics, tabViews,
+      preferences.keepOpenTopics, tabViews, positions,
       activeDetail?.id,
       activeSummary?.id,
       currentTab,
@@ -1381,13 +1404,13 @@ export const App: React.FC = () => {
       }
       verificationBlocked.current.message = false;
       const seq = ++msgReqSeqRef.current;
-      const savedView = opts?.resumeTab ? tabViews.get(topic.id) : undefined;
+      const savedView = opts?.resumeTab && opts.floor == null && !opts.focusFooter ? tabViews.get(topic.id) : undefined;
       const nextOnlyOp = savedView?.onlyOp ?? opts?.onlyOp ?? false;
       const nextSummary = savedView?.summaryFilter ?? (!nextOnlyOp && Boolean(opts?.summary));
-      const resumeFloor = preferences.keepOpenTopics && !opts?.inPlace && !opts?.filterSwitch && !opts?.forceRefresh
-        ? openFloors.current.get(topic.id) : undefined;
-      const desiredFloor =
-        opts?.floor ?? (opts?.focusFooter ? 1 : (resumeFloor && resumeFloor > 1 ? resumeFloor : null));
+      const remembered = positions.get(topic.id);
+      const desiredFloor = chooseResumeFloor(opts,
+        preferences.keepOpenTopics ? openFloors.current.get(topic.id) : undefined,
+        topic.highestPostNumber && remembered && remembered > topic.highestPostNumber ? undefined : remembered);
       const curMsgDetail = msgDetailRef.current;
       const isInPlace = Boolean(
         opts?.inPlace &&
@@ -1538,7 +1561,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [preferences.keepOpenTopics, tabViews, msgDetail?.id, msgSummary?.id, currentTab, isWideLayout, msgReaderError, msgOnlyOp, msgSummaryFilter, triggerPaneAnim]
+    [preferences.keepOpenTopics, tabViews, positions, msgDetail?.id, msgSummary?.id, currentTab, isWideLayout, msgReaderError, msgOnlyOp, msgSummaryFilter, triggerPaneAnim]
   );
 
   const makeSummaryById = useCallback(
@@ -1770,7 +1793,7 @@ export const App: React.FC = () => {
   const handleReactiveVerifyRef = useRef<() => void>(() => {});
 
   const handleOpenInAppUrl = useCallback(
-    (url: string, opts?: { compact?: boolean }) => {
+    (url: string, opts?: { compact?: boolean; appTitle?: string }) => {
       const trimmed = url.trim();
       const internalTopic = parseInternalTopicLink(trimmed);
       if (internalTopic) {
@@ -1808,6 +1831,11 @@ export const App: React.FC = () => {
           });
         return;
       }
+      if (trimmed === "https://linux.do/my/preferences" && communityOwner) {
+        setCommunity({ page: "profile" });
+        return;
+      }
+      recordApp(communityOwner, trimmed, opts?.appTitle);
       const compact = Boolean(opts?.compact || isCompactForumPanelUrl(trimmed));
       openInAppForumPanel(trimmed, isDark, compact ? { compact: true } : undefined).catch(() => {
         if (/^https?:\/\/connect\.linux\.do(?:[/?#]|$)/i.test(trimmed)) {
@@ -1817,7 +1845,7 @@ export const App: React.FC = () => {
         }
       });
     },
-    [navigateTopicLinkInReader, isDark, isAuthorized, requestGuestLogin]
+    [navigateTopicLinkInReader, isDark, isAuthorized, requestGuestLogin, communityOwner, setCommunity]
   );
 
   const handleDecrementUnread = useCallback(() => {
@@ -2442,7 +2470,7 @@ export const App: React.FC = () => {
       const first = topics.find((t) => !t.pinned) ?? topics[0];
       if (!first) return;
       const timer = setTimeout(() => {
-        if (!homeReaderClosed.current && !homeReaderManuallyCollapsedRef.current) void openTopic(first, { trackVisit: false });
+        if (!homeReaderClosed.current && !homeReaderManuallyCollapsedRef.current) void openTopic(first, { trackVisit: false, resumeTab: true });
       }, 150);
       return () => clearTimeout(timer);
     }
@@ -3339,6 +3367,9 @@ export const App: React.FC = () => {
 
   const renderOpenTopics = (activeId?: number) => preferences.keepOpenTopics && (
     <OpenTopicBar topics={openTopics} activeId={activeId}
+      blocked={Boolean(community || (isWideLayout && readerCollapsed) || composerReq || showGlobalSearch ||
+        lightboxState || showAuthModal || showQrLoginModal || showLogoutConfirm || showSiteBadgesModal ||
+        inspectedUsername || inspectedBadge || guestPrompt || betaModalInfo || update.detailsOpen)}
       onSelect={(topic) => {
         if (currentTab === "MESSAGES" && isWideLayout) void openMessageTopic(topic, { resumeTab: true });
         else void openTopic(topic, { resumeTab: true });
@@ -3795,6 +3826,10 @@ export const App: React.FC = () => {
                     requestGuestLogin(gTitle, gSub);
                   } else if (/^https?:\/\/linux\.do\/badges\/?$/i.test(url.trim())) {
                     setShowSiteBadgesModal(true);
+                  } else if (url === "https://linux.do/apps") {
+                    setCommunity({ page: "apps" });
+                  } else if (url === "https://wiki.linux.do/") {
+                    setCommunity({ page: "wiki" });
                   } else if (url.includes("linux.do")) {
                     handleOpenInAppUrl(url);
                   } else {
@@ -3956,11 +3991,7 @@ export const App: React.FC = () => {
                           MESSAGES_GUEST_LOGIN_PROMPT.subtitle
                         )
                       }
-                      onOpenChat={() => {
-                        openInAppForumPanel("https://linux.do/chat", isDark).catch(() =>
-                          openUrl("https://linux.do/chat")
-                        );
-                      }}
+                      onOpenChat={channel => setCommunity({ page: "chat", channel })}
                       onTriggerVerify={handleReactiveVerify}
                       cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                       lastVerifiedAtMs={lastVerifiedAtMs}
@@ -4123,9 +4154,10 @@ export const App: React.FC = () => {
                   >
                     {renderOpenTopics(activeRightSummary?.id)}
                     <TopicReaderPane
+                      showExactPostTime={preferences.showExactPostTime === true}
                       expandFloorRepliesByDefault={preferences.expandFloorRepliesByDefault === true}
                       compactAdjacentReplyQuote={preferences.compactAdjacentReplyQuote !== false}
-                      onViewportFloor={preferences.keepOpenTopics ? rememberOpenFloor : undefined}
+                      onViewportFloor={preferences.keepOpenTopics || positionOwner ? rememberOpenFloor : undefined}
                       onViewportScroll={preferences.keepOpenTopics ? rememberTabScroll : undefined}
                       resumeScrollTop={viewingMessage ? messageResumeTop : homeResumeTop}
                       pauseLiveUpdates={pauseTimings || Boolean(composerReq || guestPrompt) || showAuthModal || showQrLoginModal || authCompleting || switchingBusy}
@@ -4293,11 +4325,7 @@ export const App: React.FC = () => {
                     MESSAGES_GUEST_LOGIN_PROMPT.subtitle
                   )
                 }
-                onOpenChat={() => {
-                  openInAppForumPanel("https://linux.do/chat", isDark).catch(() =>
-                    openUrl("https://linux.do/chat")
-                  );
-                }}
+                onOpenChat={channel => setCommunity({ page: "chat", channel })}
                 onTriggerVerify={handleReactiveVerify}
                 cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                 lastVerifiedAtMs={lastVerifiedAtMs}
@@ -4360,9 +4388,10 @@ export const App: React.FC = () => {
               >
                 {renderOpenTopics(activeSummary.id)}
                 <TopicReaderPane
+                  showExactPostTime={preferences.showExactPostTime === true}
                   expandFloorRepliesByDefault={preferences.expandFloorRepliesByDefault === true}
                   compactAdjacentReplyQuote={preferences.compactAdjacentReplyQuote !== false}
-                  onViewportFloor={preferences.keepOpenTopics ? rememberOpenFloor : undefined}
+                  onViewportFloor={preferences.keepOpenTopics || positionOwner ? rememberOpenFloor : undefined}
                   onViewportScroll={preferences.keepOpenTopics ? rememberTabScroll : undefined}
                   resumeScrollTop={homeResumeTop}
                   pauseLiveUpdates={pauseTimings || Boolean(composerReq || guestPrompt) || showAuthModal || showQrLoginModal || authCompleting || switchingBusy}
@@ -4615,6 +4644,17 @@ export const App: React.FC = () => {
       )}
 
       {/* 游客受限操作引导弹窗 */}
+      {community && !switchingBusy && (
+        <CommunityPanel key={communityOwner} route={community} username={communityOwner}
+          channels={channels} updates={chatUpdates} chatList={chatList} onClose={() => setCommunity(null)}
+          onSaved={profile => setCurrentUser(user => user?.username === communityOwner && user
+            ? { ...user, displayName: profile.displayName, userTitle: profile.title } : user)}
+          onWeb={url => {
+            recordApp(communityOwner, url);
+            openInAppForumPanel(url, isDark, url !== "https://linux.do/apps" && isCompactForumPanelUrl(url) ? { compact: true } : undefined)
+              .catch(() => openUrl(url));
+          }} />
+      )}
       {guestPrompt && (
         <GuestLoginGuideModal
           title={guestPrompt.title}

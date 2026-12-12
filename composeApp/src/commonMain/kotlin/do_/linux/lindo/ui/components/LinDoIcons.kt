@@ -172,6 +172,26 @@ object LinDoIcons {
         }
     }
 
+    val Archive: ImageVector by lazy {
+        lucideIcon("Archive") {
+            strokePath {
+                moveTo(3f, 4f)
+                horizontalLineTo(21f)
+                verticalLineTo(8f)
+                horizontalLineTo(3f)
+                close()
+                moveTo(5f, 8f)
+                verticalLineTo(19f)
+                curveTo(5f, 20.1f, 5.9f, 21f, 7f, 21f)
+                horizontalLineTo(17f)
+                curveTo(18.1f, 21f, 19f, 20.1f, 19f, 19f)
+                verticalLineTo(8f)
+                moveTo(10f, 12f)
+                horizontalLineTo(14f)
+            }
+        }
+    }
+
     val Inbox: ImageVector by lazy {
         lucideIcon("Inbox") {
             strokePath(1.8f) {

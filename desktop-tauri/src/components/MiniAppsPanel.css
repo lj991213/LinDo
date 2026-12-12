@@ -1,0 +1,59 @@
+/* Share the chat header, search and tab sizing, including lightweight mode. */
+@media (min-width: 481px) {
+  .lindo-chat.mini-apps { width: min(540px, 94vw); height: min(760px, 90dvh); }
+}
+.mini-apps .chat-search { flex: none; }
+.mini-apps .chat-channels { padding: 0 12px 16px; }
+.mini-apps h3 { color: var(--ink-secondary); font-size: .92em; font-weight: 600; padding: 18px 6px 7px; }
+.mini-apps .mini-row {
+  display: flex; align-items: center; position: relative;
+  border-radius: var(--chat-corner);
+}
+.mini-row::after {
+  content: ""; position: absolute; left: 56px; right: 6px; bottom: 0; height: 1px;
+  background: var(--hairline-soft, var(--hairline)); pointer-events: none;
+}
+.mini-apps .mini-row:hover { background: var(--hover-overlay); }
+.mini-apps button.mini-open {
+  flex: 1; min-width: 0; padding: var(--chat-row) 6px; gap: 12px;
+  justify-content: flex-start; text-align: left; font-size: 1.03em;
+}
+.mini-apps .mini-row button.mini-open:enabled:hover { background: transparent; }
+.mini-apps button.mini-catalog {
+  width: 100%; padding: 16px 8px 16px 6px; font-size: 1.12em; margin-top: 4px;
+  box-shadow: 0 1px 0 var(--hairline);
+}
+.mini-mark {
+  width: 38px; height: 38px; display: grid; place-items: center; flex-shrink: 0;
+  font-weight: 650; border-radius: var(--chat-corner); color: var(--mark-tint, var(--active-chip-text));
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+.guide .mini-mark { width: 34px; height: 34px; margin-right: 4px; }
+.mini-catalog .mini-mark { width: 46px; height: 46px; background: var(--active-chip-bg); }
+.mini-apps.lite .mini-mark { border-radius: 5px; color: var(--ink-secondary); background: var(--subtle-surface); }
+.mini-caption { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.mini-caption strong { color: var(--ink-primary); font-weight: 550; }
+.mini-catalog strong { font-weight: 650; }
+.mini-caption small { color: var(--ink-secondary); font-size: .87em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini-apps .mini-row .icon { width: 38px; min-height: 38px; color: var(--ink-tertiary); }
+.mini-apps .mini-row [aria-pressed=true], .mini-apps .chat-empty button, .mini-apps .chat-top button:first-of-type {
+  color: var(--active-chip-text);
+}
+.lindo-chat.mini-editor[open] {
+  height: fit-content; width: min(396px, 92vw); max-height: 90dvh; overflow: auto; padding: 22px;
+  border-radius: 20px; border: 1px solid var(--hairline); gap: 15px;
+}
+.lindo-chat.mini-editor.lite { border-radius: 10px; }
+.mini-editor form, .mini-editor label { display: grid; gap: 15px; min-width: 0; }
+.mini-editor label { gap: 6px; font-size: .96em; color: var(--ink-secondary); }
+.mini-editor input {
+  color: var(--ink-primary); background: var(--subtle-surface); border-radius: var(--chat-corner);
+  padding: 10px 12px; font-size: 1.05em; min-width: 0;
+}
+.mini-editor p { color: var(--ink-secondary); overflow-wrap: anywhere; line-height: 1.6; }
+.mini-editor h2 { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.mini-editor .danger { color: var(--danger, #ce4848); }
+.mini-editor .mini-actions { display: flex; justify-content: flex-end; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.mini-actions button { width: max-content; white-space: nowrap; }
+.mini-editor form button.danger { margin-right: auto; }
+.mini-editor button.mini-submit { background: var(--active-chip-bg); color: var(--active-chip-text); font-weight: 600; }

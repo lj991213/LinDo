@@ -344,6 +344,8 @@ object DiscourseAstParser {
             )
         }
 
+        // Only individual tools belong in the compact sheet. The catalog needs a full page.
+        if (host == "linux.do" && (lowerPath == "/apps" || lowerPath == "/apps/")) return null
         val isForumAppHost = host == "linux.do" || host == "mapp.linux.do" || host == "app.linux.do"
         val isMiniAppPath = forumMiniAppPathRegex.containsMatchIn(lowerPath)
         val isNonAppAsset = forumNonAppAssetPathRegex.containsMatchIn(lowerPath)

@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isImeComposingEvent } from "../lib/imeGuard";
 import type { TopicSummary } from "../lib/types";
 import { LinDoIcons } from "./LinDoIcons";
 
-export function OpenTopicBar({ topics, activeId, onSelect, onRemove }: {
+export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = false }: {
+  blocked?: boolean;
   topics: TopicSummary[];
   activeId?: number;
   onSelect: (topic: TopicSummary) => void;
@@ -67,6 +69,30 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove }: {
     return () => view.removeEventListener("wheel", wheel);
   }, [overflow, hasTopics]);
 
+  const mac = document.documentElement.dataset.platform === "macos";
+  useLayoutEffect(() => {
+    if (!activeInBar || activeId === undefined) return;
+    const close = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const key = e instanceof KeyboardEvent ? e : null;
+      if (key && (key.key.toLowerCase() !== "w" || key.shiftKey || key.altKey ||
+          (mac ? !key.metaKey || key.ctrlKey : !key.ctrlKey || key.metaKey))) return;
+      e.preventDefault();
+      const editable = 'input,textarea,select,[contenteditable="true"],[role="textbox"]';
+      if (blocked || (key && (key.repeat || isImeComposingEvent(key))) ||
+          (e.target instanceof Element && e.target.closest(editable)) ||
+          document.activeElement?.closest(editable) ||
+          document.querySelector('dialog[open],[aria-modal="true"]')) return;
+      onRemove(activeId);
+    };
+    window.addEventListener("keydown", close);
+    window.addEventListener("lindo:close-tab", close);
+    return () => {
+      window.removeEventListener("keydown", close);
+      window.removeEventListener("lindo:close-tab", close);
+    };
+  }, [activeId, activeInBar, onRemove, blocked, mac]);
+
   const page = (direction: number) => {
     const view = viewport.current;
     if (view) view.scrollBy({ left: direction * view.clientWidth * 0.8, behavior: "auto" });
@@ -80,7 +106,8 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove }: {
           return <div key={topic.id} ref={active ? selected : undefined} data-active={active} className="lindo-topic-tab lindo-glass-pill">
             <button type="button" aria-current={active ? "page" : undefined} title={topic.title}
               className="lindo-tab-title" onClick={() => { if (!active) onSelect(topic); }}>{topic.title}</button>
-            <button type="button" aria-label={`关闭帖子：${topic.title}`} title="关闭帖子" className="lindo-tab-close"
+            <button type="button" aria-label={`关闭帖子：${topic.title}`} title={active ? `关闭帖子（${mac ? "⌘W" : "Ctrl+W"}）` : "关闭帖子"} className="lindo-tab-close"
+              aria-keyshortcuts={active ? (mac ? "Meta+W" : "Control+W") : undefined}
               onClick={() => onRemove(topic.id)}><LinDoIcons.Close size={15} /></button>
           </div>;
         })}

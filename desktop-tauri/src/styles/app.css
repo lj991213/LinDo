@@ -1103,6 +1103,16 @@ html:not(.dark) .lindo-cooked img.lindo-img-loading {
   animation: none;
 }
 
+.lindo-retry-image {
+  display: block;
+  margin: 6px auto;
+  padding: 6px 14px;
+  color: var(--ink-primary);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--card-surface);
+  cursor: pointer;
+}
 .lindo-cooked img[data-lindo-icon-error="1"] {
   display: none !important;
 }

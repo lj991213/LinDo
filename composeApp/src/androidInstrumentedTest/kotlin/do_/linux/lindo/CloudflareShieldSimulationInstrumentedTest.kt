@@ -279,6 +279,194 @@ class CloudflareShieldSimulationInstrumentedTest {
         return resRef.get()
     }
 
+    // A non-interactive local layout, including a fixed, centered image grid.
+    // No third-party challenge or live login is requested by these tests.
+    private fun loginPageFixture(delayMs: Long = 0, release: CountDownLatch? = null): java.util.concurrent.atomic.AtomicInteger {
+        val loads = java.util.concurrent.atomic.AtomicInteger()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            when {
+                req.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    loads.incrementAndGet()
+                    release?.await(10, TimeUnit.SECONDS)
+                    if (delayMs > 0) Thread.sleep(delayMs)
+                    htmlResp(200, "OK", """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+                        <style>body{overflow:hidden;margin:0}main{width:360px;height:660px;position:fixed;left:50%;top:50%;
+                        transform:translate(-50%,-50%);background:#ddd;color:#222}div{height:565px;background:#678}input{height:24px}</style>
+                        <main id="panel"><b>示例图片说明</b><div></div><input placeholder="示例"><button>确认</button></main>""")
+                }
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", """{"users":[],"topic_list":{"topics":[]}}""")
+            }
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { UserApiKeyAuthManager.logout() }
+        composeRule.waitUntil(8_000) { composeRule.onAllNodesWithText("使用 Linuxdo 登录").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText("使用 Linuxdo 登录").performClick()
+        return loads
+    }
+
+    private fun loginViewMetric(script: String): String {
+        val result = java.util.concurrent.atomic.AtomicReference("")
+        val latch = CountDownLatch(1)
+        scenario!!.onActivity { activity ->
+            (activity.window.decorView as android.view.ViewGroup).descendants.filterIsInstance<WebView>()
+                .firstOrNull { it.url?.endsWith("/login") == true }?.evaluateJavascript(script) {
+                    result.set(it.orEmpty()); latch.countDown()
+                } ?: latch.countDown()
+        }
+        latch.await(1, TimeUnit.SECONDS)
+        return result.get()
+    }
+
+    @Test fun p1LoginViewportFitsFixedPanelWithoutAnotherNavigation() {
+        val loads = loginPageFixture()
+        val fits = """(()=>{let b=document.getElementById('panel')?.getBoundingClientRect();
+            return b?[b.top,b.bottom,b.left,b.right,innerWidth,innerHeight,b.top>=0&&b.bottom<=innerHeight&&b.left>=0&&b.right<=innerWidth]:null})()"""
+        composeRule.waitUntil(10_000) { loginViewMetric(fits).startsWith("[") }
+        val before = loginViewMetric(fits)
+        Log.i("P1Fixture","LD003 before=$before")
+        if (!before.endsWith("true]")) {
+            composeRule.onNodeWithTag("login_fit_viewport").performClick()
+            composeRule.waitUntil(4_000) { loginViewMetric(fits).endsWith("true]") }
+        }
+        Log.i("P1Fixture","LD003 after=" + loginViewMetric(fits))
+        assertEquals(1, loads.get())
+    }
+
+    @Test fun p1LoginKeyboardAndFitKeepSamePage() {
+        val loads = loginPageFixture()
+        composeRule.waitUntil(8_000) { loginViewMetric("!!document.querySelector('input')") == "true" }
+        scenario!!.onActivity { activity ->
+            val loginView = (activity.window.decorView as android.view.ViewGroup).descendants
+                .filterIsInstance<WebView>().first { it.url?.endsWith("/login") == true }
+            loginView.requestFocus()
+            loginView.evaluateJavascript("document.querySelector('input').focus()") {
+                activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                    ?.showSoftInput(loginView, 0)
+            }
+        }
+        val hide = VerificationModalTestTags.HIDE_KEYBOARD_BUTTON
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag(hide).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag(hide).performClick()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("login_fit_viewport").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("login_fit_viewport").performClick()
+        composeRule.waitUntil(4_000) { loginViewMetric("innerHeight >= 660 && innerWidth >= 360") == "true" }
+        composeRule.onNodeWithTag("login_fit_viewport").performClick()
+        composeRule.waitUntil(4_000) { loginViewMetric("innerHeight < 660") == "true" }
+        assertEquals(1, loads.get())
+    }
+
+    @Test fun p1SlowPageProvidesChoiceWithoutReloading() {
+        val release = CountDownLatch(1)
+        val loads = loginPageFixture(release = release)
+        try {
+            composeRule.waitUntil(4_000) { loads.get() > 0 }
+            composeRule.mainClock.advanceTimeBy(4_500)
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText("正在加载登录页", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+        } finally {
+            release.countDown()
+        }
+        composeRule.waitUntil(7_000) { loginViewMetric("!!document.getElementById('panel')") == "true" }
+        composeRule.waitUntil(3_000) {
+            composeRule.onAllNodesWithText("正在加载登录页", substring = true).fetchSemanticsNodes().isEmpty()
+        }
+        assertEquals(1, loads.get())
+    }
+
+    @Test fun p1SlowLoginStaysInteractiveAndReportsPhases() {
+        val start = android.os.SystemClock.elapsedRealtime()
+        val loads = loginPageFixture(2_400)
+        val opened = android.os.SystemClock.elapsedRealtime()
+        composeRule.waitUntil(10_000) { loginViewMetric("!!document.getElementById('panel')") == "true" }
+        val ready = android.os.SystemClock.elapsedRealtime()
+        loginViewMetric("""history.replaceState({}, "", "/");document.cookie="_t=sim_login; Path=/; Secure";
+            const node=document.createElement('script');node.type='application/json';node.id='data-preloaded';
+            node.textContent='{"currentUser":{"id":81,"username":"window_user"}}';document.body.appendChild(node);true""")
+        composeRule.waitUntil(10_000) { UserApiKeyAuthManager.currentUser?.username == "window_user" }
+        val done = android.os.SystemClock.elapsedRealtime()
+        Log.i("P1Fixture","LD005 launchMs=" + (opened-start) + " pageMs=" + (ready-opened) + " sessionMs=" + (done-ready))
+        assertEquals(1, loads.get())
+        val lines = LinDoDiagnosticLogger.snapshotEntries().filter { it.tag=="WebLogin" }.map { it.summary }
+        assertTrue("Need page and session phases, no tokens", lines.any { "pageReadyMs=" in it && "sessionReadyMs=" in it } &&
+            lines.none { "sim_login" in it })
+    }
+
+    @Test fun p1BrowserHandoffLeavesAlternativeLoginAvailable() = checkBrowserFallback(launchFails = false)
+    @Test fun p1MissingBrowserLeavesAlternativeLoginAvailable() = checkBrowserFallback(launchFails = true)
+
+    private fun checkBrowserFallback(launchFails: Boolean) {
+        seedLoggedInPrefsAndCookies()
+        val opens = java.util.concurrent.atomic.AtomicInteger()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { _, req ->
+            if (req.isForMainFrame) bridgeBootstrap200Resp() else jsonResp(200, "OK", "{}")
+        }
+        launchAndWaitReady()
+        // A missing browser and an accepted Intent with no callback are different failures.
+        scenario!!.onActivity {
+            UserApiKeyAuthManager.openAuthTabLauncher = {
+                opens.incrementAndGet()
+                if (launchFails) throw android.content.ActivityNotFoundException()
+            }
+        }
+        composeRule.onNodeWithText("我的").performTouchInput { click() }
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("账号管理"))
+        composeRule.onNodeWithText("账号管理").performClick()
+        composeRule.onNodeWithText("添加账号").performClick()
+        composeRule.onNodeWithText("浏览器授权").performClick()
+        composeRule.waitUntil(10_000) { opens.get() == 1 }
+        assertEquals("jedilus", UserApiKeyAuthManager.currentUser?.username)
+        assertFalse(SavedAccounts.adding)
+        composeRule.waitUntil(3_000) {
+            composeRule.onAllNodesWithText("使用 Linuxdo 登录").fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText("系统浏览器", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, opens.get())
+        assertEquals(!launchFails, UserApiKeyAuthManager.pendingAuthorizationCreatedAt() > 0L)
+        composeRule.onNodeWithText("使用 Linuxdo 登录").performClick()
+        composeRule.waitUntil(8_000) { UserApiKeyAuthManager.pendingAuthorizationCreatedAt() == 0L }
+        assertNull(UserApiKeyAuthManager.exportPendingPrivateKeyBase64())
+    }
+
+    @Test fun p1RefreshFailureVisibleWhileReadingBelowFirstScreen() {
+        seedLoggedInPrefsAndCookies()
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        val rows = (1..25).joinToString(",") { """{"id":$it,"title":"测试帖子第${it}条","posts_count":2,"posters":[]}""" }
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { _, req ->
+            when {
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                req.url.path == "/latest.json" && count.incrementAndGet()==1 ->
+                    jsonResp(200, "OK", """{"users":[],"topic_list":{"topics":[$rows]}}""")
+                req.url.path == "/latest.json" -> jsonResp(502, "Bad Gateway", "{}")
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        composeRule.waitUntil(9_000) { composeRule.onAllNodesWithText("测试帖子第1条", substring=true).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("测试帖子第19条", substring=true))
+        repeat(3) {
+            scenario!!.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            scenario!!.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            composeRule.waitForIdle()
+        }
+        val previous = count.get()
+        composeRule.onNodeWithTag("home_feed_refresh_btn").performClick()
+        composeRule.waitUntil(6_000) { count.get() > previous }
+        composeRule.waitUntil(6_000) { composeRule.onAllNodesWithText("刷新失败",substring=true).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(composeRule.onAllNodesWithText("测试帖子第19条",substring=true).fetchSemanticsNodes().isNotEmpty())
+        composeRule.mainClock.advanceTimeBy(3_500)
+        val notice = "刷新失败，已保留原列表"
+        composeRule.waitUntil(4_000) { composeRule.onAllNodesWithText(notice).fetchSemanticsNodes().isEmpty() }
+        // Old errors must not reappear on every later scroll without a new refresh.
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("测试帖子第1条", substring=true))
+        composeRule.waitForIdle()
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("测试帖子第19条", substring=true))
+        composeRule.waitForIdle()
+        assertTrue("Scrolling replayed the failure", composeRule.onAllNodesWithText(notice).fetchSemanticsNodes().isEmpty())
+    }
+
     @Test
     fun connectOpensOfficialWebPageAndClosesBackToEachEntry() {
         val documents = CopyOnWriteArrayList<Pair<MainActivity.WebViewHostRole, String>>()

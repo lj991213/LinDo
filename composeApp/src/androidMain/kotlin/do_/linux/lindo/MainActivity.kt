@@ -114,6 +114,7 @@ import do_.linux.lindo.ui.BackNavigationBridge
 import do_.linux.lindo.ui.LinDoReadRegressionPreview
 import do_.linux.lindo.ui.LinDoApp
 import do_.linux.lindo.ui.RecentSearches
+import do_.linux.lindo.ui.AppLibrary
 import do_.linux.lindo.ui.CommunityCustomization
 import do_.linux.lindo.ui.CustomizationPreferences
 import do_.linux.lindo.ui.DiscoverSection
@@ -268,6 +269,7 @@ internal fun persistAndroidCommunityCustomization(
         .putString("ui_discover_section_order", DiscoverSection.serialize(custom.discoverSectionOrder))
         .putBoolean("ui_hide_mascot", custom.hideMascot)
         .putBoolean("ui_expand_floor_replies_by_default", custom.expandFloorRepliesByDefault)
+        .putBoolean("ui_show_exact_post_time", custom.showExactPostTime)
         .putBoolean("ui_compact_adjacent_reply_quote", custom.compactAdjacentReplyQuote)
         .putBoolean("ui_floating_refresh_button", custom.floatingRefreshButton)
         .putBoolean("ui_floating_refresh_on_right", custom.floatingRefreshOnRight)
@@ -288,6 +290,7 @@ internal fun restoreAndroidCommunityCustomization(prefs: SharedPreferences) {
         floatingRefreshOnRight = prefs.getBoolean("ui_floating_refresh_on_right", true),
         floatingRefreshYRatio = prefs.getFloat("ui_floating_refresh_y_ratio", do_.linux.lindo.ui.FLOATING_REFRESH_DEFAULT_Y_RATIO),
         expandFloorRepliesByDefault = prefs.getBoolean("ui_expand_floor_replies_by_default", false),
+        showExactPostTime = prefs.getBoolean("ui_show_exact_post_time", false),
         compactAdjacentReplyQuote = prefs.getBoolean("ui_compact_adjacent_reply_quote", true)
     )
 }
@@ -1903,6 +1906,8 @@ class MainActivity : ComponentActivity() {
                     .apply()
             }
         }
+        AppLibrary.read = { owner -> prefs.getString("lindo.apps.$owner", null) }
+        AppLibrary.write = { owner, data -> prefs.edit().putString("lindo.apps.$owner", data).apply() }
         CommunityCustomization.onPersist = { custom ->
             persistAndroidCommunityCustomization(prefs, custom)
         }
@@ -3937,18 +3942,23 @@ class MainActivity : ComponentActivity() {
                         isSameOrigin = new URL(targetUrl, window.location.origin).origin === window.location.origin;
                     } catch (_) {}
                     const maxAttempts = skipRetry ? 1 : 2;
+                    // Preserve the original 8.5 s first attempt. A retry shares the 12.5 s
+                    // native deadline, including backoff, with headroom for serialization.
+                    const deadline = performance.now() + 12000;
                     const cacheMode = forceCache ? 'force-cache' : 'default';
                     let resp = null;
                     let ct = 'image/png';
                     let buf = null;
                     for (let attempt = 0; attempt < maxAttempts; attempt++) {
                         if (cancelled) return;
+                        const remaining = deadline - performance.now();
+                        if (remaining <= 0) break;
                         const attemptCtrl = new AbortController();
                         activeCtrl = attemptCtrl;
                         // 超时覆盖 headers + arrayBuffer() 全过程，防止慢图卡死在响应体流式读取阶段并长期占死 Chromium 同源连接
                         const attemptTimer = setTimeout(() => {
                             try { attemptCtrl.abort(); } catch (_) {}
-                        }, 8500);
+                        }, Math.min(8500, remaining));
                         try {
                             const credMode = isSameOrigin ? 'same-origin' : 'omit';
                             const binOpts = {
@@ -3963,11 +3973,17 @@ class MainActivity : ComponentActivity() {
                             }
                             resp = await fetch(targetUrl, binOpts);
                             if (!resp) continue;
+                            if (resp.headers?.get('cf-mitigated') === 'challenge') {
+                                reportBin(resp.ok ? 415 : resp.status, '', '');
+                                return;
+                            }
                             if (!resp.ok) {
-                                if (resp.status !== 502 && resp.status !== 503 && resp.status !== 504) {
+                                if (resp.headers?.get('Retry-After') || resp.headers?.get('Content-Type')?.toLowerCase().includes('text/html') ||
+                                    ![502, 503, 504].includes(resp.status) || attempt + 1 >= maxAttempts) {
                                     reportBin(resp.status, '', '');
                                     return;
                                 }
+                                await new Promise(r => setTimeout(r, 200));
                                 continue;
                             }
                             ct = (resp.headers.get('Content-Type') || 'image/png').toLowerCase();
@@ -4138,6 +4154,8 @@ class MainActivity : ComponentActivity() {
         } else if (status == 429) {
             do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.onTrue429()
         }
+        // A rejected payload is not a connectivity failure. Do not redownload it on restore.
+        if (status == -2) return UserApiKeyAuthManager.BinaryHttpPayload(413, contentType, ByteArray(0))
         if (status <= 0) return null
         if (status !in 200..299) {
             return UserApiKeyAuthManager.BinaryHttpPayload(status, contentType, ByteArray(0))
@@ -5329,6 +5347,8 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.onPersistUiPrefs = null
             UserApiKeyAuthManager.onPersistThemeAndDensity = null
             RecentSearches.onPersist = null
+            AppLibrary.read = null
+            AppLibrary.write = null
             CommunityCustomization.onPersist = null
             UserApiKeyAuthManager.onPersistHomeSearchExpanded = null
             UserApiKeyAuthManager.onPersistSplitFraction = null
@@ -5751,6 +5771,10 @@ internal fun AndroidWebLoginModal(
     var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
     var completed by remember(initialUrl) { mutableStateOf(false) }
     var dismissed by remember(initialUrl) { mutableStateOf(false) }
+    var fitLoginPage by remember(initialUrl) { mutableStateOf(false) }
+    var loginPageSlow by remember(initialUrl) { mutableStateOf(false) }
+    // Monotonic durations only. Never include the login URL, account, OTP or cookie.
+    val loginPageReadyMs = remember(initialUrl) { java.util.concurrent.atomic.AtomicLong(-1L) }
     var loginRetry by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
     var canRetryLookup by remember(initialUrl) { mutableStateOf(false) }
     var loginHint by remember(initialUrl) { mutableStateOf<String?>(null) }
@@ -5864,7 +5888,9 @@ internal fun AndroidWebLoginModal(
         completed = true
         cookieManager.flush()
         CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies)
-        LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "Session authenticated via in-app WebView")
+        val sessionReadyMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
+        LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin",
+            "Session authenticated via in-app WebView (pageReadyMs=${loginPageReadyMs.get()}, sessionReadyMs=$sessionReadyMs)")
         UserApiKeyAuthManager.onSessionAuthenticated(
             profile = AuthenticatedUserProfile(
                 userId = userId,
@@ -6056,6 +6082,14 @@ internal fun AndroidWebLoginModal(
         }
     }
 
+    LaunchedEffect(login, isLoading, loadTrigger) {
+        loginPageSlow = false
+        if (login && isLoading) {
+            delay(4_000)
+            loginPageSlow = true
+        }
+    }
+
     LaunchedEffect(verifying, attempt) {
         if (verifying) {
             delay(VERIFICATION_HELP_DELAY_MS)
@@ -6209,12 +6243,25 @@ internal fun AndroidWebLoginModal(
                     )
                 }
             }
+        } else if (login) {
+            {
+                androidx.compose.material3.TextButton(
+                    onClick = { fitLoginPage = !fitLoginPage },
+                    modifier = Modifier.heightIn(min = 40.dp).testTag("login_fit_viewport"),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    androidx.compose.material3.Text(if (fitLoginPage) "还原大小" else "适应屏幕",
+                        fontSize = 12.5.sp, color = palette.activeChipText, maxLines = 1)
+                }
+            }
         } else null,
         headerExtraContent = {
             if (verifying && do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopHintVisible) {
                 do_.linux.lindo.ui.ChallengeLoopGuidanceNotice(compact = true)
             }
-            loginHint?.let { hint ->
+            val loadingHint = if (loginPageSlow && isLoading && pageError == null && !imeVisible && !fitLoginPage)
+                "正在加载登录页。也可以返回选择扫码登录。" else null
+            (loginHint ?: loadingHint)?.let { hint ->
                 WebModalInlineBanner(
                     message = hint,
                     actionLabel = if (canRetryLookup) "重新确认登录" else null,
@@ -6533,10 +6580,13 @@ internal fun AndroidWebLoginModal(
                                         reportPageState("challenge", v)
                                     }
                                 } else if (login) {
+                                    val pageMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
+                                    loginPageReadyMs.compareAndSet(-1L, pageMs)
+                                    if (host == "linux.do") probeEvents.trySend(pageMs)
                                     LinDoDiagnosticLogger.info(
                                         DiagnosticCategory.AUTH,
                                         "WebLogin",
-                                        "Login page finished (host=$host, viewportPx=${v.width}x${v.height}, imeVisible=$imeVisibleLatest)"
+                                        "Login page finished (pageReadyMs=$pageMs, host=$host, viewportPx=${v.width}x${v.height}, imeVisible=$imeVisibleLatest)"
                                     )
                                 }
                             }
@@ -6548,6 +6598,7 @@ internal fun AndroidWebLoginModal(
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
                                         host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault(host)
+                                        if (login && host == "linux.do") probeEvents.trySend(0L)
                                     }
                                 }
                             }
@@ -6847,6 +6898,7 @@ internal fun AndroidWebLoginModal(
                     }
                 },
                 update = { hostContainer ->
+                    hostContainer.fitLoginPage = login && fitLoginPage
                     hostContainer.syncIfNeeded(
                         backgroundArgb = surfaceColorArgb,
                         darkeningEnabled = isDark && !verifying,
@@ -6992,7 +7044,11 @@ internal fun AndroidWebLoginModal(
 
             val loginProbe = asset("visible-login-session.js")
             fun probeScript() = "($loginProbe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ", $forumDocument)"
+            // Navigation may expose a preloaded user before the next regular session poll.
+            // Read that document immediately without advancing the network lookup schedule.
+            val documentOnly = "($loginProbe)(null, $forumDocument, true)"
             var script = probeScript()
+            var nextRegularCheck = 0L
             var handledRetry = loginRetry
             var identityReadySince = 0L
             while (!completed && !dismissed && webViewRef === view) {
@@ -7000,16 +7056,18 @@ internal fun AndroidWebLoginModal(
                 if (handledRetry != loginRetry) {
                     handledRetry = loginRetry
                     script = probeScript()
+                    nextRegularCheck = 0L
                 }
+                val localOnly = android.os.SystemClock.elapsedRealtime() < nextRegularCheck
                 withContext(Dispatchers.Main.immediate) {
                     if (webViewRef === view && !NativeWebViewReleaseGuard.isReleased(view)) {
-                        view.evaluateJavascript(script) { result.complete(it) }
+                        view.evaluateJavascript(if (localOnly) documentOnly else script) { result.complete(it) }
                     }
                 }
                 val raw = withTimeoutOrNull(1_500L) { result.await() }
                 if (dismissed || view !== webViewRef) return@LaunchedEffect
                 val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
-                if (obj != null) {
+                if (obj != null && (!localOnly || obj.optString("state") == "ready")) {
                     val state = obj.optString("state")
                     canRetryLookup = state in setOf("guest", "lookupChallenge", "denied") || (state == "error" && !obj.has("rateLimitAttempt"))
                     loginHint = when (state) {
@@ -7031,7 +7089,10 @@ internal fun AndroidWebLoginModal(
                         }
                     } else identityReadySince = 0L
                 }
-                delay(250)
+                if (completed || dismissed) break
+                if (!localOnly) nextRegularCheck = android.os.SystemClock.elapsedRealtime() + 250L
+                val remaining = nextRegularCheck - android.os.SystemClock.elapsedRealtime()
+                if (remaining > 0 && withTimeoutOrNull(remaining) { probeEvents.receiveCatching().isClosed } == true) break
             }
         }
     }

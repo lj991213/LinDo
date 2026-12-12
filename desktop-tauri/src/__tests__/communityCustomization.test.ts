@@ -129,9 +129,18 @@ it("applies customization immediately, drops background tabs on disable, and rel
     await closeTopic("话题甲");
     expect(bar()?.querySelector('[aria-current="page"]')?.textContent).toBe("话题乙");
     await read(711);
-    await closeTopic("话题甲");
+    const pressW = async (init: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key: "w", bubbles: true, cancelable: true, ...init });
+      await act(async () => { window.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    await pressW({metaKey:true,repeat:true});
+    await pressW({metaKey:true,shiftKey:true});
+    await pressW({metaKey:true,isComposing:true});
+    expect(bar()?.querySelector('[aria-current="page"]')?.textContent).toBe("话题甲");
+    expect(await pressW({metaKey:true})).toBe(true);
     expect(bar()?.querySelector('[aria-current="page"]')?.textContent).toBe("话题乙");
-    await closeTopic("话题乙");
+    await act(async () => { window.dispatchEvent(new Event("lindo:close-tab", {cancelable:true})); });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 210)); });
     expect(bar()).toBeNull();
     expect(el.querySelector('[data-selected="true"][data-topic-id]')).toBeNull();

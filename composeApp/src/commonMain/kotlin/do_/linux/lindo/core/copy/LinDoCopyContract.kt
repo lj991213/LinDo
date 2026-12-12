@@ -598,11 +598,13 @@ enum class MessagesSubTab(val labelCopy: LinDoMessagesCopy) {
 enum class PrivateMessagesViewMode(val tabLabel: LinDoMessagesCopy? = null) {
     INBOX(LinDoMessagesCopy.PM_TAB_INBOX),
     SENT(LinDoMessagesCopy.PM_TAB_SENT),
+    NEW(LinDoMessagesCopy.PM_TAB_NEW),
+    UNREAD(LinDoMessagesCopy.PM_TAB_UNREAD),
     ARCHIVE(LinDoMessagesCopy.PM_TAB_ARCHIVE),
     COMPOSER(null);
 
     companion object {
-        val mailboxTabs = listOf(INBOX, SENT, ARCHIVE)
+        val mailboxTabs = listOf(INBOX, SENT, NEW, UNREAD, ARCHIVE)
     }
 }
 

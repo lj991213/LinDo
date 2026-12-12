@@ -1,0 +1,7 @@
+gradle.beforeProject { p ->
+    if (p.path == ':composeApp') p.configurations.configureEach { cfg ->
+        if (cfg.name.toLowerCase().contains('androidtest')) {
+            cfg.resolutionStrategy.force 'androidx.test.espresso:espresso-core:3.7.0'
+        }
+    }
+}

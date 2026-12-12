@@ -1,8 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchChatChannels, SiteError } from "./api";
 import { discourseMessageBus } from "./messageBus";
 
+import { remainingUnread, type ChatRead, channelRows, chatEventMessage, type Message, type Channel } from "./communityTools";
+
+type LiveHandler = (message: Message, seq: number, previous?: number) => void;
+
 interface ChatSnapshot {
+  channels: Channel[];
   unread: boolean;
   cursors: Map<string, number>;
 }
@@ -28,24 +33,54 @@ export function parseDirectChatSnapshot(data: any, userId: number): ChatSnapshot
     unread ||= state.unread_count > 0 || state.watched_threads_unread_count > 0;
     cursors.set(`/chat/${channel.id}/new-messages`, cursor(channel.meta?.message_bus_last_ids?.new_messages));
   }
-  return { unread, cursors };
+  return { unread, cursors, channels: channelRows(data, userId) };
+}
+
+export function useChatReads(owner: string) {
+  const records = useMemo(() => ({
+    confirmed: new Map<number, ChatRead>(), attempted: new Map<number, number>(), pending: new Set<number>(),
+  }), [owner]);
+  const [, redraw] = useState(0);
+  const confirm = useCallback((id: number, through: number, row?: Channel) => {
+    if ((records.confirmed.get(id)?.through ?? 0) >= through) return;
+    records.confirmed.set(id, {through, row});
+    redraw(n => n + 1);
+  }, [records]);
+  return { ...records, confirm };
 }
 
 // Read receipts and new-message events invalidate the same server snapshot. Keeping
 // one scheduled read also coalesces bursts from several channels or devices.
-export function useDirectChatUnread(userId: number | undefined, username: string | undefined, paused: boolean): boolean {
+export function useDirectChatUnread(userId: number | undefined, username: string | undefined, paused: boolean) {
   const owner = userId && username ? `${userId}:${username}` : "";
-  const [snapshot, setSnapshot] = useState({ owner: "", unread: false });
+  const receipts = useChatReads(owner);
+  const [updates, setUpdates] = useState<Record<number,number>>({});
+  const retry = useRef<(() => void) | null>(null);
+  const active = useRef<{ owner: string; id: number; handler: LiveHandler } | null>(null);
+  const listen = useCallback((id: number, handler: LiveHandler) => {
+    const listener = { owner, id, handler };
+    active.current = listener;
+    return () => { if (active.current === listener) active.current = null; };
+  }, [owner]);
+  const [failure, setFailure] = useState("");
+  const [deferredOwner, defer] = useState("");
+  const [snapshot, setSnapshot] = useState({ owner: "", unread: false, channels: [] as Channel[] });
   useEffect(() => {
     if (!owner || !userId || paused) {
-      if (!owner) setSnapshot({ owner: "", unread: false });
+      if (!owner) {
+        setSnapshot({ owner: "", unread: false, channels: [] as Channel[] });
+        setFailure("");
+      }
       return;
     }
+    setUpdates({});
+    const sequences = new Map<number, number>();
     let disposed = false;
     let reading = false;
     let confirmedUnread = false;
     let dirty = false;
     let nextAllowed = 0;
+    let protectedUntil = 0;
     let timer: ReturnType<typeof setTimeout>;
     const subscriptions = new Map<string, () => void>();
     function schedule(delay = 300) {
@@ -55,13 +90,17 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       timer = setTimeout(read, Math.max(delay, nextAllowed - Date.now()));
     }
     async function read() {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || reading) return;
+      clearTimeout(timer);
+      defer("");
       reading = true;
       dirty = false;
       let cooldown = 60_000;
       try {
         const next = parseDirectChatSnapshot(await fetchChatChannels(owner), userId!);
-        if (!next || disposed) return;
+        if (disposed) return;
+        if (!next) { setFailure(owner); return; }
+        setFailure("");
         cooldown = 8_000;
         for (const [channel, unsub] of subscriptions) {
           if (!next.cursors.has(channel)) { unsub(); subscriptions.delete(channel); }
@@ -69,32 +108,65 @@ export function useDirectChatUnread(userId: number | undefined, username: string
         for (const [channel, cursor] of next.cursors) {
           if (!subscriptions.has(channel)) {
             const incoming = channel.endsWith("/new-messages");
-            subscriptions.set(channel, discourseMessageBus.subscribe(channel, () => {
+            const chatId = incoming ? Number(channel.split("/")[2]) : 0;
+            subscriptions.set(channel, discourseMessageBus.subscribe(channel, (data, seq) => {
+              if (chatId && !disposed) {
+                const previous = sequences.get(chatId);
+                if (previous != null && seq <= previous) return;
+                sequences.set(chatId, seq);
+                setUpdates(old => ({...old, [chatId]:seq}));
+                const listener = active.current;
+                if (listener?.id === chatId && listener.owner === owner && (previous == null || seq === previous + 1)) {
+                  const row = chatEventMessage(chatId, data);
+                  if (row) listener.handler(row, seq, previous);
+                }
+              }
               if (!incoming || !confirmedUnread || reading) schedule();
             }, cursor));
           }
         }
         confirmedUnread = next.unread;
-        setSnapshot({ owner, unread: next.unread });
+        setSnapshot({ owner, unread: next.unread, channels: next.channels });
       } catch (error) {
-        if (error instanceof SiteError) cooldown = Math.max(cooldown, error.retryAfterMs || 0);
+        if (error instanceof SiteError) {
+          cooldown = Math.max(cooldown, error.retryAfterMs || 0);
+          if (error.status === 429 || error.isVerification || error.isChallenge429 || error.retryAfterMs > 0)
+            protectedUntil = Date.now() + cooldown;
+        }
+        if (!disposed) setFailure(owner);
       } finally {
         reading = false;
         nextAllowed = Date.now() + cooldown;
         schedule(dirty ? 300 : 180_000);
       }
     }
+    // A deliberate retry of a transport failure reuses the existing read. A protected
+    // server response stays with the normal scheduler, without extra timers or requests.
+    retry.current = () => {
+      if (disposed || reading || document.hidden) return;
+      if (Date.now() < protectedUntil) { defer(owner); schedule(0); return; }
+      setFailure("");
+      void read();
+    };
     const resume = () => schedule();
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("focus", resume);
     schedule(1500);
     return () => {
       disposed = true;
+      retry.current = null;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("focus", resume);
       subscriptions.forEach(unsub => unsub());
     };
   }, [owner, userId, paused]);
-  return Boolean(owner && snapshot.owner === owner && snapshot.unread);
+  const ready = !!owner && snapshot.owner === owner;
+  const failed = !!owner && failure === owner;
+  const chatList = {
+    ready, failed, deferred: !!owner && deferredOwner === owner, paused: paused || !owner, listen, receipts,
+    retry: () => { if (failed && !paused) retry.current?.(); },
+  };
+  const unread = ready && snapshot.channels.some(c => c.direct && remainingUnread(c, receipts.confirmed.get(c.id)) > 0);
+  return ready ? { ...snapshot, unread, updates, chatList } : { unread: false, channels: [], updates: {}, chatList };
 }

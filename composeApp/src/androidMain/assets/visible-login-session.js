@@ -1,4 +1,4 @@
-(function(owner, inspectForumDocument) {
+(function(owner, inspectForumDocument, localOnly) {
     if (location.origin !== 'https://linux.do') return JSON.stringify({state:'idle'});
     var path = location.pathname || '';
     if (/^\/(login|user-api-key|session\/otp|session\/sso|auth)(\/|$)/.test(path))
@@ -20,6 +20,9 @@
             avatar_template:user.avatar_template, animated_avatar:user.animated_avatar, title:user.title, trust_level:user.trust_level,
             can_use_templates:user.can_use_templates, admin:user.admin, moderator:user.moderator});
     } catch (_) {}
+    // The WebView may report several history and load events for one redirect.
+    // These reads must neither issue requests nor invalidate a pending lookup.
+    if (localOnly === true) return JSON.stringify({state:'idle'});
     var probe = window.__lindoLoginSessionProbe;
     if (!probe || probe.owner !== owner) {
         probe = {owner:owner, state:'idle', attempts:0, nextAt:0};

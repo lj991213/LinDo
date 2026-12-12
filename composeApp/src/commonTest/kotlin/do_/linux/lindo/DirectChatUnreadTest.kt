@@ -17,6 +17,24 @@ class DirectChatUnreadTest {
         "meta":{"message_bus_last_ids":{"user_tracking_state":3}}}
     """).jsonObject, 42)!!
 
+    @Test fun peerTemplatesAndThreadCountsSurviveParsing() {
+        val direct = parseDirectChatSnapshot(Json.parseToJsonElement("""
+            {"direct_message_channels":[{"id":7,"chatable":{"users":[{"id":42,"username":"me"},
+            {"id":5,"username":"lin","avatar_template":"/user_avatar/linux.do/lin/{size}/2.png"}]}}],
+            "tracking":{"channel_tracking":{"7":{"unread_count":2,"watched_threads_unread_count":3}}}}
+        """).jsonObject, 42)!!.channels.single()
+        assertEquals("lin", direct.peer)
+        assertEquals("/user_avatar/linux.do/lin/{size}/2.png", direct.avatar)
+        assertEquals(5, direct.unread)
+        assertEquals(3, direct.threadUnread)
+        val msg = parseChatMessages(Json.parseToJsonElement("""
+            {"messages":[{"id":2,"message":"test","user":{"avatar_template":"https://untrusted.invalid/test"},
+            "in_reply_to":{"id":1,"excerpt":"hello","user":{"username":"lin"}}}]}
+        """).jsonObject, 7).single()
+        assertNull(msg.avatar)
+        assertEquals(ChatQuote(1,"lin","hello"), msg.quote)
+    }
+
     @Test fun ignoresPublicAndMutedChannelsAndRejectsIncompleteResponses() {
         assertFalse(snapshot(0).unread)
         assertFalse(snapshot(12, muted = true).unread)

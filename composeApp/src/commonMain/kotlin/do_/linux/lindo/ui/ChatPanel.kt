@@ -1,0 +1,762 @@
+package do_.linux.lindo.ui
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import do_.linux.lindo.ui.components.SmartAvatar
+import do_.linux.lindo.ui.components.LocalAllowAvatarLookup
+import kotlinx.coroutines.delay
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import do_.linux.lindo.core.network.*
+import do_.linux.lindo.ui.components.LinDoIcons
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+private val clockFormat = DateTimeFormatter.ofPattern("HH:mm")
+private fun chatTime(iso: String, day: Boolean = false, summary: Boolean = false): String {
+    val time = runCatching { Instant.parse(iso).atZone(ZoneId.systemDefault()) }.getOrNull() ?: return ""
+    val today = LocalDate.now()
+    val date = time.toLocalDate()
+    if (!day && (!summary || today == date)) return time.format(clockFormat)
+    return when (date) {
+        today -> "今天"
+        today.minusDays(1) -> "昨天"
+        else -> (if (today.year == date.year) "" else "${date.year}年") + "${date.monthValue}月${date.dayOfMonth}日"
+    }
+}
+
+@Composable
+internal fun ChatPanel(state: CommunityPanelState, web: (String) -> Unit) {
+    val id = state.channel
+    val row = state.channels?.find { it.id == id }
+    val base = CommunityPage.CHAT.web
+    LinDoFullScreenPage(onBack = state::back) {
+        if (id == null) {
+            LinDoPageTopBar("社区聊天", state::back) {
+                TextButton(onClick = { web(base) }) {
+                    Text("网页版", fontSize = 12.sp, color = LocalPalette.current.inkSecondary)
+                    Spacer(Modifier.width(4.dp))
+                    Icon(LinDoIcons.ExternalLink, null, Modifier.size(15.dp), LocalPalette.current.inkSecondary)
+                }
+            }
+            ChatDirectory(state) { web(base) }
+        } else {
+            key(id) { ChatHistory(state, id, row) { web("$base/c/-/$id") } }
+        }
+    }
+}
+
+@Composable
+private fun ChatMark(title: String, channel: Boolean, avatar: String? = null, size: Dp = 44.dp) {
+    val p = LocalPalette.current
+    val shape = when {
+        p.isLightweight -> RoundedCornerShape(4.dp)
+        else -> CircleShape
+    }
+    if (!channel && (!avatar.isNullOrBlank() || !LinuxDoRepository.getCachedUserAvatar(title).isNullOrBlank())) {
+        CompositionLocalProvider(LocalAllowAvatarLookup provides false) {
+            SmartAvatar(title, avatar, animatedAvatar = null, size = size, enableAnimations = false, retryOnFailure = false)
+        }
+        return
+    }
+    val letter = title.trim().removePrefix("@").let {
+        if (it.isEmpty()) "?" else it.substring(0, it.offsetByCodePoints(0, 1)).uppercase()
+    }
+    Box(Modifier.size(size).background(if (channel) p.subtleSurface else p.tonalPill, shape),
+        contentAlignment = Alignment.Center) {
+        if (channel) Icon(LinDoIcons.MessageCircle, null, Modifier.size(size * .51f), p.inkSecondary)
+        else Text(letter, color = p.onTonalPill, maxLines = 1, fontWeight = FontWeight.SemiBold,
+            fontSize = (size.value * .4f).sp)
+    }
+}
+
+@Composable
+private fun ChatPerson(username: String, avatar: String?, reply: (() -> Unit)? = null) {
+    val p = LocalPalette.current
+    val clipboard = LocalClipboardManager.current
+    var open by remember(username) { mutableStateOf(false) }
+    Box {
+        Box(Modifier.clip(if (p.isLightweight) RoundedCornerShape(4.dp) else CircleShape)
+            .clickable(onClickLabel = "查看 @$username") { open = true }) {
+            ChatMark(username, false, avatar, 34.dp)
+        }
+        if (open) DropdownMenu(expanded = true, onDismissRequest = { open = false }, containerColor = p.elevatedCardSurface) {
+            Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChatMark(username, false, avatar, 44.dp)
+                Text("@$username", Modifier.padding(start = 10.dp).widthIn(max = 154.dp), color = p.inkPrimary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+            HorizontalDivider(color = p.hairline, thickness = .5.dp)
+            if (reply != null) DropdownMenuItem(text = { Text("回复") },
+                leadingIcon = { Icon(LinDoIcons.Reply, null, Modifier.size(18.dp)) },
+                onClick = { open = false; reply() })
+            DropdownMenuItem(text = { Text("复制用户名") }, leadingIcon = { Icon(LinDoIcons.AtSign, null, Modifier.size(18.dp)) },
+                onClick = { open = false; clipboard.setText(AnnotatedString(username)) })
+        }
+    }
+}
+
+@Composable
+private fun ChatPlaceholder(label: String, history: Boolean = false) {
+    val p = LocalPalette.current
+    Column(Modifier.fillMaxWidth().semantics { contentDescription = label }.padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp)) {
+        repeat(if (history) 4 else 5) { i ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.size(if (history) 34.dp else 42.dp).background(p.tonalPill, CircleShape))
+                Column(Modifier.weight(1f).padding(start = 13.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    Spacer(Modifier.fillMaxWidth(if (i % 2 == 0) .34f else .46f).height(12.dp).background(p.tonalPill, CircleShape))
+                    Spacer(Modifier.fillMaxWidth(if (i % 3 == 0) .92f else .68f).height(10.dp).background(p.subtleSurface, CircleShape))
+                }
+            }
+        }
+        Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+            if (!p.isLightweight && LocalLinDoAnimations.current) {
+                CircularProgressIndicator(Modifier.size(15.dp), color = p.accent, strokeWidth = 1.8.dp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(label, fontSize = 13.sp, color = p.inkSecondary)
+        }
+    }
+}
+
+@Composable
+private fun ChatEmpty(title: String, reason: String, action: String? = null, click: () -> Unit = {}) {
+    val p = LocalPalette.current
+    Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.verticalScroll(rememberScrollState())) {
+            Icon(LinDoIcons.MessageCircle, null, Modifier.size(36.dp), p.inkTertiary)
+            Spacer(Modifier.height(14.dp))
+            Text(title, color = p.inkPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(reason, color = p.inkSecondary, fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            if (action != null) TextButton(onClick = click) { Text(action, color = p.accent) }
+        }
+    }
+}
+
+private fun ChatChannel.hasUnread(state: CommunityPanelState): Boolean =
+    state.remaining(this) > 0
+
+@Composable
+private fun ColumnScope.ChatDirectory(state: CommunityPanelState, web: () -> Unit) {
+    val p = LocalPalette.current
+    val light = p.isLightweight
+    val scope = rememberCoroutineScope()
+    val shape = RoundedCornerShape(if (light) 4.dp else 20.dp)
+    Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp).fillMaxWidth().heightIn(min = 38.dp)
+        .background(p.subtleSurface, shape).padding(start = 14.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(LinDoIcons.Search, null, Modifier.size(16.dp), p.inkTertiary)
+        BasicTextField(state.search, { state.search = it }, singleLine = true,
+            modifier = Modifier.weight(1f).padding(horizontal = 9.dp).heightIn(min = 38.dp).testTag("chat-search")
+                .semantics { contentDescription = "搜索会话" },
+            textStyle = TextStyle(color = p.inkPrimary, fontSize = 14.sp), cursorBrush = SolidColor(p.accent),
+            decorationBox = { inner ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (state.search.isEmpty()) Text("搜索私聊或频道", color = p.inkTertiary, fontSize = 14.sp)
+                    inner()
+                }
+            })
+        if (state.search.isNotEmpty()) IconButton(onClick = { state.search = "" }, modifier = Modifier.size(40.dp)) {
+            Icon(LinDoIcons.Close, "清空搜索", Modifier.size(17.dp), p.inkSecondary)
+        }
+    }
+    val filters = listOf("全部", "私聊", "频道", "未读")
+    Box(Modifier.fillMaxWidth().padding(horizontal = 15.dp)) {
+        LinDoSectionTabs(filters, filters.indexOf(state.filter)) { state.filter = filters[it] }
+    }
+    HorizontalDivider(thickness = .5.dp, color = p.hairline)
+    val channels = state.channels
+    val query = state.search.trim()
+    val retry = state.retryList
+    val filtered = channels.orEmpty().filter {
+        (it.title.contains(query, true) || it.peer?.contains(query, true) == true) && when (state.filter) {
+            "未读" -> it.hasUnread(state)
+            "私聊" -> it.direct
+            "频道" -> !it.direct
+            else -> true
+        }
+    }
+    Box(Modifier.weight(1f).fillMaxWidth()) {
+        when {
+            channels == null && state.paused -> ChatEmpty("正在等待站点连接", "连接恢复后会自动更新会话")
+            channels == null && (!state.listFailed || state.lookingUp) -> ChatPlaceholder("正在加载会话")
+            channels == null -> ChatEmpty("暂时无法加载会话", "连接恢复后可以重新加载",
+                if (retry != null) "重新加载" else "网页版聊天") {
+                if (retry != null) scope.launch { retry() } else web()
+            }
+            channels.isEmpty() -> ChatEmpty("暂时没有会话", "可以在网页版发起私聊或加入频道", "网页版聊天", web)
+            filtered.isEmpty() && query.isNotBlank() -> ChatEmpty("没有匹配的会话", "试试其他名称，或切换筛选条件")
+            filtered.isEmpty() && state.filter == "未读" -> ChatEmpty("没有未读消息", "你已经看完所有会话")
+            filtered.isEmpty() -> ChatEmpty("还没有${state.filter}", "可在网页版开始聊天", "网页版聊天", web)
+            else -> {
+                val list = rememberLazyListState()
+                LaunchedEffect(query, state.filter) { list.scrollToItem(0) }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(), state = list,
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    if (state.listFailed) item {
+                        Text("会话暂未更新，显示上次的内容", color = p.inkSecondary, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
+                    }
+                    items(filtered, key = { it.id }) { row -> ChatChannelRow(state, row) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatChannelRow(state: CommunityPanelState, row: ChatChannel) {
+    val p = LocalPalette.current
+    val remaining = state.remaining(row)
+    val unread = remaining > 0
+    val draft = state.drafts[row.id].orEmpty().trim().ifEmpty { state.attachments[row.id]?.name.orEmpty() }
+    val preview = when {
+        draft.isNotBlank() -> "草稿 · $draft"
+        remaining > 0 && remaining == row.threadUnread -> "子讨论有新消息 · 网页版查看"
+        row.preview.isNotBlank() -> row.preview
+        row.muted -> "消息已静音"
+        !row.direct -> "公开频道"
+        else -> "私聊"
+    }
+    Row(Modifier.fillMaxWidth().background(notificationRowTint(p.isDark, unread))
+        .clickable { state.channel = row.id }
+        .padding(start = 14.dp, end = 16.dp, top = 11.dp, bottom = 11.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
+        ChatMark(row.peer ?: row.title, !row.direct, row.avatar, 40.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(row.title, Modifier.weight(1f), color = p.inkPrimary, fontSize = 13.8.sp, lineHeight = 18.5.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val time = chatTime(row.date, summary = true)
+                if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp), color = p.inkTertiary, fontSize = 11.2.sp)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(preview.replace('\n', ' '), Modifier.weight(1f), fontSize = 13.6.sp, lineHeight = 19.5.sp,
+                    fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = when {
+                        draft.isNotEmpty() -> p.brandGold
+                        unread -> p.inkPrimary
+                        else -> p.inkSecondary
+                    })
+                if (unread) Text(if (remaining > 99) "99+" else remaining.toString(),
+                    color = p.inkPrimary, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.padding(start = 6.dp)
+                        .background(p.inkPrimary.copy(alpha = .09f), if (p.isLightweight) RoundedCornerShape(2.dp) else CircleShape)
+                        .widthIn(min = 18.dp).padding(horizontal = 4.dp, vertical = 1.dp)
+                        .semantics { contentDescription = "$remaining 条未读" })
+            }
+        }
+    }
+    HorizontalDivider(Modifier.padding(start = 65.dp, end = 16.dp), thickness = .5.dp, color = p.hairline)
+}
+
+// History and explicit actions are serialized. Passive read receipts never block typing or navigation.
+internal enum class ChatTask { OPEN, REFRESH, EARLIER, SEND, READ }
+
+internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
+    var tool by mutableStateOf<ChatTool?>(null)
+    var uploading by mutableStateOf(false)
+    var uploadError by mutableStateOf<String?>(null)
+    suspend fun attach(name: String, type: String, bytes: ByteArray) {
+        if (state.channel != id || state.page != CommunityPage.CHAT || uploading || state.writing || state.attachments[id] != null) return
+        if (state.paused) { uploadError = "网络恢复后请重新选择文件"; return }
+        uploading = true
+        uploadError = null
+        try {
+            state.attachments[id] = LinuxDoRepository.uploadChatFile(state.owner, id, name, type, bytes)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            uploadError = "上传失败，请重新选择文件。" + e.message.orEmpty()
+        } finally {
+            uploading = false
+        }
+    }
+    val editor = FocusRequester()
+    var messages by mutableStateOf<List<ChatMessage>>(emptyList())
+    var ready by mutableStateOf(false)
+    var more by mutableStateOf(false)
+    var task by mutableStateOf<ChatTask?>(null)
+    var notice by mutableStateOf("")
+    var seen by mutableStateOf(state.updates[id])
+    var scrollToEnd by mutableIntStateOf(0)
+    var lastFailure by mutableStateOf<ChatTask?>(null)
+
+    suspend fun run(action: ChatTask) {
+        if (task != null || state.writing) return
+        if (state.paused) {
+            lastFailure = action
+            notice = "站点连接恢复后请重试"
+            return
+        }
+        val previous = messages
+        val version = state.updates[id]
+        val text = state.drafts[id].orEmpty().trim()
+        val writing = action == ChatTask.SEND || action == ChatTask.READ
+        val file = state.attachments[id]
+        if (writing && (!ready || uploading || (action == ChatTask.SEND && text.isEmpty() && file == null))) return
+        task = action
+        if (writing) state.writing = true
+        notice = ""
+        lastFailure = null
+        try {
+            when (action) {
+                ChatTask.READ -> {
+                    val latest = previous.lastOrNull()?.id ?: return
+                    if (state.pendingReads[id] != null) return
+                    val row = state.channels?.find { it.id == id }
+                    LinuxDoRepository.markChatRead(state.owner, id, latest)
+                    state.confirmRead(row, id, latest)
+                    notice = "已标记为已读"
+                }
+                ChatTask.SEND -> {
+                    val reply = state.replies[id]
+                    val sent = LinuxDoRepository.sendChatMessage(state.owner, id, text, reply?.id, file?.id)
+                    state.attachments.remove(id)
+                    state.replies.remove(id)
+                    state.drafts.remove(id)
+                    messages = (previous + ChatMessage(sent, state.owner, text, Instant.now().toString(), quote = reply, attachments = listOfNotNull(file))).distinctBy { it.id }
+                    scrollToEnd++
+                }
+                else -> {
+                    val before = previous.firstOrNull()?.id.takeIf { action == ChatTask.EARLIER }
+                    val page = LinuxDoRepository.fetchChatHistory(state.owner, id, before)
+                    val batch = page.filter { before == null || it.id < before }
+                    if (before == null) {
+                        val first = batch.firstOrNull()?.id
+                        val overlap = previous.indexOfFirst { it.id == first }
+                        messages = if (overlap >= 0) previous.take(overlap) + batch else batch
+                        if (overlap < 0) more = batch.size >= 30
+                        seen = version
+                        scrollToEnd++
+                    } else {
+                        messages = batch + previous
+                        more = page.size >= 30 && batch.isNotEmpty()
+                    }
+                    ready = true
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            lastFailure = action
+            val reason = error.message?.takeIf { it.isNotBlank() }.orEmpty()
+            notice = when (action) {
+                ChatTask.SEND -> "未确认发送，草稿已保留。请先刷新核对。" + reason
+                ChatTask.READ -> "未能标为已读。" + reason
+                else -> reason.ifBlank { "无法读取聊天记录" }
+            }
+        } finally {
+            task = null
+            if (writing) state.writing = false
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel: ChatChannel?, web: () -> Unit) {
+    val p = LocalPalette.current
+    val timeline = remember { ChatTimeline(state, id) }
+    val scope = rememberCoroutineScope()
+    val list = rememberLazyListState()
+    val title = channel?.title ?: "会话 $id"
+    var menu by remember { mutableStateOf(false) }
+    val enabled = timeline.task == null
+    val incoming = timeline.ready && timeline.seen != state.updates[id]
+    fun perform(action: ChatTask) {
+        if (timeline.task != null) return
+        scope.launch {
+            // The "earlier" button may be the first visible item. Anchor the first message instead.
+            val anchor = if (action == ChatTask.EARLIER) list.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Long } else null
+            timeline.run(action)
+            if (anchor != null && timeline.lastFailure == null) {
+                val index = timeline.messages.indexOfFirst { it.id == anchor.key }
+                if (index >= 0) {
+                    withFrameNanos { }
+                    list.scrollToItem(index + 1, -anchor.offset)
+                }
+            }
+        }
+    }
+    LaunchedEffect(timeline) { timeline.run(ChatTask.OPEN) }
+    LaunchedEffect(timeline, list) {
+        state.arrivals.collect { event ->
+            if (event.channel == id && timeline.ready && timeline.task == null && !list.canScrollForward &&
+                timeline.seen == event.previous && !state.paused) {
+                val msg = event.message
+                if (msg.id > (timeline.messages.lastOrNull()?.id ?: 0L)) {
+                    timeline.messages = timeline.messages + msg
+                    timeline.scrollToEnd++
+                }
+                timeline.seen = event.seq
+            }
+        }
+    }
+    LaunchedEffect(timeline.scrollToEnd) {
+        if (timeline.scrollToEnd > 0) list.scrollToItem(timeline.messages.size)
+    }
+    VisibleReadReceipt(timeline, channel, list, incoming || menu || timeline.tool != null || timeline.uploading)
+    LinDoPageTopBar(title, onBack = state::back, subtitle = channel?.let {
+        if (!it.direct) "频道" else it.peer?.takeUnless { username -> username == title }?.let { username -> "@$username" } ?: "私聊"
+    }, titleLeading = {
+        if (channel?.peer != null) ChatPerson(channel.peer, channel.avatar)
+        else ChatMark(title, channel?.direct == false, channel?.avatar, 34.dp)
+    }) {
+        IconButton(enabled = enabled, onClick = { perform(ChatTask.REFRESH) }) {
+            LinDoRefreshActionIcon(
+                isRefreshing = timeline.task == ChatTask.REFRESH, contentDescription = "刷新聊天",
+                size = 18.dp, tint = p.inkSecondary, refreshingTint = p.brandGold, failed = timeline.lastFailure == ChatTask.REFRESH
+            )
+        }
+        Box {
+            IconButton(onClick = { menu = true }) {
+                Icon(LinDoIcons.MoreHoriz, "更多操作", Modifier.size(22.dp), p.inkPrimary)
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = p.elevatedCardSurface) {
+                DropdownMenuItem(text = { Text("标为已读") },
+                    enabled = enabled && !state.paused && state.pendingReads[id] == null && (timeline.messages.lastOrNull()?.id ?: 0) > (state.readThrough[id] ?: 0),
+                    leadingIcon = { Icon(LinDoIcons.Check, null, Modifier.size(18.dp)) },
+                    onClick = { menu = false; perform(ChatTask.READ) })
+                DropdownMenuItem(text = { Text("网页版聊天") },
+                    leadingIcon = { Icon(LinDoIcons.ExternalLink, null, Modifier.size(18.dp)) },
+                    onClick = { menu = false; web() })
+            }
+        }
+    }
+    if (timeline.task == ChatTask.READ)
+        LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = p.accent, trackColor = p.hairline)
+    else Spacer(Modifier.height(2.dp))
+    Box(Modifier.fillMaxWidth().weight(1f)) {
+        when {
+            !timeline.ready && timeline.lastFailure != null -> ChatEmpty("聊天记录加载失败", timeline.notice, "重新加载") { perform(ChatTask.OPEN) }
+            !timeline.ready -> ChatPlaceholder("正在加载聊天记录", true)
+            timeline.messages.isEmpty() -> ChatEmpty("还没有消息", "发一条消息开始聊天")
+            else -> ChatMessages(timeline, list, channel) { perform(ChatTask.EARLIER) }
+        }
+        val scrolled by remember { derivedStateOf { list.canScrollForward } }
+        if (incoming || scrolled && timeline.ready && timeline.messages.isNotEmpty()) {
+            TextButton(
+                onClick = {
+                    if (incoming) perform(ChatTask.REFRESH)
+                    else scope.launch { list.scrollToItem(timeline.messages.size) }
+                },
+                enabled = enabled, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp).floatingGlass(p, CircleShape),
+                colors = ButtonDefaults.textButtonColors(contentColor = p.inkPrimary)
+            ) {
+                Text(if (incoming) "有新消息" else "回到最新")
+                Icon(LinDoIcons.ChevronDown, null, Modifier.size(16.dp))
+            }
+        }
+    }
+    if (timeline.ready && timeline.notice.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth().background(p.subtleSurface).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(timeline.notice, Modifier.weight(1f).padding(vertical = 9.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }, color = p.inkSecondary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (timeline.lastFailure != null) {
+                val earlier = timeline.lastFailure == ChatTask.EARLIER
+                TextButton(onClick = { perform(if (earlier) ChatTask.EARLIER else ChatTask.REFRESH) }) {
+                    Text(if (earlier) "重试" else "刷新", color = p.accent)
+                }
+            }
+            IconButton(onClick = { timeline.notice = "" }) { Icon(LinDoIcons.Close, "关闭提示", Modifier.size(15.dp), p.inkSecondary) }
+        }
+    }
+    if (state.paused && timeline.ready && timeline.notice.isBlank()) {
+        Text("正在等待站点连接，草稿会保留", color = p.inkSecondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+    }
+    ChatComposer(timeline) { perform(ChatTask.SEND) }
+}
+
+@Composable
+private fun VisibleReadReceipt(timeline: ChatTimeline, row: ChatChannel?, list: LazyListState, obscured: Boolean) {
+    val state = timeline.state
+    if (isAndroidRuntime && !androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused) return
+    val id = timeline.id
+    val scope = state.readScope ?: rememberCoroutineScope()
+    val latest = timeline.messages.lastOrNull()?.id ?: return
+    if (row == null || obscured || state.channel != id || state.page != CommunityPage.CHAT || state.paused ||
+        state.listFailed || !timeline.ready || timeline.task != null || timeline.lastFailure != null ||
+        state.remaining(row) <= row.threadUnread || (row.lastId ?: 0) > latest ||
+        maxOf(row.memberRead ?: 0, state.readThrough[id] ?: 0) >= latest || state.pendingReads[id] != null) return
+    val atEnd by remember(list, latest) {
+        derivedStateOf {
+            !list.isScrollInProgress && !list.canScrollForward && list.layoutInfo.viewportSize.height > 0 &&
+                list.layoutInfo.visibleItemsInfo.lastOrNull()?.key == latest
+        }
+    }
+    if (!atEnd) return
+    LaunchedEffect(id, latest, row) {
+        // Coalesce rapid arrivals. A failed write is never retried for the same position.
+        delay(450)
+        if (!atEnd || state.paused || state.channel != id || timeline.seen != state.updates[id] ||
+            (state.attempted[id] ?: 0L) >= latest || state.pendingReads[id] != null) return@LaunchedEffect
+        state.attempted[id] = latest
+        state.pendingReads[id] = latest
+        scope.launch {
+            try {
+                LinuxDoRepository.markChatRead(state.owner, id, latest)
+                state.confirmRead(row, id, latest)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep the badge and manual action. Do not open a verification flow or replay.
+            } finally {
+                state.pendingReads.remove(id)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMessages(timeline: ChatTimeline, list: LazyListState, channel: ChatChannel?, older: () -> Unit) {
+    val p = LocalPalette.current
+    val rows = timeline.messages
+    val scope = rememberCoroutineScope()
+    var highlighted by remember { mutableStateOf<Long?>(null) }
+    val messageIndices = remember(rows) { rows.mapIndexed { i, msg -> msg.id to i + 1 }.toMap() }
+    LaunchedEffect(highlighted) {
+        if (highlighted != null) {
+            delay(1100)
+            highlighted = null
+        }
+    }
+    LazyColumn(Modifier.fillMaxSize().background(p.cardSurface), state = list,
+        contentPadding = PaddingValues(start = 14.dp, end = 16.dp, bottom = 16.dp)) {
+        item(key = "older") {
+            if (timeline.more) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                TextButton(older, enabled = timeline.task == null) {
+                    Text(if (timeline.task == ChatTask.EARLIER) "正在加载…" else "查看更早的消息", color = p.inkSecondary)
+                }
+            }
+        }
+        itemsIndexed(rows, key = { _, msg -> msg.id }) { index, msg ->
+            val prior = rows.getOrNull(index - 1)
+            val date = chatTime(msg.date, day = true)
+            val differentDay = date.isNotEmpty() && (prior == null || chatTime(prior.date, day = true) != date)
+            if (differentDay) Row(Modifier.fillMaxWidth().padding(top = 17.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                HorizontalDivider(Modifier.weight(1f), .5.dp, p.hairline)
+                Text(date, Modifier.padding(horizontal = 12.dp), fontSize = 11.5.sp, lineHeight = 15.sp, color = p.inkTertiary)
+                HorizontalDivider(Modifier.weight(1f), .5.dp, p.hairline)
+            }
+            val grouped = !differentDay && prior?.author == msg.author && runCatching {
+                (Instant.parse(msg.date).epochSecond - Instant.parse(prior.date).epochSecond) in 0..300
+            }.getOrDefault(false)
+            val original = msg.quote?.let { messageIndices[it.id] }
+            ChatMessageRow(msg, timeline.state.owner.equals(msg.author, true), grouped, channel,
+                highlighted == msg.id, if (original == null) null else ({
+                    scope.launch {
+                        if (list.layoutInfo.visibleItemsInfo.none { it.index == original }) list.scrollToItem(original)
+                        highlighted = msg.quote?.id
+                    }
+                })) {
+                if (timeline.task != ChatTask.SEND) {
+                    timeline.state.replies[timeline.id] = msg.asQuote()
+                    timeline.editor.requestFocus()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChatMessageRow(
+    msg: ChatMessage, self: Boolean, grouped: Boolean, room: ChatChannel?,
+    highlighted: Boolean, jump: (() -> Unit)?, reply: () -> Unit
+) {
+    val p = LocalPalette.current
+    val lite = p.isLightweight
+    val clipboard = LocalClipboardManager.current
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    var menu by remember { mutableStateOf(false) }
+    var shift by remember { mutableFloatStateOf(0f) }
+    val replyAction by rememberUpdatedState(reply)
+    val radius = if (lite) 4.dp else 13.dp
+    val tail = if (lite) 2.dp else 4.dp
+    val shape = RoundedCornerShape(if (self) radius else tail, if (self) tail else radius, radius, radius)
+    val fill = when {
+        self && lite -> p.tonalPill
+        self && p.isDark -> androidx.compose.ui.graphics.lerp(p.tonalPill, p.activeChipBg, .16f)
+        self -> androidx.compose.ui.graphics.lerp(p.subtleSurface, p.activeChipBg, .24f)
+        lite || p.isDark -> p.subtleSurface
+        else -> p.elevatedCardSurface
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = if (grouped) 4.dp else 13.dp)) {
+        val maxBubble = minOf(520.dp, maxWidth * .82f, maxWidth - 45.dp)
+        if (shift < -12f) Icon(LinDoIcons.Reply, null, Modifier.align(Alignment.CenterEnd).size(18.dp), p.inkSecondary)
+        Row(Modifier.fillMaxWidth().offset { IntOffset(shift.toInt(), 0) },
+            horizontalArrangement = if (self) Arrangement.End else Arrangement.Start) {
+            if (!self) {
+                if (!grouped) ChatPerson(msg.author, msg.avatar ?: room?.takeIf {
+                    it.peer.equals(msg.author, true)
+                }?.avatar, reply)
+                else Spacer(Modifier.width(34.dp))
+                Spacer(Modifier.width(8.dp))
+            }
+            Box {
+                Column(Modifier.widthIn(max = maxBubble).clip(shape).background(fill)
+                    .then(if (highlighted) Modifier.border(1.5.dp, p.accent, shape) else Modifier)
+                    .pointerInput(msg.id) {
+                        val threshold = 48.dp.toPx()
+                        detectHorizontalDragGestures(
+                            onDragCancel = { shift = 0f },
+                            onDragEnd = {
+                                if (shift <= -threshold) replyAction()
+                                shift = 0f
+                            }
+                        ) { change, delta ->
+                            change.consume()
+                            shift = (shift + delta).coerceIn(-threshold * 1.25f, 0f)
+                        }
+                    }
+                    .combinedClickable(onClick = { focus.clearFocus() }, onDoubleClick = reply,
+                        onLongClick = { menu = true }, onLongClickLabel = "回复或复制")
+                    .padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    if (!self && !grouped && room?.peer == null) {
+                        Text(msg.author, color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(3.dp))
+                    }
+                    msg.quote?.let {
+                        ChatQuoteBlock(it, if (jump == null) Modifier else Modifier.clickable(onClickLabel = "定位原消息", onClick = jump))
+                        Spacer(Modifier.height(5.dp))
+                    }
+                    msg.attachments.forEach { ChatFile(it) }
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(remember(msg.text) { chatDisplay(msg.text) }, Modifier.weight(1f, fill = false), color = p.inkBody, fontSize = 15.sp, lineHeight = 22.sp)
+                        val time = chatTime(msg.date)
+                        if (time.isNotBlank()) Text(time, Modifier.padding(start = 9.dp, bottom = 1.dp),
+                            color = p.inkSecondary, fontSize = 10.5.sp, lineHeight = 14.sp, maxLines = 1)
+                    }
+                }
+                if (menu) DropdownMenu(expanded = true, onDismissRequest = { menu = false }, containerColor = p.elevatedCardSurface) {
+                    DropdownMenuItem(text = { Text("回复") }, leadingIcon = { Icon(LinDoIcons.Reply, null, Modifier.size(18.dp)) },
+                        onClick = { menu = false; reply() })
+                    DropdownMenuItem(text = { Text("复制") }, leadingIcon = { Icon(LinDoIcons.Quote, null, Modifier.size(18.dp)) },
+                        onClick = { menu = false; clipboard.setText(AnnotatedString(msg.text)) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatQuoteBlock(quote: ChatQuote, modifier: Modifier = Modifier) {
+    val p = LocalPalette.current
+    Row(modifier.height(IntrinsicSize.Min).background(p.inkPrimary.copy(alpha = .045f), RoundedCornerShape(4.dp))) {
+        Spacer(Modifier.width(2.dp).fillMaxHeight().background(p.brandGold, CircleShape))
+        Column(Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) {
+            Text(quote.author, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, lineHeight = 18.sp,
+                color = p.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(quote.text, fontSize = 13.sp, lineHeight = 18.sp, color = p.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun ChatComposer(timeline: ChatTimeline, send: () -> Unit) {
+    val p = LocalPalette.current
+    val draft = timeline.state.drafts[timeline.id].orEmpty()
+    val busy = timeline.task == ChatTask.SEND
+    val state = timeline.state
+    val scope = rememberCoroutineScope()
+    var fieldValue by remember(timeline) { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
+    val value = if (draft == fieldValue.text) fieldValue else TextFieldValue(draft, TextRange(draft.length))
+    SideEffect { if (fieldValue.text != draft) fieldValue = value }
+    fun edit(next: TextFieldValue) {
+        fieldValue = next
+        if (next.text != draft) state.drafts[timeline.id] = next.text
+    }
+    val enabled = timeline.ready && !state.paused && !timeline.uploading && timeline.task == null &&
+        (draft.isNotBlank() || state.attachments[timeline.id] != null)
+    timeline.tool?.let { tool ->
+        ChatToolSheet(timeline, tool, pick = {
+            val picker = PlatformMediaPicker.launchPicker
+            if (picker == null) timeline.uploadError = "当前无法选择文件"
+            else picker("*/*") { name, mime, bytes -> scope.launch { timeline.attach(name, mime, bytes) } }
+        }, insert = {
+            edit(value.chatInsert(it))
+            timeline.tool = null
+            timeline.editor.requestFocus()
+        })
+    }
+    val lite = p.isLightweight
+    val shape = RoundedCornerShape(if (lite) 4.dp else 20.dp)
+    HorizontalDivider(thickness = .5.dp, color = p.hairline)
+    timeline.state.replies[timeline.id]?.let { quote ->
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            ChatQuoteBlock(quote, Modifier.weight(1f))
+            IconButton(enabled = !busy, onClick = { timeline.state.replies.remove(timeline.id) }) {
+                Icon(LinDoIcons.Close, "取消回复", Modifier.size(17.dp), p.inkSecondary)
+            }
+        }
+    }
+    ChatUploadStrip(timeline)
+    if (state.chatBar) ChatFormatBar(value, !busy) { edit(it); timeline.editor.requestFocus() }
+    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 10.dp, top = if (state.chatBar) 0.dp else 10.dp, bottom = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Bottom) {
+        IconButton(onClick = { timeline.tool = ChatTool.MENU }, enabled = !busy, modifier = Modifier.size(42.dp)) {
+            Icon(LinDoIcons.Plus, "聊天工具", Modifier.size(22.dp), p.inkSecondary)
+        }
+        val field = Modifier.readerReplySurface(p, shape)
+        BasicTextField(value, ::edit,
+            visualTransformation = if (state.chatRich) ChatRichText else VisualTransformation.None,
+            modifier = Modifier.weight(1f).focusRequester(timeline.editor).then(field)
+                .heightIn(min = 42.dp).padding(horizontal = 14.dp, vertical = 9.dp)
+                .semantics { contentDescription = "输入消息" },
+            readOnly = busy, maxLines = 5, textStyle = TextStyle(color = p.inkPrimary, fontSize = 16.sp, lineHeight = 23.sp),
+            cursorBrush = SolidColor(p.accent), decorationBox = { inner ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (draft.isEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(LinDoIcons.Edit, null, Modifier.size(15.dp), p.inkSecondary)
+                        Text("输入消息", color = p.inkSecondary, fontSize = 14.sp)
+                    }
+                    inner()
+                }
+            })
+        IconButton(
+            onClick = send, enabled = enabled,
+            modifier = Modifier.size(44.dp).then(if (lite) Modifier else Modifier.floatingGlass(p, CircleShape))
+        ) {
+            if (busy) CircularProgressIndicator(Modifier.size(18.dp).semantics { contentDescription = "发送中" }, color = p.brandGold, strokeWidth = 2.dp)
+            else Icon(LinDoIcons.Send, "发送", Modifier.size(20.dp),
+                if (enabled) p.brandGold else p.inkTertiary.copy(alpha = .55f))
+        }
+    }
+}

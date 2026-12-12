@@ -491,7 +491,7 @@ describe("QrLoginModal & AuthModal parity and clean account management", () => {
       })
     );
 
-    const catToggle = findButtonByText(el, "分类");
+    const catToggle = el.querySelector<HTMLButtonElement>('button[aria-label="展开分类筛选"]');
     expect(catToggle).toBeTruthy();
     act(() => {
       catToggle!.click();

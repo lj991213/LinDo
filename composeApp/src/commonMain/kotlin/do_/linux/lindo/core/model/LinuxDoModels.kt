@@ -450,7 +450,8 @@ data class PostItemModel(
     val bookmarkName: String? = null,
     val bookmarkReminderAt: String? = null,
     val acceptedAnswer: Boolean = false,
-    val canAcceptAnswer: Boolean = false
+    val canAcceptAnswer: Boolean = false,
+    val createdAtIso: String? = null
 )
 
 /**

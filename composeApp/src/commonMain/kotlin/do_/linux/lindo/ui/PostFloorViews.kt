@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsPropertyKey
@@ -50,7 +51,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import do_.linux.lindo.core.copy.GuestGateScenario
@@ -101,6 +104,64 @@ internal fun mergeMessageBusTopicRefresh(
         posts = mergedPosts,
         streamIds = mergedStreamIds
     )
+}
+
+internal fun Modifier.readerReplySurface(palette: LinDoThemePalette, shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(20.dp)): Modifier =
+    clip(shape)
+        .background(palette.subtleSurface.copy(alpha = .65f))
+        .border(.5.dp, palette.hairline, shape)
+
+private val postTimeFormat = java.time.format.DateTimeFormatter.ofPattern("uuuu/MM/dd HH:mm", java.util.Locale.ROOT)
+
+internal fun formatPostTime(iso: String?, fallback: String, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): String {
+    if (iso.isNullOrBlank()) return fallback
+    return try {
+        java.time.OffsetDateTime.parse(iso.trim()).atZoneSameInstant(zone).format(postTimeFormat)
+    } catch (_: java.time.DateTimeException) {
+        fallback
+    }
+}
+
+@Composable
+internal fun PostItemModel.postTimeLabel(): String {
+    if (!CommunityCustomization.preferences.showExactPostTime) return createdAtText
+    val zone = java.time.ZoneId.systemDefault()
+    return remember(createdAtIso, createdAtText, zone) { formatPostTime(createdAtIso, createdAtText, zone) }
+}
+
+/** The two children are the author and the trailing floor metadata, in that order. */
+@Composable
+internal fun PostHeaderLine(
+    exactTime: Boolean,
+    gap: Dp,
+    alignByBaseline: Boolean = false,
+    content: @Composable (Modifier, Modifier) -> Unit
+) {
+    if (!exactTime) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val alignment = if (alignByBaseline) Modifier.alignByBaseline() else Modifier
+            content(Modifier.weight(1f).then(alignment), alignment)
+        }
+        return
+    }
+    // Measure the actual floor, timestamp and controls once. Keep at least ~7 glyphs for the author.
+    Layout(modifier = Modifier.fillMaxWidth(), content = { content(Modifier.fillMaxWidth(), Modifier) }) { children, constraints ->
+        val width = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val meta = children[1].measure(loose)
+        val remaining = width - meta.width - gap.roundToPx()
+        val stacked = remaining < 108.sp.roundToPx()
+        val author = children[0].measure(loose.copy(maxWidth = if (stacked) width else remaining))
+        val height = if (stacked) author.height + 2.dp.roundToPx() + meta.height else maxOf(author.height, meta.height)
+        layout(width, height) {
+            author.placeRelative(0, if (stacked) 0 else (height - author.height) / 2)
+            meta.placeRelative(width - meta.width, if (stacked) height - meta.height else (height - meta.height) / 2)
+        }
+    }
 }
 
 @Composable
@@ -174,9 +235,10 @@ internal fun PostSmallActionTimelineStrip(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        if (post.createdAtText.isNotBlank()) {
+        val time = post.postTimeLabel()
+        if (time.isNotBlank()) {
             Text(
-                text = post.createdAtText,
+                text = time,
                 fontSize = 11.sp,
                 color = palette.inkTertiary,
                 maxLines = 1,
@@ -262,10 +324,11 @@ internal fun PostDeletedTombstoneRow(
             }
             Spacer(modifier = Modifier.width(4.dp))
         }
+        val time = post.postTimeLabel()
         Text(
             text = buildString {
-                if (post.createdAtText.isNotBlank()) {
-                    append(post.createdAtText)
+                if (time.isNotBlank()) {
+                    append(time)
                     append(" ")
                 }
                 if (post.postNumber > 1) {
@@ -909,10 +972,11 @@ private fun PostInlineChildReplyRow(
     val palette = LocalPalette.current
     val childCleanText = remember(child.cookedHtml) { postPreviewText(child.cookedHtml) }
     val childIsOp = child.isTopicOwner || child.username.equals(opUsername, ignoreCase = true)
-    val childFloorMeta = remember(child.postNumber, child.createdAtText) {
+    val childTime = child.postTimeLabel()
+    val childFloorMeta = remember(child.postNumber, childTime) {
         listOfNotNull(
             child.postNumber.takeIf { it > 0 }?.let { LinDoReaderCopy.FLOOR_LABEL.format(it) },
-            child.createdAtText.takeIf { it.isNotBlank() }
+            childTime.takeIf { it.isNotBlank() }
         ).joinToString(" · ")
     }
     val childLiked = likedOverride ?: child.likedByMe
@@ -985,7 +1049,8 @@ private fun PostInlineChildReplyRow(
             PostInlineChildReplyHeader(
                 displayName = child.displayName?.takeIf { it.isNotBlank() } ?: child.username,
                 isOp = childIsOp,
-                floorMeta = childFloorMeta
+                floorMeta = childFloorMeta,
+                exactTime = childTime != child.createdAtText
             )
             if (childCleanText.isNotBlank()) {
                 Spacer(modifier = Modifier.height(3.dp))
@@ -1014,15 +1079,13 @@ private fun PostInlineChildReplyRow(
 private fun PostInlineChildReplyHeader(
     displayName: String,
     isOp: Boolean,
-    floorMeta: String
+    floorMeta: String,
+    exactTime: Boolean
 ) {
     val palette = LocalPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+    PostHeaderLine(exactTime, gap = 6.dp) { author, meta ->
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = author,
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.5.dp)
         ) {
@@ -1048,19 +1111,20 @@ private fun PostInlineChildReplyHeader(
                 )
             }
         }
-        Spacer(modifier = Modifier.width(6.dp))
         Row(
+            modifier = meta,
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             if (floorMeta.isNotEmpty()) {
                 Text(
                     text = floorMeta,
-                    fontSize = 12.sp,
+                    modifier = if (exactTime) Modifier.weight(1f, fill = false) else Modifier,
+                    fontSize = if (exactTime) 11.sp else 12.sp,
                     lineHeight = 14.sp,
                     color = palette.inkTertiary,
-                    maxLines = 1,
-                    softWrap = false
+                    textAlign = TextAlign.End,
+                    softWrap = exactTime
                 )
             }
             Icon(

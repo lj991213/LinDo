@@ -908,17 +908,15 @@ class PreLaunchFullAppUiE2ETest {
                 }
                 return node.fetchSemanticsNode().positionInRoot.y + layouts.single().firstBaseline
             }
-            val categoryBaseline = baseline("分类")
-            for (label in listOf("动态", "热门")) {
-                assertTrue(kotlin.math.abs(baseline(label) - categoryBaseline) <= 1f,
-                    "$label and 分类 must share a baseline")
-            }
-            val iconCenters = listOf("展开分类筛选", "刷新列表", "切换列表展示形式").map { description ->
-                onNodeWithContentDescription(description, useUnmergedTree = true)
-                    .fetchSemanticsNode().boundsInRoot.center.y
+            assertTrue(kotlin.math.abs(baseline("动态") - baseline("热门")) <= 1f)
+            val iconCenters = listOf("展开分类筛选", "按标签浏览", "刷新列表", "切换列表展示形式").map { description ->
+                val bounds = onNodeWithContentDescription(description, useUnmergedTree = true)
+                    .fetchSemanticsNode().boundsInRoot
+                assertTrue(bounds.width >= 17f, "$description icon is too small")
+                bounds.center.y
             }
             assertTrue(iconCenters.max() - iconCenters.min() <= 1f,
-                "Category arrow, refresh and layout icons must share a center")
+                "Category, tag, refresh and layout icons must share a center")
         }
         savePreviewSnapshotIfConfigured("e2e_5_compact_mobile_feed.png")
         onEdt { AppAppearance.appearance = "dark" }
@@ -929,6 +927,13 @@ class PreLaunchFullAppUiE2ETest {
 
         // Switch compact bottom tabs and return to Home
         onNodeWithText("发现").edtClick()
+        waitForText("社区版块")
+        onNodeWithText("微应用").edtAssertDisplayed()
+        savePreview("discover-microapps")
+        onNodeWithText("微应用").edtClick()
+        waitForText("浏览全部微应用")
+        onNodeWithContentDescription("返回").edtClick()
+        waitForTextGone("浏览全部微应用")
         waitForText("社区版块")
         onNodeWithText("首页").edtClick()
         waitForText("预发版归档历史公告锁定贴")

@@ -15,7 +15,7 @@ function page({path='/',challenge=false,preload=null,response,legacyThrows=false
   fetch:async()=>{calls++;return response?response(calls):{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})};}});
  context.window=context;
  if(legacyThrows) context.Discourse={__container__:{lookup(){throw Error('legacy removed');}}};
- return {poll(owner='unchanged-cookie'){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+')',context));},
+ return {poll(owner='unchanged-cookie',localOnly=false){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+','+localOnly+')',context));},
   tick(ms){now+=ms;},get calls(){return calls;},context};
 }
 test('string and object preloads both complete immediately without requests',()=>{
@@ -83,4 +83,18 @@ test('a blocked identity lookup is distinct from the visible page and only a man
  const p=page({response:n=>n===1?{status:403,headers:{get:()=>'challenge'}}:{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})}});
  p.poll();await flush();for(let i=0;i<5;i++)assert.equal(p.poll().state,'lookupChallenge');assert.equal(p.calls,1);
  p.poll('manual');await flush();assert.equal(p.poll('manual').state,'ready');assert.equal(p.calls,2);
+});
+
+test('early login navigation signals read the document only and never start or reset an HTTP probe',async()=>{
+ const ready=page({preload:user,scriptPreload:true});
+ assert.equal(ready.poll('doc',true).state,'ready');
+ assert.equal(ready.calls,0);
+ const p=page();
+ for(let i=0;i<6;i++) p.poll('early',true);
+ assert.equal(p.calls,0);
+ assert.equal(p.poll('normal').state,'waiting');
+ await flush();
+ p.poll('early',true);
+ assert.equal(p.poll('normal').state,'ready');
+ assert.equal(p.calls,1);
 });

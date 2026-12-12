@@ -48,6 +48,8 @@ class RedEnvelopeAndMiniAppEmbedTest {
 
         assertTrue(isCompactBrowseWebUrl("https://credit.linux.do/redenvelope/123456"))
         assertTrue(isCompactBrowseWebUrl("https://cdk.linux.do/receive/gift-1"))
+        assertFalse(isCompactBrowseWebUrl("https://linux.do/apps"))
+        assertFalse(isCompactBrowseWebUrl("https://linux.do/apps/?sort=top"))
         assertTrue(isCompactBrowseWebUrl("https://linux.do/apps/019a"))
         assertFalse(isCompactBrowseWebUrl("https://credit.linux.do/"))
         assertFalse(isCompactBrowseWebUrl("https://cdk.linux.do/"))

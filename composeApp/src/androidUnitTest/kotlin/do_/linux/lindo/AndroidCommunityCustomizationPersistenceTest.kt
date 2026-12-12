@@ -126,6 +126,7 @@ class AndroidCommunityCustomizationPersistenceTest {
             discoverSectionOrder = customOrder,
             hideMascot = true,
             expandFloorRepliesByDefault = true,
+            showExactPostTime = true,
             compactAdjacentReplyQuote = false
         )
 
@@ -135,6 +136,7 @@ class AndroidCommunityCustomizationPersistenceTest {
         assertEquals("PROFILE,HOME,DISCOVER,PUBLISH,MESSAGES", prefs.getString("ui_nav_order", null))
         assertEquals(true, prefs.getBoolean("ui_hide_mascot", false))
         assertEquals(true, prefs.getBoolean("ui_expand_floor_replies_by_default", false))
+        assertEquals(true, prefs.getBoolean("ui_show_exact_post_time", false))
         assertEquals(false, prefs.getBoolean("ui_compact_adjacent_reply_quote", true))
 
         // Reset in-memory state to defaults, then verify restore reconstructs exact persisted prefs

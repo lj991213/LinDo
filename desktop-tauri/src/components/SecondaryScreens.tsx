@@ -5,6 +5,7 @@ import {
   DiscoverSectionOrderSettings,
   NavigationOrderSettings,
 } from "./NavigationOrderSettings";
+import { KeyboardIcon, ShortcutGuide } from "./ShortcutGuide";
 import { discoverSectionOrder } from "../lib/customization";
 import type { DiscoverSectionId } from "../lib/types";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -35,6 +36,7 @@ import {
   observeCookedForumImages,
   TRANSPARENT_1PX_GIF,
   useForumImageSrc,
+  discardFailedBlob,
 } from "../lib/forumMedia";
 import { observeCookedRichContent } from "../lib/richDecorators";
 import {
@@ -90,6 +92,8 @@ import {
   fetchNotificationsPage,
   fetchPendingPosts,
   fetchPrivateMessages,
+  type PrivateMailbox,
+  type PrivateMessageSummary,
   fetchPublicUserProfile,
   getEchStatus,
   clearNetworkMemory,
@@ -820,6 +824,7 @@ export const AvatarWithFlair: React.FC<{
   flair?: FlairInfo | null;
   sizePx?: number;
   className?: string;
+  allowOriginFallback?: boolean;
 }> = React.memo(({
   username,
   avatarTemplate,
@@ -828,6 +833,7 @@ export const AvatarWithFlair: React.FC<{
   flair,
   sizePx = 36,
   className = "",
+  allowOriginFallback = true,
 }) => {
   const { lightweight, enableAnimations } = useUiVisualMode();
   const flairVis = !lightweight && sizePx >= 28 ? resolveFlairVisual(flair) : null;
@@ -883,6 +889,10 @@ export const AvatarWithFlair: React.FC<{
   const handleStaticError = () => {
     const failedKey = staticAvatarSrc;
     if (!failedKey) return;
+    if (!allowOriginFallback) {
+      setFallbackState({ key: failedKey, stage: "letter", bridgedUrl: null });
+      return;
+    }
     if (loggedAvatarFallbackUrls.size < 20 && !loggedAvatarFallbackUrls.has(failedKey)) {
       loggedAvatarFallbackUrls.add(failedKey);
       diagLog(
@@ -1760,6 +1770,16 @@ export const DiscoverView: React.FC<{
       icon: <LinDoIcons.Sparkles size={19} />,
     },
     {
+      title: "应用广场",
+      sub: "微应用与本地收藏",
+      url: "https://linux.do/apps",
+      color: "#D97706",
+      requiresAuth: false,
+      guestTitle: "",
+      guestSub: "",
+      icon: <LinDoIcons.AppsGrid size={19} />,
+    },
+    {
       title: "社区 Wiki",
       sub: "共建指南与文档库",
       url: "https://wiki.linux.do/",
@@ -1808,6 +1828,15 @@ export const DiscoverView: React.FC<{
         >
           发现
         </h1>
+        <button
+          type="button"
+          onClick={() => onOpenPortalUrl("https://linux.do/apps", false, "", "")}
+          title="应用广场"
+          className="lindo-no-drag lindo-interactive ml-auto mr-3 flex h-9 items-center gap-1.5 rounded-md px-1.5 text-[14px] font-medium"
+          style={{ color: "var(--ink-primary)" }}
+        >
+          <LinDoIcons.AppsGrid size={18} />微应用
+        </button>
         <button
           type="button"
           onClick={onOpenGlobalSearch}
@@ -2226,7 +2255,7 @@ export const MessagesView: React.FC<{
   onInspectBadge?: (badge: GrantedBadge) => void;
   onOpenAuth: () => void;
   chatUnread?: boolean;
-  onOpenChat: () => void;
+  onOpenChat: (id?: number) => void;
   onTriggerVerify?: () => void;
   cfAttentionNeeded?: boolean;
   lastVerifiedAtMs?: number | null;
@@ -2263,14 +2292,17 @@ export const MessagesView: React.FC<{
   const [catFilter, setCatFilter] = useState<
     "ALL" | "UNREAD" | "REPLY" | "REACTION" | "MENTION" | "SYSTEM"
   >("ALL");
-  const [pmBox, setPmBox] = useState<"inbox" | "sent" | "archive">("inbox");
+  const [pmBox, setPmBox] = useState<PrivateMailbox>("inbox");
 
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [nextNotifsUrl, setNextNotifsUrl] = useState<string | null>(null);
   const [hasMoreNotifs, setHasMoreNotifs] = useState(false);
   const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
   const [notifsLoadMoreErr, setNotifsLoadMoreErr] = useState<string | null>(null);
-  const [pmList, setPmList] = useState<TopicSummary[]>([]);
+  const [pmList, setPmList] = useState<PrivateMessageSummary[]>([]);
+  // Reuse a loaded mailbox only when cancelling a composer opened from that mailbox.
+  const pmResume = useRef<{ owner: string; box: PrivateMailbox; nonce: number; top: number } | null>(null);
+  const [movingPm, setMovingPm] = useState<number | null>(null);
   const [pmPage, setPmPage] = useState(0);
   const [pmHasMore, setPmHasMore] = useState(false);
   const [loadingMorePms, setLoadingMorePms] = useState(false);
@@ -2488,7 +2520,14 @@ export const MessagesView: React.FC<{
     }
   };
 
-  const loadPms = async (box: "inbox" | "sent" | "archive" = pmBox) => {
+  const selectMailbox = (box: PrivateMailbox) => {
+    if (box === pmBox) return;
+    setPmBox(box);
+    setPmActionNotice(null);
+    msgScrollRef.current?.scrollTo?.({ top: 0 });
+  };
+
+  const loadPms = async (box: PrivateMailbox = pmBox) => {
     if (!isAuthorized || !currentUser?.username) return;
     const generation = ++messageListRequest.current;
     setLoadingMorePms(false);
@@ -2618,6 +2657,7 @@ export const MessagesView: React.FC<{
     Boolean(pmRecipient.trim() || pmTitle.trim() || pmBody.trim());
 
   const guardPmExit = (action: () => void) => {
+    if (pmSending || pmUploading) return;
     if (hasUnsavedPmContent) {
       setPmPendingExitAction(() => action);
     } else {
@@ -2676,8 +2716,17 @@ export const MessagesView: React.FC<{
   }, [lastVerifiedAtMs, loading, subTab, pmBox]);
 
   useEffect(() => {
-    if (subTab === "PM") loadPms(pmBox);
-    else if (subTab === "NOTIFICATIONS") loadNotifications(false);
+    if (subTab === "COMPOSE_PM" && isAuthorized) return;
+    const resume = pmResume.current;
+    pmResume.current = null;
+    if (subTab === "PM") {
+      if (isAuthorized && resume && resume.owner === currentUser?.username &&
+          resume.box === pmBox && resume.nonce === pmRefreshNonce) {
+        msgScrollRef.current?.scrollTo?.({ top: resume.top });
+        return;
+      }
+      void loadPms(pmBox);
+    } else if (subTab === "NOTIFICATIONS") void loadNotifications(false);
   }, [isAuthorized, subTab, pmBox, currentUser?.username, pmRefreshNonce]);
 
   const lastHandledNotifNonceRef = useRef(notifRefreshNonce);
@@ -2768,7 +2817,7 @@ export const MessagesView: React.FC<{
             className="text-[19px] font-bold tracking-tight"
             style={{ color: "var(--ink-primary)" }}
           >
-            消息
+            {isAuthorized && subTab === "PM" && pmBox === "archive" ? "已归档" : "消息"}
           </h2>
           <div className="lindo-no-drag flex items-center gap-1">
             {!isAuthorized ? (
@@ -2822,22 +2871,23 @@ export const MessagesView: React.FC<{
                     setPmFeedback(null);
                     setPmPreviewMode(false);
                     setPmEmojiOpen(false);
+                    if (subTab === "PM" && currentUser?.username && !loading && !loadError) {
+                      pmResume.current = {
+                        owner: currentUser.username, box: pmBox, nonce: pmRefreshNonce,
+                        top: msgScrollRef.current?.scrollTop ?? 0,
+                      };
+                    }
                     setSubTab(subTab === "COMPOSE_PM" ? "PM" : "COMPOSE_PM");
                   };
                   if (subTab === "COMPOSE_PM") guardPmExit(switchSub);
                   else switchSub();
                 }}
-                className="lindo-interactive flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold"
+                title={subTab === "COMPOSE_PM" ? "返回私信箱" : "写私信"}
+                aria-label={subTab === "COMPOSE_PM" ? "返回私信箱" : "写私信"}
+                className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
                 style={{ color: "var(--active-chip-text)" }}
               >
-                {subTab === "COMPOSE_PM" ? (
-                  <span>返回私信箱</span>
-                ) : (
-                  <>
-                    <LinDoIcons.Plus size={13.5} />
-                    <span>写私信</span>
-                  </>
-                )}
+                {subTab === "COMPOSE_PM" ? <LinDoIcons.ArrowLeft size={19} /> : <LinDoIcons.Edit size={18} />}
               </button>
             )}
             {onToggleReaderCollapse && (() => {
@@ -2887,7 +2937,7 @@ export const MessagesView: React.FC<{
                       if (t.key === "CHAT") onOpenChat();
                       else setSubTab(t.key as any);
                     };
-                    if (subTab === "COMPOSE_PM" && t.key !== "PM") guardPmExit(go);
+                    if (subTab === "COMPOSE_PM") guardPmExit(go);
                     else go();
                   }}
                   className="relative pb-2 transition-colors cursor-pointer"
@@ -2946,32 +2996,50 @@ export const MessagesView: React.FC<{
         </div>
       )}
 
-      {/* 私信箱三级切换：收件箱 | 已发送 | 归档 */}
+      {/* 私信箱切换 */}
       {isAuthorized && subTab === "PM" && (
         <div className="lindo-hairline-b shrink-0">
-        <div className="lindo-feed-centered-track no-scrollbar flex items-center gap-1.5 overflow-x-auto px-3.5 py-2" style={centeredTrackStyle}>
-          {[
-            { key: "inbox", label: "收件箱" },
-            { key: "sent", label: "已发送" },
-            { key: "archive", label: "已归档" },
-          ].map((b) => {
-            const selected = pmBox === b.key;
-            return (
-              <button
-                key={b.key}
-                type="button"
-                onClick={() => setPmBox(b.key as any)}
-                className="shrink-0 rounded-full px-3 py-1 text-[12px] font-medium transition-colors cursor-pointer"
-                style={{
-                  backgroundColor: selected ? "var(--active-chip-bg)" : "var(--subtle-surface)",
-                  color: selected ? "var(--active-chip-text)" : "var(--ink-secondary)",
-                }}
-              >
-                {b.label}
-              </button>
-            );
-          })}
-        </div>
+          <div className="lindo-feed-centered-track flex items-center gap-2 px-3.5 py-1.5" style={centeredTrackStyle}>
+            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+              {([
+                { key: "inbox", label: "收件箱" },
+                { key: "sent", label: "已发送" },
+                { key: "new", label: "新消息" },
+                { key: "unread", label: "未读" },
+              ] as const).map((b) => {
+                const selected = pmBox === b.key;
+                return (
+                  <button
+                    key={b.key}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => selectMailbox(b.key)}
+                    className="shrink-0 rounded-full px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: selected ? "var(--active-chip-bg)" : "var(--subtle-surface)",
+                      color: selected ? "var(--active-chip-text)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {b.label}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              aria-label="已归档"
+              title="已归档"
+              aria-pressed={pmBox === "archive"}
+              onClick={() => selectMailbox("archive")}
+              className="lindo-interactive flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+              style={{
+                backgroundColor: pmBox === "archive" ? "var(--active-chip-bg)" : undefined,
+                color: pmBox === "archive" ? "var(--active-chip-text)" : "var(--ink-secondary)",
+              }}
+            >
+              <LinDoIcons.Archive size={18} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -3461,6 +3529,7 @@ export const MessagesView: React.FC<{
                       setPmRecipient("");
                       setPmTitle("");
                       setPmBody("");
+                      pmResume.current = null;
                       setSubTab("PM");
                       if (tid > 0) onOpenNotificationTopic(tid, pmTitle, 1);
                       else setPmActionNotice("私信已提交审核");
@@ -3575,15 +3644,12 @@ export const MessagesView: React.FC<{
           ) : subTab === "PM" ? (
             pmList.length === 0 ? (
               <div className="p-12 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
-                {pmBox === "sent"
-                  ? "暂无已发送私信"
-                  : pmBox === "archive"
-                    ? "暂无已归档私信"
-                    : "收件箱暂无私信"}
+                {{ inbox: "暂无私信", sent: "暂无已发送私信", new: "暂无新私信", unread: "暂无未读私信", archive: "暂无已归档私信" }[pmBox]}
               </div>
             ) : (
               <div>
                 {pmList.map((pm) => {
+                const contact = pm.recipients[0] ?? pm.originalPoster;
                 const selected = selectedTopicId === pm.id;
                 const canArchiveToggle = pmBox === "inbox" || pmBox === "archive";
                 return (
@@ -3603,33 +3669,31 @@ export const MessagesView: React.FC<{
                         className="cursor-pointer flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left"
                       >
                         <AvatarWithFlair
-                          username={pm.originalPoster.username}
-                          avatarTemplate={pm.originalPoster.avatarTemplate}
-                          animatedAvatar={pm.originalPoster.animatedAvatar}
+                          username={contact.username}
+                          avatarTemplate={contact.avatarTemplate}
+                          animatedAvatar={contact.animatedAvatar}
                           sizePx={36}
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            {(pm.unseen || pm.unreadPosts > 0) && (
+                              <span className="h-[7px] w-[7px] shrink-0 rounded-full" role="img" aria-label="未读"
+                                style={{ backgroundColor: "var(--brand-gold)" }} />
+                            )}
                             <span
-                              className="truncate text-[13.6px] font-semibold"
+                              className={`line-clamp-2 break-words text-[14px] leading-5 ${pm.unseen || pm.unreadPosts > 0 ? "font-semibold" : "font-medium"}`}
                               style={{ color: "var(--ink-primary)" }}
                             >
                               {pm.title}
                             </span>
-                            {pm.unreadPosts > 0 && (
-                              <span
-                                className="h-2 w-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: "var(--brand-gold)" }}
-                              />
-                            )}
                           </div>
-                          <div
-                            className="mt-0.5 flex items-center justify-between text-[11.5px]"
-                            style={{ color: "var(--ink-tertiary)" }}
-                          >
-                            <span>@{pm.originalPoster.username}</span>
-                            <span>
-                              {pm.postsCount} 条对话 · {formatRelativeTime(pm.lastPostedAt)}
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>
+                            <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
+                              {contact.name || "@" + contact.username}
+                              {pm.recipients.length > 1 && ` 等 ${pm.recipients.length} 人`}
+                            </span>
+                            <span className="shrink-0">
+                              {pm.postsCount > 1 && `${pm.postsCount} 条 · `}{formatRelativeTime(pm.lastPostedAt)}
                             </span>
                           </div>
                         </div>
@@ -3639,28 +3703,36 @@ export const MessagesView: React.FC<{
                         <button
                           type="button"
                           title={pmBox === "inbox" ? "归档私信" : "移回收件箱"}
-                          onClick={async (e) => {
-                            e.stopPropagation();
+                          aria-label={pmBox === "inbox" ? "归档私信" : "移回收件箱"}
+                          disabled={movingPm !== null}
+                          aria-busy={movingPm === pm.id}
+                          onClick={async () => {
+                            if (movingPm !== null) return;
                             const targetArchive = pmBox === "inbox";
-                            const prevList = pmList;
-                            setPmList((cur) => cur.filter((x) => x.id !== pm.id));
+                            const generation = messageListRequest.current;
+                            setMovingPm(pm.id);
                             try {
                               await archivePrivateMessage(pm.id, targetArchive);
-                              setPmActionNotice(
-                                targetArchive ? "私信已归档" : "已移回收件箱"
-                              );
-                            } catch (err: any) {
-                              setPmList(prevList);
-                              setPmActionNotice(err?.message || "操作未成功");
+                              if (messageListRequest.current !== generation) return;
+                              setPmList((cur) => cur.filter((x) => x.id !== pm.id));
+                              setPmActionNotice(targetArchive ? "私信已归档" : "已移回收件箱");
+                            } catch (err: unknown) {
+                              if (messageListRequest.current === generation) {
+                                setPmActionNotice(err instanceof Error ? err.message : "操作未成功");
+                              }
+                            } finally {
+                              setMovingPm(null);
                             }
                           }}
-                          className="lindo-interactive mr-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                          className="lindo-interactive mr-2 flex h-9 w-9 shrink-0 items-center justify-center rounded-full disabled:opacity-50"
                           style={{ color: "var(--ink-secondary)" }}
                         >
-                          {pmBox === "inbox" ? (
-                            <LinDoIcons.Archive size={15} />
+                          {movingPm === pm.id ? (
+                            <SmoothRefreshIcon spinning size={17} />
+                          ) : pmBox === "inbox" ? (
+                            <LinDoIcons.Archive size={17} />
                           ) : (
-                            <LinDoIcons.Reply size={15} />
+                            <LinDoIcons.Inbox size={18} />
                           )}
                         </button>
                       )}
@@ -3819,7 +3891,7 @@ export const MessagesView: React.FC<{
                             isEarned: true,
                           });
                         } else if (n.chatChannelId) {
-                          onOpenChat();
+                          onOpenChat(n.chatChannelId);
                         } else if ([6, 7, 16].includes(n.notificationType)) {
                           setSubTab("PM");
                         } else if (
@@ -4059,6 +4131,11 @@ export function buildAuthorFeedbackPayload(params: {
   };
 }
 
+function desktopPlatformName() {
+  const platform = typeof document !== "undefined" ? document.documentElement.dataset.platform : undefined;
+  return platform === "windows" ? "Windows" : platform === "linux" ? "Linux" : "macOS";
+}
+
 const AuthorFeedbackModal: React.FC<{
   appVersion: string;
   currentUsername?: string | null;
@@ -4083,11 +4160,8 @@ const AuthorFeedbackModal: React.FC<{
   bodyRef.current = body;
   const uploadSeqRef = useRef(0);
 
-  const platformCode =
-    typeof document !== "undefined" ? document.documentElement.dataset.platform : "macos";
-  const isNonMac = platformCode === "windows" || platformCode === "linux";
-  const platformLabel =
-    platformCode === "windows" ? "Windows" : platformCode === "linux" ? "Linux" : "macOS";
+  const platformLabel = desktopPlatformName();
+  const isNonMac = platformLabel !== "macOS";
   const submitShortcut = isNonMac ? "Ctrl+Enter" : "⌘+Enter";
   const isAuthorSelf =
     Boolean(currentUsername) &&
@@ -4597,8 +4671,9 @@ export const ProfileSettingsView: React.FC<{
   lastVerifiedAtMs = null,
   onTriggerVerify,
 }) => {
+  const platformName = desktopPlatformName();
   const [expandedRow, setExpandedRow] = useState<
-    "appearance" | "themeStyle" | "theme" | "density" | "font" | "custom" | null
+    "appearance" | "themeStyle" | "theme" | "density" | "font" | "custom" | "shortcuts" | null
   >(null);
   const [subSheet, setSubSheet] = useState<
     | "bookmarks"
@@ -5278,6 +5353,12 @@ export const ProfileSettingsView: React.FC<{
             />
             <SettingRow
               icon={<LinDoIcons.Sparkles size={19} />}
+              title="个人资料与站点偏好"
+              onClick={() => isAuthorized ? onOpenInAppUrl("https://linux.do/my/preferences")
+                : onRequestGuestLogin("登录后编辑资料", "登录后管理个人资料和通知偏好")}
+            />
+            <SettingRow
+              icon={<LinDoIcons.Sparkles size={19} />}
               title="Connect 保级与成长"
               onClick={() => {
                 if (isAuthorized) onOpenInAppUrl("https://connect.linux.do/");
@@ -5483,7 +5564,6 @@ export const ProfileSettingsView: React.FC<{
                   Aa
                 </span>
               }
-              hideDivider
               expanded={expandedRow === "font"}
               onToggle={() => setExpandedRow(expandedRow === "font" ? null : "font")}
             >
@@ -5494,6 +5574,14 @@ export const ProfileSettingsView: React.FC<{
                 }
               />
             </ExpandableSetting>
+            <ToggleSettingRow
+              icon={<LinDoIcons.Calendar size={19} />}
+              title="显示完整回复时间"
+              hint="按本地时间显示，精确到分钟"
+              checked={preferences.showExactPostTime === true}
+              onChange={showExactPostTime => onUpdatePreferences({ ...preferences, showExactPostTime })}
+              hideDivider
+            />
           </div>
 
           {/* 5. 定制 */}
@@ -5508,6 +5596,9 @@ export const ProfileSettingsView: React.FC<{
                 <ToggleSettingRow title="自动打开首页第一帖"
                   checked={preferences.autoOpenFirstTopic === true}
                   onChange={(autoOpenFirstTopic) => onUpdatePreferences({ ...preferences, autoOpenFirstTopic })} />
+                <ToggleSettingRow title="记住上次查看楼层"
+                  checked={preferences.rememberReadingFloor !== false}
+                  onChange={(rememberReadingFloor) => onUpdatePreferences({ ...preferences, rememberReadingFloor })} />
                 <ToggleSettingRow title="保留多个打开的帖子"
                   checked={Boolean(preferences.keepOpenTopics)}
                   onChange={(keepOpenTopics) => onUpdatePreferences({ ...preferences, keepOpenTopics })} />
@@ -5639,6 +5730,16 @@ export const ProfileSettingsView: React.FC<{
                 )}
               </>
             )}
+            <ExpandableSetting
+              icon={<KeyboardIcon />}
+              title="操作快捷键"
+              value={platformName}
+              fullWidth
+              expanded={expandedRow === "shortcuts"}
+              onToggle={() => setExpandedRow(expandedRow === "shortcuts" ? null : "shortcuts")}
+            >
+              <ShortcutGuide platform={platformName} keepOpenTopics={preferences.keepOpenTopics} />
+            </ExpandableSetting>
             <SettingRow
               icon={<LinDoIcons.MessageCircle size={19} />}
               title="问题与建议反馈"
@@ -12283,9 +12384,13 @@ export const ImageLightboxModal: React.FC<{
     baseX: 0,
     baseY: 0,
   });
-  const displaySrc = useForumImageSrc(currentSrc);
+  const [failedImage, setFailedImage] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const fail = useCallback(() => setFailedImage(currentSrc), [currentSrc]);
+  const displaySrc = useForumImageSrc(currentSrc, "", attempt, fail);
 
   useEffect(() => {
+    setFailedImage("");
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setNaturalSize({ w: 0, h: 0 });
@@ -12369,8 +12474,8 @@ export const ImageLightboxModal: React.FC<{
 
   const handleCopyImage = async () => {
     try {
-      const targetUrl = displaySrc || currentSrc;
-      const resp = await fetch(targetUrl);
+      if (!displaySrc || failedImage === currentSrc) return;
+      const resp = await fetch(displaySrc);
       const blob = await resp.blob();
       let pngBlob = blob;
       if (blob.type !== "image/png" && typeof createImageBitmap === "function") {
@@ -12401,8 +12506,8 @@ export const ImageLightboxModal: React.FC<{
 
   const handleSaveImage = async () => {
     try {
-      const targetUrl = displaySrc || currentSrc;
-      const resp = await fetch(targetUrl);
+      if (!displaySrc || failedImage === currentSrc) return;
+      const resp = await fetch(displaySrc);
       const blob = await resp.blob();
       const blobUrl = URL.createObjectURL(blob);
       const rawName = currentSrc.split("/").pop()?.split("?")[0] || `lindo-image-${Date.now()}.png`;
@@ -12480,8 +12585,13 @@ export const ImageLightboxModal: React.FC<{
         className="flex flex-1 items-center justify-center overflow-hidden w-full"
         onClick={onClose}
       >
+        {failedImage === currentSrc && <button className="lindo-retry-image" type="button"
+          onClick={e => { e.stopPropagation(); discardFailedBlob(currentSrc, displaySrc); setFailedImage(""); setAttempt(v => v + 1); }}>重试图片</button>}
         <img
-          src={displaySrc}
+          key={currentSrc + ":" + attempt}
+          hidden={failedImage === currentSrc}
+          onError={fail}
+          src={displaySrc || undefined}
           alt=""
           draggable={false}
           onLoad={(e) => {
@@ -12590,6 +12700,7 @@ export const ImageLightboxModal: React.FC<{
         <span className="h-3.5 w-[0.5px] bg-white/20" />
         <button
           type="button"
+          disabled={!displaySrc || failedImage === currentSrc}
           onClick={() => void handleCopyImage()}
           title={copiedMode === "image" ? "已复制图片" : "复制图片"}
           aria-label="复制图片"
@@ -12614,6 +12725,7 @@ export const ImageLightboxModal: React.FC<{
         </button>
         <button
           type="button"
+          disabled={!displaySrc || failedImage === currentSrc}
           onClick={() => void handleSaveImage()}
           title={copiedMode === "saved" ? "已保存图片" : "保存图片"}
           aria-label="保存图片"

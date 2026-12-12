@@ -523,6 +523,42 @@ describe("Regression Audit Fixes (#153/#154)", () => {
     expect(el.querySelector('[data-inline-reply-id="1081"]')).toBeNull();
   });
 
+  it("toggles local creation time on the current floor and inline reply without loading them again", () => {
+    const parentTime = new Date(2026, 10, 10, 23, 59, 12).toISOString();
+    const replyTime = new Date(2026, 10, 11, 1, 7, 45).toISOString();
+    const detail = makeDetail([
+      makePost(101, 1, { createdAt: parentTime, replyCount: 1 }),
+      makePost(102, 2, { createdAt: replyTime, replyToPostNumber: 1, cookedHtml: "<p>日期测试</p>" }),
+    ]);
+    const el = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(el);
+    mountedRoots.push({ root, el });
+    const base = { ...baseReaderProps(), detail, expandFloorRepliesByDefault: true };
+    const render = (showExactPostTime?: boolean) => act(() => {
+      root.render(React.createElement(TopicReaderPane, { ...base, showExactPostTime }));
+    });
+    render();
+    expect(el.textContent).not.toContain("2026/11/10 23:59");
+    expect(el.textContent).not.toContain("2026/11/11 01:07");
+    const calls = invokeMock.mock.calls.length;
+    render(true);
+    expect(el.querySelector('[data-floor="1"] time')?.textContent).toBe("2026/11/10 23:59");
+    expect(el.querySelector('[data-floor="2"] time')?.textContent).toBe("2026/11/11 01:07");
+    expect(el.querySelector('[data-inline-reply-id="102"] time')?.textContent).toBe("2026/11/11 01:07");
+    for (const [selector, number] of [
+      ['[data-floor="1"]', 1], ['[data-floor="2"]', 2], ['[data-inline-reply-id="102"]', 2],
+    ] as const) {
+      const time = el.querySelector(selector + " time")!;
+      expect(time.parentElement?.textContent).toBe(`#${number} · ${time.textContent}`);
+      expect(time.getAttribute("datetime")).toBe(number === 1 ? parentTime : replyTime);
+    }
+    expect(el.querySelector('[data-inline-reply-id="102"] time')?.closest("button")?.title).toBe("定位至 #2 楼");
+    render(false);
+    expect(el.textContent).not.toContain("2026/11/10 23:59");
+    expect(el.textContent).not.toContain("2026/11/11 01:07");
+    expect(invokeMock.mock.calls.length).toBe(calls);
+  });
+
   it("collapses floor inline replies by default and honors expandFloorRepliesByDefault=true", () => {
     const post1 = makePost(2001, 1, { username: "alice", replyCount: 1 });
     const post2 = makePost(2002, 2, {

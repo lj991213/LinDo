@@ -180,10 +180,14 @@ pub struct UserPreferences {
     pub auto_open_first_topic: bool,
     #[serde(default)]
     pub keep_open_topics: bool,
+    #[serde(default = "default_true")]
+    pub remember_reading_floor: bool,
     #[serde(default)]
     pub hide_mascot: bool,
     #[serde(default)]
     pub expand_floor_replies_by_default: bool,
+    #[serde(default)]
+    pub show_exact_post_time: bool,
     #[serde(default = "default_true")]
     pub compact_adjacent_reply_quote: bool,
     #[serde(default)]
@@ -281,8 +285,10 @@ impl Default for UserPreferences {
             show_home_motto: false,
             auto_open_first_topic: false,
             keep_open_topics: false,
+            remember_reading_floor: true,
             hide_mascot: false,
             expand_floor_replies_by_default: false,
+            show_exact_post_time: false,
             compact_adjacent_reply_quote: true,
             floating_refresh_button: false,
             floating_refresh_edge: default_floating_refresh_edge(),
@@ -834,6 +840,17 @@ mod tests {
     }
 
     #[test]
+    fn reading_position_is_independent_of_tabs_and_can_be_disabled() {
+        let mut old: UserPreferences = serde_json::from_str("{}").unwrap();
+        assert!(old.remember_reading_floor);
+        assert!(!old.keep_open_topics);
+        old.remember_reading_floor = false;
+        let serialized = serde_json::to_value(&old).unwrap();
+        assert_eq!(serialized["rememberReadingFloor"], false);
+        assert!(!serde_json::from_value::<UserPreferences>(serialized).unwrap().remember_reading_floor);
+    }
+
+    #[test]
     fn auto_open_first_topic_defaults_off_and_preserves_an_explicit_opt_in() {
         let old: UserPreferences = serde_json::from_str("{}").unwrap();
         assert!(!old.auto_open_first_topic);
@@ -1050,6 +1067,7 @@ mod tests {
     fn floating_refresh_preferences_default_off_and_roundtrip() {
         let legacy_prefs: UserPreferences = serde_json::from_str(r#"{"appearance":"dark"}"#).unwrap();
         assert!(!legacy_prefs.floating_refresh_button);
+        assert!(!legacy_prefs.show_exact_post_time);
         assert!(!legacy_prefs.expand_floor_replies_by_default);
         assert!(legacy_prefs.compact_adjacent_reply_quote);
         assert_eq!(legacy_prefs.floating_refresh_edge, "right");
@@ -1062,6 +1080,7 @@ mod tests {
         let path = dir.join("tauri_state.json");
         let mut st = PersistedState::default();
         st.preferences.floating_refresh_button = true;
+        st.preferences.show_exact_post_time = true;
         st.preferences.expand_floor_replies_by_default = true;
         st.preferences.compact_adjacent_reply_quote = false;
         st.preferences.floating_refresh_edge = "left".into();
@@ -1076,6 +1095,8 @@ mod tests {
         assert!(raw.contains("\"floatingRefreshYRatio\""));
         let reloaded: PersistedState = serde_json::from_str(&raw).unwrap();
         assert!(reloaded.preferences.floating_refresh_button);
+        assert!(raw.contains("\"showExactPostTime\""));
+        assert!(reloaded.preferences.show_exact_post_time);
         assert!(reloaded.preferences.expand_floor_replies_by_default);
         assert!(!reloaded.preferences.compact_adjacent_reply_quote);
         assert_eq!(reloaded.preferences.floating_refresh_edge, "left");

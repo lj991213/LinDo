@@ -388,6 +388,9 @@ describe("Hide Mascot (隐藏零度娘元素) & Lightweight Theme (轻量主题)
     expect(readerSrc).toContain('data-lazy-reader-loading={label}');
     expect(readerSrc).toContain('<MascotIllustration pose="waiting" sizePx={20} className="lindo-mascot-sway" />');
     expect(readerSrc).toContain('data-reader-loading-bottom="1"');
+    expect(readerSrc).not.toContain("正在加载后续楼层");
+    expect(readerSrc).not.toContain("{label}加载中");
+    expect(readerSrc).toContain("加载中");
     expect(readerSrc).toContain('<MascotIllustration pose="waiting" sizePx={22} className="lindo-mascot-sway" />');
     expect(css).toContain("@keyframes lindo-mascot-sway");
     expect(css).toContain("img.lindo-mascot-sway");

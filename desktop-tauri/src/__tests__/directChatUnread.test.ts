@@ -33,6 +33,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
   let count = 0;
   let unavailable = false;
   let reads = 0;
+  let historyReads = 0;
   const opened: string[] = [];
   mockWindows("main");
   mockIPC((command, args: any) => {
@@ -41,6 +42,10 @@ it("shows incoming direct chat on both entry points until the server confirms it
     if (command === "open_in_app_forum_panel") { opened.push(args.url); return; }
     if (command === "site_request") {
       const path = new URL(args.url).pathname;
+      if (path === "/chat/api/channels/7/messages") {
+        historyReads++;
+        return { status: 200, body: JSON.stringify({ messages: [] }) };
+      }
       if (path === "/chat/api/me/channels") {
         reads++;
         if (unavailable) return { status: 503, body: "" };
@@ -54,7 +59,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
   const root = createRoot(el);
   const dots = () => el.querySelectorAll('[aria-label="有未读聊天"]').length;
   const click = async (label: string) => {
-    const button = Array.from(el.querySelectorAll("button")).find(b => b.textContent === label);
+    const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent === label);
     expect(button).toBeTruthy();
     await act(async () => button!.click());
   };
@@ -76,8 +81,23 @@ it("shows incoming direct chat on both entry points until the server confirms it
     await tick(9000);
     expect(reads).toBe(2);
     await click("聊天");
+    expect(opened).toEqual([]);
+    expect(document.querySelector('[aria-label="社区聊天"]')?.textContent).toContain("会话 7");
+    expect(reads).toBe(2);
+    await click("网页版聊天");
     expect(opened).toEqual(["https://linux.do/chat"]);
     expect(dots()).toBe(2);
+    await act(async () => (document.querySelector(".chat-room") as HTMLButtonElement).click());
+    const event = {type: "channel", channel_id: 7, message: {
+      id: 41, chat_channel_id: 7, user: {username: "Lin"}, created_at: "2026-12-12T09:00:00Z", message: "实时消息",
+    }};
+    await act(async () => { notify(event, 13); notify(event, 14); });
+    expect(document.querySelectorAll(".chat-log article")).toHaveLength(1);
+    expect(document.querySelector(".chat-log")?.textContent).toContain("实时消息");
+    await act(async () => notify({...event, channel_id: 9}, 15));
+    expect(document.querySelector(".chat-jump")?.textContent).toContain("有新消息");
+    expect(historyReads).toBe(1);
+    expect(reads).toBe(2);
 
     unavailable = true;
     subscriptions.get("/chat/user-tracking-state/42")!({ channel_id: 7 }, 12);

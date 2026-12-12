@@ -84,6 +84,12 @@ internal fun LinDoNotificationActions(
     }
 }
 
+internal fun notificationRowTint(isDark: Boolean, unread: Boolean) = when {
+    !unread -> Color.Transparent
+    isDark -> Color(0xFF0E7490).copy(alpha = .22f)
+    else -> Color(0xFF0EA5E9).copy(alpha = .08f)
+}
+
 @Composable
 internal fun LinDoNotificationRow(
     item: UserNotificationItem,
@@ -210,11 +216,7 @@ internal fun LinDoNotificationRow(
     }
 
     val cornerIcon = remember(effectiveItem) { resolveNotificationCornerBadgeIcon(effectiveItem) }
-    val unreadRowTint = if (!effectiveItem.read) {
-        if (palette.isDark) Color(0xFF0E7490).copy(alpha = 0.22f) else Color(0xFF0EA5E9).copy(alpha = 0.08f)
-    } else {
-        Color.Transparent
-    }
+    val unreadRowTint = notificationRowTint(palette.isDark, !effectiveItem.read)
     val cutoutRingColor = if (!effectiveItem.read) {
         if (palette.isDark) Color(0xFF122B35) else Color(0xFFE6F4FE)
     } else {

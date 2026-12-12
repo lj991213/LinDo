@@ -483,6 +483,8 @@ export function classifyForumSpecialEmbed(
   }
 
   // 3. LINUX DO Discourse Mini Apps / MAPPs (`linux.do/apps/...`, `/apps-sandbox/...`, or embedded `linux.do` iframes)
+  // The catalog needs the full browser. Only individual tools belong in a compact panel.
+  if (host === "linux.do" && (lowerPath === "/apps" || lowerPath === "/apps/")) return null;
   const isForumAppHost = host === "linux.do" || host === "mapp.linux.do" || host === "app.linux.do";
   const isMiniAppPath = /^\/(?:apps(?:-sandbox)?|mapp|mini-?apps?)(?:\/|$)/i.test(lowerPath);
   const isNonAppForumAsset = /^\/(?:uploads|images|user_avatar|letter_avatar|t|c|u|users|p|tag|tags)\//i.test(lowerPath);
@@ -1446,6 +1448,7 @@ export function prepareCookedHtmlCached(
     return hit;
   }
   const out = prepareCookedHtml(rawHtml, opts);
+  if (out.includes('src="blob:')) return out;
   if (shortCookedCache.size >= MAX_SHORT_COOKED_CACHE) {
     const oldest = shortCookedCache.keys().next().value;
     if (oldest !== undefined) shortCookedCache.delete(oldest);

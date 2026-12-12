@@ -1,3 +1,5 @@
+import { clearTopicPositions } from "./topicResume";
+import { messageRows, optionValues, type Options } from "./communityTools";
 import { siteEmojiGroup } from "./siteEmojiPacks";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -980,7 +982,7 @@ export async function uploadMediaToSite(
   filename: string,
   mime: string,
   dataBase64: string
-): Promise<{ shortUrl: string; url: string; width: number; height: number; originalFilename: string }> {
+): Promise<{ uploadId?: number; shortUrl: string; url: string; width: number; height: number; originalFilename: string }> {
   const t0 = performance.now();
   const approxBytes = Math.floor((dataBase64.length * 3) / 4);
   const res = await invoke<SiteHttpResponse>("site_upload", { filename, mime, dataBase64 }).catch(err => {
@@ -1038,6 +1040,7 @@ export async function uploadMediaToSite(
     rememberUploadShortUrl(shortUrl, url);
   }
   return {
+    uploadId: parsed.id,
     shortUrl,
     url,
     width: Number(parsed.width || 0),
@@ -1233,7 +1236,7 @@ async function mutateJsonOrThrow(
   }
   const error = extractDiscourseError(data);
   if (error || data?.success === false) throw new SiteError(error || "操作未成功");
-  if (!url.startsWith("https://linux.do/drafts") && !url.startsWith("https://linux.do/notifications/")) {
+  if (!url.startsWith("https://linux.do/drafts") && !url.startsWith("https://linux.do/notifications/") && !url.startsWith("https://linux.do/chat/")) {
     clearTopicDetailCache();
   }
   return data ?? {};
@@ -3678,6 +3681,29 @@ export function normalizeNotificationsLoadMoreUrl(raw: unknown): string | null {
   return `https://linux.do/notifications.json?${query}`;
 }
 
+export async function fetchChatHistory(owner: string, channel: number, before?: number) {
+  const url = "https://linux.do/chat/api/channels/" + channel + "/messages?page_size=30&direction=past" +
+    (before ? "&target_message_id=" + before : "");
+  return messageRows(await getJsonOrThrow(url, false, undefined, owner), channel);
+}
+
+export async function sendChatMessage(channel: number, message: string, replyTo?: number, uploadId?: number): Promise<number> {
+  if (uploadId != null && (!Number.isSafeInteger(uploadId) || uploadId <= 0)) throw new Error("附件无效");
+  if (!message.trim() && !uploadId) throw new Error("请输入消息或附加文件");
+  const form: Record<string, string> = { message };
+  if (replyTo) form.in_reply_to_id = String(replyTo);
+  if (uploadId) form["upload_ids[]"] = String(uploadId);
+  const data = await mutateJsonOrThrow("https://linux.do/chat/" + channel + ".json", "POST", form);
+  if (!Number.isSafeInteger(data?.message_id) || data.message_id <= 0) throw new Error("未确认发送结果，请先刷新核对");
+  return data.message_id;
+}
+
+export async function markChatRead(channel: number, messageId: number) {
+  const result = await mutateJsonOrThrow("https://linux.do/chat/api/channels/" + channel + "/read", "PUT",
+    { message_id: String(messageId) }, { "Discourse-Background": "true" });
+  if (result.success !== true && result.success !== "OK") throw new Error("未能确认已读状态");
+}
+
 export function fetchChatChannels(owner: string): Promise<unknown> {
   return getJsonOrThrow("https://linux.do/chat/api/me/channels", true, undefined, owner);
 }
@@ -4625,17 +4651,23 @@ export async function updateExistingPost(params: {
 
 /* ==================== 8. 私信中心、云端草稿、关注与粉丝、徽章与个人资料 ==================== */
 
+const privateMailboxRoutes = {
+  inbox: "private-messages",
+  sent: "private-messages-sent",
+  new: "private-messages-new",
+  unread: "private-messages-unread",
+  archive: "private-messages-archive",
+} as const;
+export type PrivateMailbox = keyof typeof privateMailboxRoutes;
+
+export type PrivateMessageSummary = TopicSummary & { recipients: TopicPoster[] };
+
 export async function fetchPrivateMessages(
   username: string,
-  box: "inbox" | "sent" | "archive" = "inbox",
+  box: PrivateMailbox = "inbox",
   page = 0
-): Promise<TopicSummary[]> {
-  const segment =
-    box === "sent"
-      ? "private-messages-sent"
-      : box === "archive"
-        ? "private-messages-archive"
-        : "private-messages";
+): Promise<PrivateMessageSummary[]> {
+  const segment = privateMailboxRoutes[box];
   const path = `https://linux.do/topics/${segment}/${encodeURIComponent(username)}.json?page=${page}`;
   const data = await getJsonOrThrow(path);
   const rawTopics: any[] = data?.topic_list?.topics ?? [];
@@ -4643,9 +4675,25 @@ export async function fetchPrivateMessages(
   for (const u of data?.users ?? []) {
     usersMap.set(Number(u.id), u);
   }
+  const asPoster = (u: any): TopicPoster => ({
+    userId: Number(u.id || 0),
+    username: String(u.username || username),
+    name: u.name ? String(u.name) : undefined,
+    avatarTemplate: String(u.avatar_template || ""),
+    animatedAvatar: u.animated_avatar ? String(u.animated_avatar) : null,
+  });
   return rawTopics.map((t) => {
-    const p0 = t.posters?.[0];
-    const u = (p0 && usersMap.get(Number(p0.user_id))) || {};
+    const originalPoster = asPoster(usersMap.get(Number(t.posters?.[0]?.user_id)) ?? {});
+    // Participants include recipients who haven't replied yet. Never fetch profiles per row.
+    const otherUsers = new Map<number, TopicPoster>();
+    if (originalPoster.username.toLowerCase() === username.toLowerCase()) {
+      for (const ref of t.participants?.length ? t.participants : (t.posters ?? [])) {
+        const user = usersMap.get(Number(ref?.user_id));
+        if (user?.username && String(user.username).toLowerCase() !== username.toLowerCase()) {
+          otherUsers.set(Number(user.id), asPoster(user));
+        }
+      }
+    }
     return {
       id: Number(t.id),
       title: String(t.title || ""),
@@ -4655,7 +4703,7 @@ export async function fetchPrivateMessages(
       views: Number(t.views || 0),
       likeCount: Number(t.like_count || 0),
       highestPostNumber: Number(t.highest_post_number || 1),
-      unreadPosts: Number(t.unread_posts || 0),
+      unreadPosts: Number(t.unread_posts ?? t.unread ?? t.new_posts ?? 0),
       unseen: Boolean(t.unseen),
       pinned: false,
       closed: Boolean(t.closed),
@@ -4664,13 +4712,8 @@ export async function fetchPrivateMessages(
       tags: [],
       createdAt: String(t.created_at || ""),
       lastPostedAt: String(t.last_posted_at || t.created_at || ""),
-      originalPoster: {
-        userId: Number(u.id || 0),
-        username: String(u.username || username),
-        name: u.name ? String(u.name) : undefined,
-        avatarTemplate: String(u.avatar_template || ""),
-        animatedAvatar: u.animated_avatar ? String(u.animated_avatar) : null,
-      },
+      originalPoster,
+      recipients: [...otherUsers.values()],
     };
   });
 }
@@ -5369,9 +5412,10 @@ export async function fetchPendingPosts(username: string): Promise<PendingPostIt
     .filter((item) => item.id > 0 || item.title.length > 0 || item.rawText.length > 0);
 }
 
-export async function fetchUserBadges(username: string): Promise<any[]> {
+export async function fetchUserBadges(username: string, background = false): Promise<any[]> {
   const data = await getJsonOrThrow(
-    `https://linux.do/user-badges/${encodeURIComponent(username)}.json?grouped=true`
+    `https://linux.do/user-badges/${encodeURIComponent(username)}.json?grouped=true`,
+    background, undefined, background ? username : undefined
   );
   readBadgeDefinitionsAny(data?.badges);
   const badgeDefs = new Map<number, any>();
@@ -5409,15 +5453,13 @@ export async function fetchUserAccountPreferences(
   username: string
 ): Promise<UserAccountPreferencesSnapshot> {
   const encoded = encodeURIComponent(username);
-  const [userRoot, badgesList] = await Promise.all([
-    getJsonOrThrow(`https://linux.do/u/${encoded}.json`),
-    fetchUserBadges(username).catch(() => []),
-  ]);
-  const u = userRoot?.user || {};
+  const userRoot = await getJsonOrThrow(`https://linux.do/u/${encoded}.json`, false, undefined, username);
+  const u = userRoot?.user;
+  if (u?.username?.toLowerCase() !== username.toLowerCase()) throw new SiteError("当前账号资料不可用");
   const uOpt = u.user_option || {};
-  const badgeTitles = badgesList
-    .filter((b: any) => Boolean(b?.allow_title))
-    .map((b: any) => String(b.name || "").trim())
+  const badgeTitles = parseUserBadgesFromPayload(userRoot)
+    .filter(b => b.allowTitle)
+    .map(b => b.name.trim())
     .filter(Boolean);
   const groupTitles = (u.groups ?? [])
     .map((g: any) => String(g?.title || "").trim())
@@ -5443,6 +5485,8 @@ export async function fetchUserAccountPreferences(
 
   return {
     username: String(u.username || username),
+    options: optionValues(uOpt),
+    canEditBio: typeof u.bio_raw === "string",
     displayName: String(u.name || ""),
     email: String(u.email || ""),
     bioRaw: String(u.bio_raw || ""),
@@ -5471,9 +5515,11 @@ export async function updateUserProfileInfo(
     website?: string;
     hidePresence?: boolean;
     allowPrivateMessages?: boolean;
+    options?: Options;
   }
 ): Promise<void> {
   const form: Record<string, string> = {};
+  for (const [key, value] of Object.entries(optionValues(params.options))) form[key] = String(value);
   if (params.displayName !== undefined) form.name = params.displayName.trim();
   if (params.bioRaw !== undefined) form.bio_raw = params.bioRaw;
   if (params.title !== undefined) form.title = params.title.trim();
@@ -6020,6 +6066,7 @@ export function recordLocalTopicVisit(item: {
 }
 
 export function clearLocalTopicHistory(): void {
+  clearTopicPositions();
   try {
     localStorage.removeItem(LOCAL_HISTORY_STORAGE_KEY);
   } catch {

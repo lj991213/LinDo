@@ -639,6 +639,14 @@ export function resolveForumAssetUrl(raw?: string | null): string {
   return normalized;
 }
 
+export function formatPostTime(iso: string | null | undefined, exact: boolean): string {
+  if (!exact || !iso) return formatRelativeTime(iso);
+  const value = new Date(iso);
+  if (!Number.isFinite(value.getTime()) || !iso.includes("T")) return formatRelativeTime(iso);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${value.getFullYear()}/${pad(value.getMonth()+1)}/${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}`;
+}
+
 export function formatRelativeTime(iso?: string | null): string {
   if (!iso) return "";
   const ts = Date.parse(iso);

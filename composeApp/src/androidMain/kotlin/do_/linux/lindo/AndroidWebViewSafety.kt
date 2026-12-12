@@ -158,6 +158,42 @@ internal class ModalWebViewHostContainer(context: Context) : FrameLayout(context
         clipToPadding = true
     }
 
+    // A fixed, centered child outside the layout viewport cannot be reached by scrolling.
+    // Opt in only for account login. Keep the same WebView, document and native touch mapping.
+    var fitLoginPage = false
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+            }
+        }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val page = liveWebView() ?: return
+        if (!fitLoginPage || measuredWidth <= 0 || measuredHeight <= 0) {
+            page.scaleX = 1f
+            page.scaleY = 1f
+            page.translationX = 0f
+            return
+        }
+        val density = resources.displayMetrics.density
+        val height = maxOf(measuredHeight, kotlin.math.ceil(720f * density).toInt())
+        // Limit landscape width to avoid a desktop breakpoint and an oversized backing store.
+        val width = (measuredWidth.toFloat() * height / measuredHeight)
+            .coerceIn(392f * density, 560f * density).toInt()
+        val scale = minOf(1f, measuredWidth.toFloat() / width, measuredHeight.toFloat() / height)
+        page.measure(
+            MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
+        )
+        page.pivotX = 0f
+        page.pivotY = 0f
+        page.scaleX = scale
+        page.scaleY = scale
+        page.translationX = (measuredWidth - width * scale) / 2f
+    }
+
     fun attachWebView(
         view: WebView,
         backgroundArgb: Int,

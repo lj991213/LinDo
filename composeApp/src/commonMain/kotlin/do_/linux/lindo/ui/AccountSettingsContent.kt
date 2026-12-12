@@ -127,12 +127,13 @@ internal fun AccountPreferencesContent(
     saving: Boolean,
     onPrivacyChange: (Boolean, Boolean) -> Unit,
     onEditProfile: () -> Unit,
-    onOpenWeb: (String) -> Unit
+    onOpenWeb: (String) -> Unit,
+    onOptionChange: (String, Int) -> Unit = { _, _ -> }
 ) {
     AccountSettingsColumn {
         AccountSection("个人资料")
-        AccountDetailRow("昵称与个人资料", "${snapshot.displayName.ifBlank { snapshot.username }} · @${snapshot.username}", web = true, onClick = onEditProfile)
-        AccountDetailRow("个人头衔", snapshot.title.ifBlank { "未设置" }, web = true, onClick = onEditProfile)
+        AccountDetailRow("昵称与个人资料", "${snapshot.displayName.ifBlank { snapshot.username }} · @${snapshot.username}", onClick = onEditProfile)
+        AccountDetailRow("个人头衔", snapshot.title.ifBlank { "未设置" }, onClick = onEditProfile)
         AccountDetailRow("绑定邮箱", snapshot.email.ifBlank { "在网页查看与管理" }, web = true,
             onClick = { onOpenWeb("https://linux.do/my/preferences/account") })
         AccountSection("隐私与互动")
@@ -153,6 +154,22 @@ internal fun AccountPreferencesContent(
             snapshot.associatedAccounts.forEach { raw ->
                 val (name, detail) = associatedAccountLabel(raw)
                 AccountDetailRow(name, detail, web = true, onClick = { onOpenWeb("https://linux.do/my/preferences/account") })
+            }
+        }
+        if (snapshot.options.isNotEmpty()) AccountSection("通知与邮件")
+        snapshot.options.forEach { (key, value) ->
+            val labels = do_.linux.lindo.core.network.communityOptionLabels.getValue(key)
+            var expanded by remember(key) { mutableStateOf(false) }
+            Box {
+                AccountDetailRow(labels.first(), labels[value + 1]) { if (!saving) expanded = true }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    labels.drop(1).forEachIndexed { index, label ->
+                        DropdownMenuItem(text = { Text(label) }, onClick = {
+                            expanded = false
+                            if (index != value) onOptionChange(key, index)
+                        })
+                    }
+                }
             }
         }
         AccountSection("更多网站偏好")

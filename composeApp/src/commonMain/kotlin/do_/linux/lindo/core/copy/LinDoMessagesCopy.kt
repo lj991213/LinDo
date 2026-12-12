@@ -39,7 +39,9 @@ enum class LinDoMessagesCopy(override val text: String) : LinDoCopyEntry {
     // 站内私信抽屉
     PM_TAB_INBOX("收件箱"),
     PM_TAB_SENT("已发送"),
-    PM_TAB_ARCHIVE("归档"),
+    PM_TAB_NEW("新消息"),
+    PM_TAB_UNREAD("未读"),
+    PM_TAB_ARCHIVE("已归档"),
     PM_WRITE_ACTION("写私信"),
     PM_SHEET_TITLE("站内私信"),
     PM_RECIPIENTS_PLACEHOLDER("接收人（多人用逗号分隔）"),

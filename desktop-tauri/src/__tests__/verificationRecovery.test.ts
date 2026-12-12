@@ -813,8 +813,14 @@ it("ProfileSettingsView keeps activityError and bookmarksError visible with veri
     await act(async () => buttonContaining("活动")!.click());
     expect(node.textContent).toContain("已加载的动态条目");
 
-    // Switch filter to 回复 -> fails with 403 while list still has 1 item & !activityHasMore
-    await act(async () => buttonContaining("回复")!.click());
+    // Settings stays mounted behind the sheet and also has controls containing “回复”.
+    const repliesTab = [...node.querySelectorAll("button")].find(
+      (el) => el.textContent?.trim() === "我的回复"
+    );
+    expect(repliesTab).toBeDefined();
+    await act(async () => repliesTab!.click());
+    expect(activityCalls).toBe(2);
+    expect(baseProps.onUpdatePreferences).not.toHaveBeenCalled();
     expect(node.textContent).toContain("已加载的动态条目");
     const verifyBtn = buttonContaining("去验证");
     const retryBtn = buttonContaining("重试");

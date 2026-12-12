@@ -15,6 +15,7 @@ import do_.linux.lindo.core.network.ApiReadException
 import do_.linux.lindo.core.network.checkedApiBody
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
+import do_.linux.lindo.core.copy.PrivateMessagesViewMode
 import do_.linux.lindo.core.network.PlatformMediaPicker
 import do_.linux.lindo.core.network.PostSubmission
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
@@ -1036,7 +1037,10 @@ class PreLaunchFullApiAuditTest {
         var lastProfilePutForm: Map<String, String>? = null
 
         fun singlePmListJson(id: Int, title: String, createdAt: String = recentIsoNow): String = buildJsonObject {
-            put("users", buildJsonArray { add(buildJsonObject { put("id", 42); put("username", "lucas") }) })
+            put("users", buildJsonArray {
+                add(buildJsonObject { put("id", 42); put("username", "lucas") })
+                add(buildJsonObject { put("id", 51); put("username", "alice") })
+            })
             put(
                 "topic_list",
                 buildJsonObject {
@@ -1049,6 +1053,10 @@ class PreLaunchFullApiAuditTest {
                                     put("title", title)
                                     put("excerpt", "摘要 #$id")
                                     put("posts_count", 1)
+                                    put("participants", buildJsonArray {
+                                        add(buildJsonObject { put("user_id", 42) })
+                                        add(buildJsonObject { put("user_id", 51) })
+                                    })
                                     put("created_at", createdAt)
                                     put("posters", buildJsonArray { add(buildJsonObject { put("user_id", 42); put("description", "Original Poster") }) })
                                 }
@@ -1075,6 +1083,10 @@ class PreLaunchFullApiAuditTest {
                         200 to singlePmListJson(9101, "收件箱私信")
                     url == "https://linux.do/topics/private-messages-sent/lucas.json" ->
                         200 to singlePmListJson(9102, "超时后已落库私信", createdAt = recentIsoNow)
+                    url == "https://linux.do/topics/private-messages-new/lucas.json" ->
+                        200 to singlePmListJson(9104, "新私信")
+                    url == "https://linux.do/topics/private-messages-unread/lucas.json?page=1" ->
+                        200 to singlePmListJson(9105, "未读私信")
                     url == "https://linux.do/topics/private-messages-archive/lucas.json" ->
                         200 to singlePmListJson(9103, "已归档私信")
                     url == "https://linux.do/posts.json" && method == "POST" && form?.get("archetype") == "private_message" -> {
@@ -1175,8 +1187,14 @@ class PreLaunchFullApiAuditTest {
 
             // Private Messages: inbox / sent / archived + direct send + timeout post-confirmation
             assertEquals(9101, LinuxDoRepository.fetchPrivateMessages("lucas", sent = false, archived = false).single().id)
-            assertEquals(9102, LinuxDoRepository.fetchPrivateMessages("lucas", sent = true, archived = false).single().id)
+            val sent = LinuxDoRepository.fetchPrivateMessages("lucas", sent = true, archived = false).single()
+            assertEquals(9102, sent.id)
+            assertEquals("lucas", sent.originalPoster.username)
+            assertEquals(listOf("lucas", "alice"), sent.participantAvatars.map { it.username })
             assertEquals(9103, LinuxDoRepository.fetchPrivateMessages("lucas", sent = false, archived = true).single().id)
+
+            assertEquals(9104, LinuxDoRepository.fetchPrivateMessages("lucas", PrivateMessagesViewMode.NEW).single().id)
+            assertEquals(9105, LinuxDoRepository.fetchPrivateMessages("lucas", PrivateMessagesViewMode.UNREAD, page = 1).single().id)
 
             val directPm = LinuxDoRepository.sendPrivateMessageDetailed("@alice, @bob", "正常私信标题", "私信内容")
             assertTrue(directPm.isSuccess)

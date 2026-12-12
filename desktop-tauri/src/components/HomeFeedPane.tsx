@@ -814,23 +814,23 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                 onRefresh();
               }}
               title={`刷新列表 (${modKey}R)`}
-              className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
+              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
               style={{ color: "var(--ink-secondary)" }}
             >
-              <SmoothRefreshIcon spinning={isLoading} failed={Boolean(errorMessage)} size={15} />
+              <SmoothRefreshIcon spinning={isLoading} failed={Boolean(errorMessage)} size={19} />
             </button>
 
             <button
               type="button"
               onClick={onToggleCompact}
               title={isCompact ? "切换宽松列表视图" : "切换紧凑列表视图"}
-              className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
+              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
               style={{ color: "var(--ink-secondary)" }}
             >
               {isCompact ? (
-                <LinDoIcons.LayoutCards size={16} />
+                <LinDoIcons.LayoutCards size={18} />
               ) : (
-                <LinDoIcons.LayoutCompact size={16} />
+                <LinDoIcons.LayoutCompact size={18} />
               )}
             </button>
 
@@ -852,7 +852,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
 
         {/* 2. 排序标签栏（完整展示「动态 · 热门 · 新帖 · 未读 · 关注」，绝不截断）与分类切换 */}
         <div className="lindo-no-drag mt-2.5 flex items-center justify-between gap-2">
-          <div className="no-scrollbar flex flex-1 items-center gap-[18px] overflow-x-auto">
+          <div className="no-scrollbar flex flex-1 items-center gap-4 overflow-x-auto">
             {visibleSorts.map((tab) => {
               const selected = currentSort === tab.key;
               return (
@@ -865,7 +865,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                     scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
                     onSelectSort(tab.key);
                   }}
-                  className="relative flex h-[28px] shrink-0 items-center justify-center text-[13.5px] cursor-pointer transition-colors select-none"
+                  className="relative flex h-8 shrink-0 items-center justify-center text-[13px] cursor-pointer transition-colors select-none"
                   style={{
                     color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
                     fontWeight: selected ? 600 : 400,
@@ -888,56 +888,34 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
           <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
+              data-testid="home-category-filter-btn"
+              aria-label={catDrawerOpen ? "收起分类筛选" : "展开分类筛选"}
+              aria-expanded={catDrawerOpen}
+              title={activeCategory ? `当前分类：${activeCategory.displayName}` : "按分类浏览"}
               onClick={() => {
                 setFocusedParentCatId(activeCategory?.parentId ?? activeCategory?.id ?? null);
                 setTagDrawerOpen(false);
                 setCatDrawerOpen((v) => !v);
               }}
-              className="lindo-interactive flex h-[28px] shrink-0 items-center gap-1 rounded-md px-1.5 text-[12.8px] font-medium"
-              style={{
-                color:
-                  catDrawerOpen || selectedCategoryId
-                    ? "var(--active-chip-text)"
-                    : "var(--ink-secondary)",
-              }}
+              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
+              style={{ color: catDrawerOpen || selectedCategoryId ? "var(--active-chip-text)" : "var(--ink-secondary)" }}
             >
-              <span className="max-w-[96px] truncate">
-                {activeCategory
-                  ? activeCategory.subLabel
-                    ? `${parentCategories.find((p) => p.id === activeCategory.parentId)?.name ?? ""} · ${activeCategory.subLabel}`
-                    : activeCategory.name
-                  : "分类"}
-              </span>
-              {catDrawerOpen ? <LinDoIcons.ChevronUp size={12} /> : <LinDoIcons.ChevronDown size={12} />}
+              <LinDoIcons.AppsGrid size={20} />
             </button>
-
             <button
               type="button"
               data-testid="home-tag-filter-btn"
-              title={
-                selectedTag
-                  ? `当前标签：#${normalizeBrowseTagInput(selectedTag)}（点击浏览或切换标签）`
-                  : "按标签浏览"
-              }
+              title={selectedTag ? `当前标签：#${normalizeBrowseTagInput(selectedTag)}` : "按标签浏览"}
+              aria-label={tagDrawerOpen ? "收起标签筛选" : "按标签浏览"}
               aria-expanded={tagDrawerOpen}
               onClick={() => {
-                if (tagDrawerOpen) {
-                  setTagDrawerOpen(false);
-                } else {
-                  openTagDrawer("", false);
-                }
+                if (tagDrawerOpen) setTagDrawerOpen(false);
+                else openTagDrawer("", false);
               }}
-              className="lindo-interactive flex h-[28px] shrink-0 items-center gap-1 rounded-md px-1.5 text-[12.8px] font-medium"
-              style={{
-                color:
-                  tagDrawerOpen || selectedTag
-                    ? "var(--active-chip-text)"
-                    : "var(--ink-secondary)",
-              }}
+              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
+              style={{ color: tagDrawerOpen || selectedTag ? "var(--active-chip-text)" : "var(--ink-secondary)" }}
             >
-              <LinDoIcons.FaTag size={11} className="lindo-tag-icon shrink-0" />
-              <span>标签</span>
-              {tagDrawerOpen ? <LinDoIcons.ChevronUp size={12} /> : <LinDoIcons.ChevronDown size={12} />}
+              <LinDoIcons.FaTag size={16} />
             </button>
           </div>
         </div>

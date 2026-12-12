@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import do_.linux.lindo.core.runUiSafeStateWrite
 import do_.linux.lindo.core.copy.CloudDraftKind
+import do_.linux.lindo.core.copy.PrivateMessagesViewMode
 import do_.linux.lindo.core.copy.DiscourseNotificationKind
 import do_.linux.lindo.core.copy.DiscourseUserActionKind
 import do_.linux.lindo.core.copy.LinDoAuthCopy
@@ -1803,6 +1804,16 @@ object UserApiKeyAuthManager {
         return url to nonce
     }
 
+    /** An explicit change of login method supersedes a browser handoff with no callback. */
+    @Synchronized
+    internal fun cancelPendingBrowserAuthorization() {
+        if (pendingNonce == null && pendingPrivateKey == null) return
+        pendingPrivateKey = null
+        pendingNonce = null
+        pendingAuthCreatedAt = 0L
+        onPersistPendingKey?.invoke(null, null)
+    }
+
     /**
      * 启动系统浏览器进行一键授权
      */
@@ -2273,6 +2284,14 @@ internal class SessionReseedGuard {
 }
 
 object LinuxDoRepository {
+    // Only set on local responses to Coil. Never send this header to the server.
+    internal const val MEDIA_DISCONNECTED = "X-LinDo-Image-Disconnected"
+
+    internal fun canResumePostImage(url: String): Boolean =
+        !shouldPauseForSiteVerification(url) && !isRateLimitedNow() &&
+            !hasActiveServerRateLimitWait() && !isBackgroundChallengeCooldownActive() &&
+            !isBackgroundReadWaiting(System.currentTimeMillis())
+
     internal val sessionReseedGuard = SessionReseedGuard()
     private val json = Json {
         ignoreUnknownKeys = true
@@ -3704,6 +3723,7 @@ object LinuxDoRepository {
                                     .protocol(okhttp3.Protocol.HTTP_2)
                                     .code(failCode)
                                     .message("Image bridge fetch failed")
+                                    .apply { if (payload == null) header(MEDIA_DISCONNECTED, "1") }
                                     .body(ByteArray(0).toResponseBody(emptyType))
                                     .build()
                             }
@@ -3714,6 +3734,7 @@ object LinuxDoRepository {
                                     .protocol(okhttp3.Protocol.HTTP_2)
                                     .code(503)
                                     .message("Browser image bridge unavailable")
+                                    .header(MEDIA_DISCONNECTED, "1")
                                     .body(ByteArray(0).toResponseBody(emptyType))
                                     .build()
                             }
@@ -6982,6 +7003,64 @@ object LinuxDoRepository {
         }
     }
 
+    private suspend fun <T> chatRequest(owner: String, channel: Int, block: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            AccountSessionGate.read {
+                require(channel > 0)
+                if (owner.isBlank() || !UserApiKeyAuthManager.isAuthorized() || owner != UserApiKeyAuthManager.currentUser?.username)
+                    throw ApiReadException(ApiFailureKind.Authentication)
+                block()
+            }
+        }
+
+    internal suspend fun fetchChatHistory(owner: String, channel: Int, before: Long?) = chatRequest(owner, channel) {
+        val url = "https://linux.do/chat/api/channels/$channel/messages?page_size=30&direction=past" +
+            (before?.let { "&target_message_id=$it" } ?: "")
+        parseChatMessages(readApiObject(executeHttp(url, preserveFailure = true)), channel)
+    }
+
+    internal suspend fun uploadChatFile(owner: String, channel: Int, name: String, mime: String, bytes: ByteArray) =
+        chatRequest(owner, channel) {
+            require(bytes.isNotEmpty()) { "无法上传空文件" }
+            val uploaded = uploadMediaToLinuxDo(name, mime, bytes)
+            uploaded?.let { chatAttachment(it.uploadId, it.originalFilename, it.fullUrl) }
+                ?: error("未取得有效的附件信息，请检查后重新选择")
+        }
+
+    internal suspend fun chatTemplates(owner: String, channel: Int) = chatRequest(owner, channel) {
+        fetchForumTemplates()
+    }
+
+    internal suspend fun sendChatMessage(owner: String, channel: Int, message: String, replyTo: Long? = null,
+                                         uploadId: Long? = null) = chatRequest(owner, channel) {
+        require(message.isNotBlank() || uploadId != null)
+        val result = requireMutationObject(executeHttp("https://linux.do/chat/$channel.json", "POST",
+            buildMap {
+                put("message", message)
+                if (uploadId != null) {
+                    require(uploadId > 0)
+                    put("upload_ids[]", uploadId.toString())
+                }
+                if (replyTo != null) {
+                    require(replyTo > 0)
+                    put("in_reply_to_id", replyTo.toString())
+                }
+            }, preserveFailure = true))
+        (result["message_id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 }
+            ?: throw ApiReadException(ApiFailureKind.InvalidPayload, customMessage = "未确认发送结果，请先刷新核对")
+    }
+
+    internal suspend fun markChatRead(owner: String, channel: Int, id: Long) = chatRequest(owner, channel) {
+        require(id > 0)
+        if (isBackgroundReadWaiting(System.currentTimeMillis()) || isBackgroundChallengeCooldownActive() ||
+            shouldDeferBackgroundNotificationDrain() || hasActiveServerRateLimitWait() ||
+            getTransientRateLimitRemainingMs() > 0) throw ApiReadException(ApiFailureKind.RateLimited)
+        val result = requireMutationObject(executeHttp("https://linux.do/chat/api/channels/$channel/read", "PUT",
+            mapOf("message_id" to id.toString()), mapOf("Discourse-Background" to "true"), preserveFailure = true))
+        if ((result["success"] as? JsonPrimitive)?.content !in setOf("OK", "true"))
+            throw ApiReadException(ApiFailureKind.InvalidPayload)
+    }
+
     internal suspend fun fetchDirectChatSnapshot(userId: Int, username: String): DirectChatSnapshot? = withContext(Dispatchers.IO) {
         fun sameAccount() = UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.currentUser?.username == username
         if (!sameAccount() || isRateLimitedNow() || shouldDeferBackgroundNotificationDrain()) return@withContext null
@@ -8384,32 +8463,32 @@ object LinuxDoRepository {
         )
     }
 
-    private enum class PrivateMessageBoxEndpoint(val routeSegment: String) {
-        INBOX("private-messages"),
-        SENT("private-messages-sent"),
-        ARCHIVE("private-messages-archive");
+    suspend fun fetchPrivateMessages(
+        username: String, sent: Boolean = false, archived: Boolean = false, page: Int = 0
+    ): List<TopicSummary> = fetchPrivateMessages(username, when {
+        archived -> PrivateMessagesViewMode.ARCHIVE
+        sent -> PrivateMessagesViewMode.SENT
+        else -> PrivateMessagesViewMode.INBOX
+    }, page)
 
-        companion object {
-            fun resolve(sent: Boolean, archived: Boolean): PrivateMessageBoxEndpoint = when {
-                archived -> ARCHIVE
-                sent -> SENT
-                else -> INBOX
-            }
-        }
-    }
-
-    /**
-     * 拉取用户私信箱 (`/topics/private-messages/{username}.json` 或 `private-messages-sent`)
-     */
-    suspend fun fetchPrivateMessages(username: String, sent: Boolean = false, archived: Boolean = false, page: Int = 0): List<TopicSummary> = withContext(Dispatchers.IO) {
+    suspend fun fetchPrivateMessages(
+        username: String, box: PrivateMessagesViewMode, page: Int = 0
+    ): List<TopicSummary> = withContext(Dispatchers.IO) {
         if (username.isBlank() || username == "linuxdo_user") throw ApiReadException(ApiFailureKind.Authentication)
-        val mailbox = PrivateMessageBoxEndpoint.resolve(sent = sent, archived = archived).routeSegment
+        val mailbox = when (box) {
+            PrivateMessagesViewMode.INBOX -> "private-messages"
+            PrivateMessagesViewMode.SENT -> "private-messages-sent"
+            PrivateMessagesViewMode.NEW -> "private-messages-new"
+            PrivateMessagesViewMode.UNREAD -> "private-messages-unread"
+            PrivateMessagesViewMode.ARCHIVE -> "private-messages-archive"
+            PrivateMessagesViewMode.COMPOSER -> error("The composer is not a mailbox")
+        }
         val pageParam = if (page > 0) "?page=$page" else ""
         val res = executeHttp("https://linux.do/topics/$mailbox/${encodeUrlSegment(username)}.json$pageParam", method = "GET", preserveFailure = true) ?: throw ApiReadException(ApiFailureKind.Connection)
         try {
             val root = readApiObject(res)
             (root["topic_list"] as? JsonObject ?: throw ApiReadException(ApiFailureKind.InvalidPayload)).requireArray("topics")
-            parseTopicListRoot(root)
+            parseTopicListRoot(root, privateMessages = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: ApiReadException) {
@@ -9221,6 +9300,7 @@ object LinuxDoRepository {
             badgesGranted = grantedBadges,
             authorBadges = authorBadges[userId].orEmpty(),
             createdAtText = formatRelativeTime(createdAtIso),
+            createdAtIso = createdAtIso,
             cookedHtml = cooked,
             replyCount = replyCount,
             replyToPostNumber = replyToPostNumber,
@@ -9545,7 +9625,7 @@ object LinuxDoRepository {
             }
         }.filter { it.id > 0 }.distinctBy { it.id }
 
-    private fun parseTopicListRoot(root: JsonObject): List<TopicSummary> {
+    private fun parseTopicListRoot(root: JsonObject, privateMessages: Boolean = false): List<TopicSummary> {
         val usersMap = mutableMapOf<Int, TopicUser>()
         (root["users"] as? JsonArray)?.forEach { elem ->
             val uObj = elem as? JsonObject ?: return@forEach
@@ -9662,7 +9742,13 @@ object LinuxDoRepository {
                 unreadPosts = effectiveUnreadPosts,
                 hasAcceptedAnswer = tObj["has_accepted_answer"]?.jsonPrimitive?.booleanOrNull ?: false,
                 originalPoster = op,
-                participantAvatars = posters
+                // PM recipients can be present in participants even before they have posted.
+                participantAvatars = if (privateMessages) {
+                    (tObj["participants"] as? JsonArray)?.mapNotNull { ref ->
+                        val userId = ((ref as? JsonObject)?.get("user_id") as? JsonPrimitive)?.intOrNull
+                        userId?.let(usersMap::get)
+                    }?.takeIf { it.isNotEmpty() } ?: posters
+                } else posters
             )
         }
     }
@@ -10984,7 +11070,8 @@ object LinuxDoRepository {
                 height = height,
                 humanFilesize = humanSize,
                 isImage = isImage,
-                markdownSnippet = markdown
+                markdownSnippet = markdown,
+                uploadId = (obj["id"] as? JsonPrimitive)?.longOrNull
             )
         } catch (_: Throwable) {
             null
@@ -11105,13 +11192,19 @@ object LinuxDoRepository {
         location: String? = null,
         website: String? = null,
         hidePresence: Boolean? = null,
-        allowPrivateMessages: Boolean? = null
+        allowPrivateMessages: Boolean? = null,
+        options: Map<String, Int> = emptyMap()
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val targetUsername = username.ifBlank { UserApiKeyAuthManager.currentUser?.username.orEmpty() }
         if (targetUsername.isBlank() || targetUsername == "linuxdo_user") {
             return@withContext Result.failure(ApiReadException(ApiFailureKind.Authentication))
         }
         val params = LinkedHashMap<String, String>().apply {
+            for ((key, value) in options) {
+                val labels = communityOptionLabels[key] ?: error("不支持的偏好")
+                require(value in 0 until labels.lastIndex)
+                put(key, value.toString())
+            }
             if (displayName != null) put("name", displayName.trim())
             if (bioRaw != null) put("bio_raw", bioRaw)
             if (title != null) put("title", title.trim())
@@ -11124,15 +11217,20 @@ object LinuxDoRepository {
                 put("allow_private_messages", allowPrivateMessages.toString())
             }
         }
+        if (params.isEmpty()) return@withContext Result.success(Unit)
         try {
-            val res = executeHttp(
-                url = "https://linux.do/u/${encodeUrlSegment(targetUsername)}.json",
-                method = "PUT",
-                formParams = params,
-                preserveFailure = true
-            )
+            val res = AccountSessionGate.read {
+                if (UserApiKeyAuthManager.currentUser?.username != targetUsername)
+                    throw ApiReadException(ApiFailureKind.Authentication)
+                executeHttp(
+                    url = "https://linux.do/u/${encodeUrlSegment(targetUsername)}.json",
+                    method = "PUT",
+                    formParams = params,
+                    preserveFailure = true
+                )
+            }
             requireMutationSuccess(res)
-            fetchCurrentUserProfile()
+            // The profile editor owns the single refresh. Privacy and option toggles update their snapshot.
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
@@ -11161,9 +11259,6 @@ object LinuxDoRepository {
         allowPrivateMessages = allowPrivateMessages
     ).isSuccess
 
-    /**
-     * 读取个人账号与偏好设置 (`GET /u/{username}.json` + `/user-badges/{username}.json?grouped=true`)
-     */
     /** Official Discourse archive job. A mutation is submitted once, never polled/replayed. */
     suspend fun requestUserArchive(): Unit = withContext(Dispatchers.IO) {
         requireMutationSuccess(executeHttp(
@@ -11172,30 +11267,23 @@ object LinuxDoRepository {
         ))
     }
 
-    suspend fun fetchUserAccountPreferences(username: String): UserAccountPreferencesSnapshot? = withContext(Dispatchers.IO) {
-        val targetUsername = username.ifBlank { UserApiKeyAuthManager.currentUser?.username.orEmpty() }
-        if (targetUsername.isBlank() || targetUsername == "linuxdo_user") throw ApiReadException(ApiFailureKind.Authentication)
-        val encodedTarget = encodeUrlSegment(targetUsername)
-        val (res, userBadgesRes) = coroutineScope {
-            val dUser = async {
-                executeHttp("https://linux.do/u/$encodedTarget.json", method = "GET", preserveFailure = true)
+    internal suspend fun fetchProfileBadgeTitles(username: String): List<String> = withContext(Dispatchers.IO) {
+        // Skip optional metadata before it can wake or enter the WebView during verification.
+        if (shouldPauseBackgroundSideTraffic() || isRateLimitedNow()) return@withContext emptyList()
+        val userBadgesRes = try {
+            AccountSessionGate.read {
+                if (!UserApiKeyAuthManager.currentUser?.username.equals(username, ignoreCase = true)) return@read null
+                executeHttp(
+                    "https://linux.do/user-badges/${encodeUrlSegment(username)}.json?grouped=true",
+                    extraHeaders = mapOf("Discourse-Background" to "true")
+                )
             }
-            val dBadges = async {
-                runCatching {
-                    executeHttp("https://linux.do/user-badges/$encodedTarget.json?grouped=true", method = "GET")
-                }.getOrNull()
-            }
-            dUser.await() to dBadges.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
-        val nonNullRes = res ?: throw ApiReadException(ApiFailureKind.Connection)
-        val root = readApiObject(nonNullRes)
-        val u = root["user"] as? JsonObject ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
-        val uOpt = u["user_option"] as? JsonObject
-        val badgeTitlesFromUser = parseUserBadgesFromRoot(root)
-            .filter { it.allowTitle }
-            .map { it.name.trim() }
-            .filter { it.isNotEmpty() }
-        val badgeTitlesFromEndpoint = if (userBadgesRes != null &&
+        if (userBadgesRes != null &&
             userBadgesRes.first in 200..299 &&
             userBadgesRes.second.trimStart().startsWith("{")
         ) {
@@ -11212,6 +11300,29 @@ object LinuxDoRepository {
         } else {
             emptyList()
         }
+    }
+
+    suspend fun fetchUserAccountPreferences(
+        username: String,
+        includeBadgeTitles: Boolean = true
+    ): UserAccountPreferencesSnapshot? = withContext(Dispatchers.IO) {
+        val targetUsername = username.ifBlank { UserApiKeyAuthManager.currentUser?.username.orEmpty() }
+        if (targetUsername.isBlank() || targetUsername == "linuxdo_user") throw ApiReadException(ApiFailureKind.Authentication)
+        val nonNullRes = AccountSessionGate.read {
+            if (!UserApiKeyAuthManager.currentUser?.username.equals(targetUsername, ignoreCase = true))
+                throw ApiReadException(ApiFailureKind.Authentication)
+            executeHttp("https://linux.do/u/${encodeUrlSegment(targetUsername)}.json", preserveFailure = true)
+        } ?: throw ApiReadException(ApiFailureKind.Connection)
+        val root = readApiObject(nonNullRes)
+        val u = root["user"] as? JsonObject ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
+        if (!(u["username"] as? JsonPrimitive)?.contentOrNull.equals(targetUsername, ignoreCase = true))
+            throw ApiReadException(ApiFailureKind.InvalidPayload)
+        val uOpt = u["user_option"] as? JsonObject
+        val badgeTitlesFromUser = parseUserBadgesFromRoot(root)
+            .filter { it.allowTitle }
+            .map { it.name.trim() }
+            .filter { it.isNotEmpty() }
+        val badgeTitlesFromEndpoint = if (includeBadgeTitles) fetchProfileBadgeTitles(targetUsername) else emptyList()
         val groupTitles = (u["groups"] as? JsonArray).orEmpty().mapNotNull { gElem ->
             val gObj = gElem as? JsonObject ?: return@mapNotNull null
             gObj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -11236,6 +11347,7 @@ object LinuxDoRepository {
             email = u["email"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             // 严禁将已截断去格式的 bio_excerpt 回退当作可编辑 Markdown bio_raw，防止覆盖丢失原始排版
             bioRaw = u["bio_raw"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            canEditBio = (u["bio_raw"] as? JsonPrimitive)?.isString == true,
             title = currentTitle,
             location = u["location"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             website = u["website"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -11246,6 +11358,7 @@ object LinuxDoRepository {
             allowPrivateMessages = uOpt?.get("allow_private_messages")?.jsonPrimitive?.booleanOrNull != false,
             activeDeviceCount = userAuthTokens,
             associatedAccounts = associatedAccounts,
+            options = communityOptions(uOpt),
             availableTitles = mergedTitles
         )
     }
@@ -11942,7 +12055,9 @@ data class UserAccountPreferencesSnapshot(
     val allowPrivateMessages: Boolean,
     val activeDeviceCount: Int? = null,
     val associatedAccounts: List<String> = emptyList(),
-    val availableTitles: List<String> = emptyList()
+    val availableTitles: List<String> = emptyList(),
+    val options: Map<String, Int> = emptyMap(),
+    val canEditBio: Boolean = false
 )
 
 data class FollowUserEntry(
@@ -11986,7 +12101,8 @@ data class UploadedMediaResult(
     val height: Int,
     val humanFilesize: String,
     val isImage: Boolean,
-    val markdownSnippet: String
+    val markdownSnippet: String,
+    val uploadId: Long? = null
 )
 
 data class MentionCandidate(

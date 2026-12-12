@@ -106,7 +106,8 @@ internal data class CustomizationPreferences(
     val compactAdjacentReplyQuote: Boolean = true,
     val floatingRefreshButton: Boolean = false,
     val floatingRefreshOnRight: Boolean = true,
-    val floatingRefreshYRatio: Float = FLOATING_REFRESH_DEFAULT_Y_RATIO
+    val floatingRefreshYRatio: Float = FLOATING_REFRESH_DEFAULT_Y_RATIO,
+    val showExactPostTime: Boolean = false
 )
 
 internal object CommunityCustomization {
@@ -126,7 +127,8 @@ internal object CommunityCustomization {
         floatingRefreshOnRight: Boolean = true,
         floatingRefreshYRatio: Float = FLOATING_REFRESH_DEFAULT_Y_RATIO,
         expandFloorRepliesByDefault: Boolean = false,
-        compactAdjacentReplyQuote: Boolean = true
+        compactAdjacentReplyQuote: Boolean = true,
+        showExactPostTime: Boolean = false
     ) {
         preferences = CustomizationPreferences(
             showHomeMotto = showMotto,
@@ -136,6 +138,7 @@ internal object CommunityCustomization {
             rememberReadingFloor = rememberReadingFloor,
             discoverSectionOrder = DiscoverSection.restore(discoverSectionOrder),
             hideMascot = hideMascot,
+            showExactPostTime = showExactPostTime,
             expandFloorRepliesByDefault = expandFloorRepliesByDefault,
             compactAdjacentReplyQuote = compactAdjacentReplyQuote,
             floatingRefreshButton = floatingRefreshButton,
@@ -147,6 +150,18 @@ internal object CommunityCustomization {
     fun update(next: CustomizationPreferences) {
         preferences = next
         onPersist?.invoke(next)
+    }
+}
+
+@Composable
+internal fun PostTimeSetting() {
+    SettingsToggleRow(
+        icon = LinDoIcons.Calendar,
+        title = "显示完整回复时间",
+        checked = CommunityCustomization.preferences.showExactPostTime,
+        hint = "按本地时间显示，精确到分钟"
+    ) { enabled ->
+        CommunityCustomization.update(CommunityCustomization.preferences.copy(showExactPostTime = enabled))
     }
 }
 

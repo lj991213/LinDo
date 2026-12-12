@@ -113,7 +113,8 @@ fun SmartAvatar(
     flair: FlairInfo? = null,
     size: Dp = 40.dp,
     enableAnimations: Boolean = true,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    retryOnFailure: Boolean = true
 ) {
     // 统一收敛至 Discourse 官方预生成尺寸档位（常规 <=60dp 统一使用 144px，超大图使用 288px），
     // 确保首页、帖子正文、个人主页、用户名片、小火箭与通知中心 100% 共享同一 CDN URL 与内存/磁盘缓存，零 302 重定向！
@@ -192,7 +193,7 @@ fun SmartAvatar(
         var lastHandledRestoreVersion by remember { mutableIntStateOf(networkRestoreVersion) }
 
         LaunchedEffect(networkRestoreVersion) {
-            if (networkRestoreVersion > 0 && networkRestoreVersion != lastHandledRestoreVersion) {
+            if (retryOnFailure && networkRestoreVersion > 0 && networkRestoreVersion != lastHandledRestoreVersion) {
                 lastHandledRestoreVersion = networkRestoreVersion
                 if (!staticLoaded && failedAttempt >= 0 && staticUrl.isNotEmpty()) {
                     failedAttempt = -1
@@ -202,7 +203,7 @@ fun SmartAvatar(
         }
 
         LaunchedEffect(failedAttempt, staticLoaded) {
-            if (!staticLoaded && failedAttempt in 0..2) {
+            if (retryOnFailure && !staticLoaded && failedAttempt in 0..2) {
                 delay(900L * (failedAttempt + 1))
                 if (!staticLoaded) {
                     retryAttempt = failedAttempt + 1
@@ -336,7 +337,11 @@ fun SmartAvatar(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (staticUrl.isEmpty() || (!staticLoaded && !animatedReady)) {
+                if (!retryOnFailure && failedAttempt >= 0 && !staticLoaded) {
+                    Box(Modifier.fillMaxSize().background(palette.tonalPill), contentAlignment = Alignment.Center) {
+                        Text(username.take(1).uppercase(), color = palette.onTonalPill, fontSize = (size.value * .4f).sp)
+                    }
+                } else if (staticUrl.isEmpty() || (!staticLoaded && !animatedReady)) {
                     AvatarSkeletonPlaceholder(
                         isDark = palette.isDark,
                         baseTint = palette.inkSecondary,

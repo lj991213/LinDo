@@ -428,9 +428,13 @@ describe("GitHub Issue #8: Desktop tag browsing & editing UX", () => {
     const tagBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="home-tag-filter-btn"]'
     );
-    const catBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "分类"
-    );
+    const catBtn = container.querySelector<HTMLButtonElement>('[data-testid="home-category-filter-btn"]');
+    for (const btn of [catBtn, tagBtn]) {
+      expect(btn?.textContent).toBe("");
+      expect(btn?.getAttribute("aria-expanded")).toBe("false");
+      expect(Number(btn?.querySelector("svg")?.getAttribute("width"))).toBeGreaterThanOrEqual(16);
+    }
+    expect(catBtn?.getAttribute("aria-label")).toBe("展开分类筛选");
     expect(tagBtn).not.toBeNull();
     expect(catBtn).not.toBeNull();
 
@@ -534,9 +538,8 @@ describe("GitHub Issue #8: Desktop tag browsing & editing UX", () => {
     expect(container.textContent).toContain("全部分类");
 
     // Close category drawer by clicking top category toggle so active pills show again
-    const topCatToggle = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "开发调优"
-    );
+    const topCatToggle = container.querySelector<HTMLButtonElement>('[data-testid="home-category-filter-btn"]');
+    expect(topCatToggle?.getAttribute("aria-expanded")).toBe("true");
     expect(topCatToggle).not.toBeNull();
     act(() => {
       topCatToggle!.click();

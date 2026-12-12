@@ -531,7 +531,7 @@ describe("Cross-component desktop debounce, memoization & IME audit regressions"
     const pmTab = Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.trim() === "私信")!;
     act(() => pmTab.click());
     await flushMicrotasks();
-    const composeBtn = Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.includes("写私信"))!;
+    const composeBtn = el.querySelector<HTMLButtonElement>('button[aria-label="写私信"]')!;
     act(() => composeBtn.click());
 
     const bodyTa = el.querySelector("textarea")!;

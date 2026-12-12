@@ -171,18 +171,13 @@ class LightweightThemeAndMascotUiTest {
                     LocalLinDoHideMascot provides true,
                     LocalLinDoAnimations provides false
                 ) {
-                    EarlierRepliesControl(
-                        loading = true,
-                        enabled = false,
-                        error = false,
-                        needsVerification = false,
-                        onClick = {}
-                    )
+                    EarlierRepliesLoading()
                 }
             }
+            mainClock.advanceTimeBy(180L)
             onNodeWithTag("earlier_replies_control").assertIsDisplayed()
             onNodeWithTag("standard_mascot_fallback_loading", useUnmergedTree = true).assertIsDisplayed()
-            onNodeWithText("正在加载更早回复…", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("加载中", useUnmergedTree = true).assertIsDisplayed()
         }
 
     @Test
@@ -195,18 +190,13 @@ class LightweightThemeAndMascotUiTest {
                     LocalLinDoHideMascot provides false,
                     LocalLinDoAnimations provides false
                 ) {
-                    EarlierRepliesControl(
-                        loading = true,
-                        enabled = false,
-                        error = false,
-                        needsVerification = false,
-                        onClick = {}
-                    )
+                    EarlierRepliesLoading()
                 }
             }
+            mainClock.advanceTimeBy(180L)
             onNodeWithTag("earlier_replies_control").assertIsDisplayed()
             onAllNodesWithTag("standard_mascot_fallback_loading", useUnmergedTree = true).assertCountEquals(0)
-            onNodeWithText("正在加载更早回复…", useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("加载中", useUnmergedTree = true).assertIsDisplayed()
         }
 
     @Test

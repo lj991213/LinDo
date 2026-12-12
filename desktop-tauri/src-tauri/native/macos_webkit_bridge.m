@@ -144,6 +144,26 @@ __attribute__((visibility("default"))) void lindo_macos_protect_main_webview(voi
     delegate.downstream = view.navigationDelegate;
     objc_setAssociatedObject(view, &gMainTrustDelegateKey, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     view.navigationDelegate = delegate;
+
+    // The default macOS Window menu consumes ⌘W before WKWebView gets keydown.
+    // Give only the main reader first refusal. Keep the normal single-tab close.
+    __weak WKWebView *weakView = view;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        WKWebView *main = weakView;
+        NSWindow *window = main.window;
+        NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand |
+            NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+        if (!window || !window.isKeyWindow || event.window != window || mods != NSEventModifierFlagCommand ||
+            ![event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"]) return event;
+        if (!event.isARepeat) {
+            [main evaluateJavaScript:@"window.dispatchEvent(new Event('lindo:close-tab',{cancelable:true}))"
+                   completionHandler:^(id unhandled, NSError *error) {
+                if (!error && [unhandled isEqual:@YES] && window.isKeyWindow && main.window == window)
+                    [window performClose:nil];
+            }];
+        }
+        return nil;
+    }];
 }
 
 static BOOL lindoIsProtectedNavigation(NSURL *url) {

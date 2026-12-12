@@ -21,6 +21,7 @@ export const MAX_BLOB_CACHE_TOTAL_BYTES = 56 * 1024 * 1024;
 const blobUrlCache = new Map<string, { url: string; bytes: number }>();
 let blobCacheTotalBytes = 0;
 const inFlightFetches = new Map<string, Promise<string | null>>();
+let mediaGeneration = 0;
 const loggedMediaFailures = new Set<string>();
 
 const UPLOAD_SHORT_URL_STORAGE_KEY = "lindo.upload_short_url_cache.v1";
@@ -186,6 +187,7 @@ export function getForumMediaCacheStats(): {
 registerDiagMemoryCollector("mediaBlob", () => getForumMediaCacheStats());
 
 export function clearForumMediaBlobCache(): number {
+  mediaGeneration++;
   const count = blobUrlCache.size;
   for (const entry of blobUrlCache.values()) {
     try {
@@ -208,6 +210,14 @@ export function getCachedForumMediaBlobUrl(url: string): string | null {
   blobUrlCache.delete(url);
   blobUrlCache.set(url, hit);
   return hit.url;
+}
+
+export function discardFailedBlob(source: string, failed: string) {
+  const hit = blobUrlCache.get(source);
+  if (!hit || hit.url !== failed) return;
+  blobUrlCache.delete(source);
+  blobCacheTotalBytes = Math.max(0, blobCacheTotalBytes - hit.bytes);
+  URL.revokeObjectURL(hit.url);
 }
 
 function putCachedForumMediaBlobUrl(url: string, blobUrl: string, byteSize = 0): void {
@@ -257,6 +267,7 @@ export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
   const existing = inFlightFetches.get(cleanUrl);
   if (existing) return existing;
 
+  const generation = mediaGeneration;
   const task = (async () => {
     const t0 = performance.now();
     try {
@@ -313,6 +324,7 @@ export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
       // Off-main-thread native C++ base64 decode via `fetch(data:...)` instead of synchronous JS `atob` + multi-million charCodeAt loop
       const dataResp = await fetch(`data:${mime};base64,${payload.dataBase64}`);
       const blob = await dataResp.blob();
+      if (generation !== mediaGeneration) return null;
       const blobUrl = URL.createObjectURL(blob);
       putCachedForumMediaBlobUrl(cleanUrl, blobUrl, blob.size || approxBytes);
       return blobUrl;
@@ -337,7 +349,7 @@ export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
       }
       return null;
     } finally {
-      inFlightFetches.delete(cleanUrl);
+      if (generation === mediaGeneration) inFlightFetches.delete(cleanUrl);
     }
   })();
 
@@ -352,46 +364,37 @@ export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
  */
 export function useForumImageSrc(
   rawUrl?: string | null,
-  fallbackUrl: string = TRANSPARENT_1PX_GIF
+  fallbackUrl: string = TRANSPARENT_1PX_GIF,
+  attempt = 0,
+  onFailure?: () => void
 ): string {
   const resolved = rawUrl ? resolveForumAssetUrl(rawUrl) : "";
   const requiresBridge = needsSameOriginMediaBridge(resolved);
 
-  const [bridgedSrc, setBridgedSrc] = useState<string>(() => {
-    if (!resolved) return fallbackUrl;
-    if (!requiresBridge) return resolved;
-    return getCachedForumMediaBlobUrl(resolved) ?? fallbackUrl;
-  });
+  const [bridged, setBridged] = useState<{ source: string; src: string }>();
 
   useEffect(() => {
-    if (!resolved) {
-      setBridgedSrc(fallbackUrl);
-      return;
-    }
-    if (!requiresBridge) {
-      setBridgedSrc(resolved);
-      return;
-    }
+    if (!resolved || !requiresBridge) return;
     const syncHit = getCachedForumMediaBlobUrl(resolved);
     if (syncHit) {
-      setBridgedSrc(syncHit);
+      setBridged({ source: resolved, src: syncHit });
       return;
     }
-    setBridgedSrc(fallbackUrl);
+    setBridged(undefined);
     let cancelled = false;
     fetchForumMediaBlobUrl(resolved).then((blobUrl) => {
-      if (!cancelled && blobUrl) {
-        setBridgedSrc(blobUrl);
-      }
+      if (cancelled) return;
+      if (blobUrl) setBridged({ source: resolved, src: blobUrl });
+      else onFailure?.();
     });
     return () => {
       cancelled = true;
     };
-  }, [resolved, requiresBridge, fallbackUrl]);
+  }, [resolved, requiresBridge, fallbackUrl, attempt, onFailure]);
 
   if (!resolved) return fallbackUrl;
   if (!requiresBridge) return resolved;
-  return getCachedForumMediaBlobUrl(resolved) ?? bridgedSrc;
+  return getCachedForumMediaBlobUrl(resolved) ?? (bridged?.source === resolved ? bridged.src : fallbackUrl);
 }
 
 let sharedCookedObserver: IntersectionObserver | null = null;
@@ -429,7 +432,110 @@ export function getCachedImageNaturalDimensions(
   return imageNaturalDimCache.get(key) ?? null;
 }
 
+// Request state belongs to the node, never to serialized quote HTML.
+const hydrating = new WeakSet<HTMLImageElement>();
+const pendingImages = new Set<HTMLImageElement>();
+const slowTimers = new WeakMap<HTMLImageElement, number>();
+function clearSlow(img: HTMLImageElement) {
+  window.clearTimeout(slowTimers.get(img));
+  slowTimers.delete(img);
+}
+function removeRecovery(img: HTMLImageElement) {
+  if (img.nextElementSibling?.matches("button.lindo-retry-image")) img.nextElementSibling.remove();
+}
+function offerRecovery(img: HTMLImageElement) {
+  if (!img.parentElement || img.nextElementSibling?.matches("button.lindo-retry-image")) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "lindo-retry-image";
+  button.textContent = "重试图片";
+  img.after(button);
+  button.onclick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const source = img.dataset.canonicalSrc;
+    if (!source) return;
+    // Preserve the original observer's ownership, the anchor and gallery metadata.
+    removeRecovery(img);
+    decodeCleanups.get(img)?.();
+    discardFailedBlob(source, img.src);
+    img.classList.remove("lindo-img-error");
+    img.classList.add("lindo-img-loading");
+    img.dataset.lindoLoading = "1";
+    img.loading = "eager";
+    if (needsSameOriginMediaBridge(source)) {
+      img.dataset.lindoSrc = source;
+      img.src = TRANSPARENT_1PX_GIF;
+      hydrateImageElement(img);
+    } else {
+      attachDecodeCleanupOnce(img);
+      img.src = source;
+    }
+    watchPending(img);
+  };
+}
+function finishWatching(img: HTMLImageElement) {
+  clearSlow(img);
+  pendingImages.delete(img);
+  removeRecovery(img);
+  if (!pendingImages.size) {
+    window.removeEventListener("focus", reconcilePending);
+    window.removeEventListener("online", reconcilePending);
+    document.removeEventListener("visibilitychange", reconcilePending);
+  }
+}
+function checkVisible(img: HTMLImageElement) {
+  if (document.hidden || !img.isConnected || !pendingImages.has(img)) return;
+  const box = img.getBoundingClientRect();
+  if (!box.width || !box.height || box.bottom <= 0 || box.top >= window.innerHeight ||
+      box.right <= 0 || box.left >= window.innerWidth) return;
+  if (img.dataset.lindoSrc) {
+    hydrateImageElement(img);
+    if (!pendingImages.has(img)) return;
+  } else if (img.complete && img.naturalWidth > 0) { markCookedImageLoaded(img); return; }
+  else if (img.loading === "lazy") img.loading = "eager";
+  if (!slowTimers.has(img)) slowTimers.set(img, window.setTimeout(() => {
+    slowTimers.delete(img);
+    if (!img.isConnected) { finishWatching(img); return; }
+    if (!img.dataset.lindoSrc && img.complete && img.naturalWidth > 0) markCookedImageLoaded(img);
+    else if (!document.hidden && pendingImages.has(img)) {
+      diagLog("INFO","NETWORK","PostImage", `可见图片仍未完成 · ${img.dataset.lindoSrc ? "bridge" : "direct"} · complete=${img.complete} width=${img.naturalWidth}`);
+      offerRecovery(img);
+    }
+  }, 12000));
+}
+function reconcilePending() {
+  for (const img of pendingImages) {
+    if (!img.isConnected) finishWatching(img);
+    else checkVisible(img);
+  }
+}
+function detachCookedImage(img: HTMLImageElement) {
+  decodeCleanups.get(img)?.();
+  finishWatching(img);
+  sharedExternalSkeletonObserver?.unobserve(img);
+  sharedCookedObserver?.unobserve(img);
+}
+
+export function detachQuoteImages(quote: HTMLElement) {
+  quote.querySelectorAll<HTMLImageElement>("img").forEach(detachCookedImage);
+}
+
+function watchPending(img: HTMLImageElement) {
+  pendingImages.add(img);
+  window.addEventListener("focus", reconcilePending);
+  window.addEventListener("online", reconcilePending);
+  document.addEventListener("visibilitychange", reconcilePending);
+  if (typeof IntersectionObserver === "undefined") checkVisible(img);
+  else {
+    img.setAttribute("data-lindo-img-offscreen", "1");
+    getSharedExternalSkeletonObserver()?.observe(img);
+  }
+  return () => detachCookedImage(img);
+}
+
 export function markCookedImageLoaded(img: HTMLImageElement): void {
+  finishWatching(img);
   img.classList.remove("lindo-img-loading", "lindo-img-loading-fallback", "lindo-img-error");
   img.removeAttribute("data-lindo-loading");
   img.removeAttribute("data-lindo-img-offscreen");
@@ -483,6 +589,7 @@ function isSmallDecorativeCookedImage(img: HTMLImageElement): boolean {
 }
 
 export function markCookedImageError(img: HTMLImageElement): void {
+  finishWatching(img);
   img.classList.remove(
     "lindo-img-loading",
     "lindo-img-loading-fallback",
@@ -506,9 +613,12 @@ export function markCookedImageError(img: HTMLImageElement): void {
     return;
   }
   img.classList.add("lindo-img-error");
+  if (img.dataset.canonicalSrc) offerRecovery(img);
 }
 
+const decodeCleanups = new WeakMap<HTMLImageElement, () => void>();
 function attachDecodeCleanupOnce(img: HTMLImageElement): () => void {
+  decodeCleanups.get(img)?.();
   const onLoad = () => {
     cleanup();
     markCookedImageLoaded(img);
@@ -518,9 +628,11 @@ function attachDecodeCleanupOnce(img: HTMLImageElement): () => void {
     markCookedImageError(img);
   };
   const cleanup = () => {
+    if (decodeCleanups.get(img) === cleanup) decodeCleanups.delete(img);
     img.removeEventListener("load", onLoad);
     img.removeEventListener("error", onError);
   };
+  decodeCleanups.set(img, cleanup);
   img.addEventListener("load", onLoad, { once: true });
   img.addEventListener("error", onError, { once: true });
   return cleanup;
@@ -537,15 +649,17 @@ function applyResolvedBlobToImage(img: HTMLImageElement, blobUrl: string): void 
 
 function hydrateImageElement(img: HTMLImageElement): void {
   const targetUrl = img.getAttribute("data-lindo-src");
-  if (!targetUrl || img.getAttribute("data-lindo-hydrating") === "1") return;
+  if (!targetUrl || hydrating.has(img)) return;
   const cached = getCachedForumMediaBlobUrl(targetUrl);
   if (cached) {
     applyResolvedBlobToImage(img, cached);
     return;
   }
-  img.setAttribute("data-lindo-hydrating", "1");
+  hydrating.add(img);
+  const generation = mediaGeneration;
   fetchForumMediaBlobUrl(targetUrl).then((blobUrl) => {
-    img.removeAttribute("data-lindo-hydrating");
+    hydrating.delete(img);
+    if (mediaGeneration !== generation || img.dataset.lindoSrc !== targetUrl) return;
     if (blobUrl) {
       applyResolvedBlobToImage(img, blobUrl);
     } else {
@@ -589,12 +703,14 @@ function getSharedExternalSkeletonObserver(): IntersectionObserver | null {
           }
           if (entry.isIntersecting) {
             img.removeAttribute("data-lindo-img-offscreen");
+            checkVisible(img);
           } else {
+            clearSlow(img);
             img.setAttribute("data-lindo-img-offscreen", "1");
           }
         }
       },
-      { rootMargin: "220px 0px" }
+      { rootMargin: "0px" }
     );
   }
   return sharedExternalSkeletonObserver;
@@ -603,35 +719,39 @@ function getSharedExternalSkeletonObserver(): IntersectionObserver | null {
 export function observeCookedForumImages(container: HTMLElement | null): () => void {
   if (!container) return () => {};
   const cleanups: Array<() => void> = [];
-  const externalSkeletonObserver = getSharedExternalSkeletonObserver();
-  const observedExternal: HTMLImageElement[] = [];
+  // Quote expansion restores serialized HTML. Browser callbacks and blob URLs
+  // don't survive that round trip, and a failed request must stay manual.
+  container.querySelectorAll("button.lindo-retry-image").forEach(node => node.remove());
+  for (const img of container.querySelectorAll<HTMLImageElement>("img.lindo-img-error[data-canonical-src]")) {
+    offerRecovery(img);
+    cleanups.push(() => detachCookedImage(img));
+  }
+  for (const img of container.querySelectorAll<HTMLImageElement>('img[src^="blob:"][data-canonical-src]')) {
+    const source = img.dataset.canonicalSrc!;
+    if (needsSameOriginMediaBridge(source) && getCachedForumMediaBlobUrl(source) !== img.src) {
+      img.src = TRANSPARENT_1PX_GIF;
+      img.dataset.lindoSrc = source;
+      img.dataset.lindoLoading = "1";
+      img.classList.remove("lindo-img-loaded");
+      img.classList.add("lindo-img-loading");
+    } else if (!img.dataset.lindoLoading) {
+      if (img.complete && !img.naturalWidth) markCookedImageError(img);
+      else if (!img.complete) attachDecodeCleanupOnce(img);
+      cleanups.push(() => detachCookedImage(img));
+    }
+  }
+  for (const img of container.querySelectorAll<HTMLImageElement>('img[data-lindo-loading="1"]')) {
+    cleanups.push(watchPending(img));
+  }
 
   // 1. Track direct/external images marked with skeleton loading state (cached or still fetching)
   const externalLoading = Array.from(
     container.querySelectorAll<HTMLImageElement>('img[data-lindo-loading="1"]:not([data-lindo-src])')
   );
   for (const img of externalLoading) {
-    if (img.complete) {
-      if (img.naturalWidth > 0) {
-        markCookedImageLoaded(img);
-      } else if (img.getAttribute("src") && !img.getAttribute("src")?.startsWith("data:image/gif")) {
-        markCookedImageError(img);
-      } else {
-        cleanups.push(attachDecodeCleanupOnce(img));
-        if (externalSkeletonObserver) {
-          img.setAttribute("data-lindo-img-offscreen", "1");
-          externalSkeletonObserver.observe(img);
-          observedExternal.push(img);
-        }
-      }
-    } else {
-      cleanups.push(attachDecodeCleanupOnce(img));
-      if (externalSkeletonObserver) {
-        img.setAttribute("data-lindo-img-offscreen", "1");
-        externalSkeletonObserver.observe(img);
-        observedExternal.push(img);
-      }
-    }
+    if (img.complete && img.naturalWidth > 0) markCookedImageLoaded(img);
+    else if (img.complete && img.getAttribute("src") && !img.src.startsWith("data:image/gif")) markCookedImageError(img);
+    else cleanups.push(attachDecodeCleanupOnce(img));
   }
 
   // 1b. Hide broken external onebox favicons/site-icons cleanly so broken images never clutter onebox headers
@@ -660,11 +780,6 @@ export function observeCookedForumImages(container: HTMLElement | null): () => v
   );
   const cleanupExternal = () => {
     cleanups.forEach((fn) => fn());
-    if (externalSkeletonObserver) {
-      for (const img of observedExternal) {
-        externalSkeletonObserver.unobserve(img);
-      }
-    }
   };
   if (pending.length === 0) {
     return cleanupExternal;
