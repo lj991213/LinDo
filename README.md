@@ -42,9 +42,9 @@
 | 平台 | 支持格式与架构 | 获取方式 |
 | :--- | :--- | :--- |
 | **Android** | APK · arm64（Android 7.0+） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
-| **Windows** | 安装程序 `-setup.exe` · MSI（x64，Win 10/11） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
+| **Windows** | 安装程序 `-setup.exe` · MSI（x64 / arm64，Win 10/11） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
 | **macOS** | Apple Silicon DMG · Intel DMG（macOS 11+） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
-| **Linux** | AppImage · DEB · RPM（x86_64） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
+| **Linux** | AppImage · DEB · RPM（x86_64 / arm64） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
 
 Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) 本地构建。[分平台安装说明](https://lucaslus.github.io/LinDo/docs/install/)
 

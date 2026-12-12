@@ -13,16 +13,71 @@ type Package = keyof ReleaseDownloads["assets"];
 type Platform = {
   name: string;
   match: RegExp;
-  notes: string;
+  notes: (assets: ReleaseDownloads["assets"]) => string;
   icon: typeof AndroidLogo;
-  packages: [Package, string][];
+  packages: (assets: ReleaseDownloads["assets"]) => [Package, string][];
 };
 
 const PLATFORMS: Platform[] = [
-  { name: "Android", match: /Android/i, notes: "Android 7.0+ · arm64", icon: AndroidLogo, packages: [["android", "下载 APK"]] },
-  { name: "macOS", match: /Macintosh|Mac OS X/i, notes: "macOS 11+ · DMG", icon: AppleLogo, packages: [["macArm64", "Apple Silicon"], ["macIntel", "Intel"]] },
-  { name: "Windows", match: /Windows/i, notes: "Windows 10 / 11 · x64", icon: WindowsLogo, packages: [["winSetup", "安装程序"], ["winMsi", "MSI"]] },
-  { name: "Linux", match: /Linux/i, notes: "Linux · x86_64", icon: LinuxLogo, packages: [["linuxDeb", "DEB"], ["linuxRpm", "RPM"], ["linuxAppImage", "AppImage"]] },
+  {
+    name: "Android",
+    match: /Android/i,
+    notes: () => "Android 7.0+ · arm64",
+    icon: AndroidLogo,
+    packages: () => [["android", "下载 APK"]],
+  },
+  {
+    name: "macOS",
+    match: /Macintosh|Mac OS X/i,
+    notes: () => "macOS 11+ · DMG",
+    icon: AppleLogo,
+    packages: () => [["macArm64", "Apple Silicon"], ["macIntel", "Intel"]],
+  },
+  {
+    name: "Windows",
+    match: /Windows/i,
+    notes: (assets) =>
+      assets.winSetupArm64 || assets.winMsiArm64
+        ? "Windows 10 / 11 · x64 / arm64"
+        : "Windows 10 / 11 · x64",
+    icon: WindowsLogo,
+    packages: (assets) =>
+      assets.winSetupArm64 || assets.winMsiArm64
+        ? [
+            ["winSetup", "安装程序 (x64)"],
+            ["winMsi", "MSI (x64)"],
+            ["winSetupArm64", "安装程序 (arm64)"],
+            ["winMsiArm64", "MSI (arm64)"],
+          ]
+        : [
+            ["winSetup", "安装程序"],
+            ["winMsi", "MSI"],
+          ],
+  },
+  {
+    name: "Linux",
+    match: /Linux/i,
+    notes: (assets) =>
+      assets.linuxDebArm64 || assets.linuxRpmArm64 || assets.linuxAppImageArm64
+        ? "Linux · x86_64 / arm64"
+        : "Linux · x86_64",
+    icon: LinuxLogo,
+    packages: (assets) =>
+      assets.linuxDebArm64 || assets.linuxRpmArm64 || assets.linuxAppImageArm64
+        ? [
+            ["linuxDeb", "DEB (x64)"],
+            ["linuxRpm", "RPM (x64)"],
+            ["linuxAppImage", "AppImage (x64)"],
+            ["linuxDebArm64", "DEB (arm64)"],
+            ["linuxRpmArm64", "RPM (arm64)"],
+            ["linuxAppImageArm64", "AppImage (arm64)"],
+          ]
+        : [
+            ["linuxDeb", "DEB"],
+            ["linuxRpm", "RPM"],
+            ["linuxAppImage", "AppImage"],
+          ],
+  },
 ];
 
 export function Downloads({ release }: { release: ReleaseDownloads }) {
@@ -48,7 +103,8 @@ export function Downloads({ release }: { release: ReleaseDownloads }) {
       <div className="download-grid">
         {PLATFORMS.map(({ name, notes, icon: Icon, packages }) => {
           const isCurrent = name === platform;
-          const available = packages.flatMap(([key, label]) => {
+          const noteText = notes(release.assets);
+          const available = packages(release.assets).flatMap(([key, label]) => {
             const asset = release.assets[key];
             return asset ? [{ label, asset }] : [];
           });
@@ -68,7 +124,7 @@ export function Downloads({ release }: { release: ReleaseDownloads }) {
 
               <h3>{name}</h3>
               <p className="t-meta">
-                {notes}
+                {noteText}
                 {name === "Android" && release.assets.android && ` · ${formatMiB(release.assets.android.bytes)}`}
               </p>
 

@@ -36,7 +36,7 @@ import { Steps, Callout } from "nextra/components";
 
 ## Windows
 
-支持 Windows 10 / 11（64 位）。普通用户推荐下载 **安装程序（`-setup.exe`）** 按向导完成安装；企业或批量部署环境也可选择 **MSI 安装包（`.msi`）**。
+支持 Windows 10 / 11（提供 **x64** 与 **ARM64** 原生安装包）。普通用户推荐下载 **安装程序（`-setup.exe`）** 按向导完成安装；企业或批量部署环境也可选择 **MSI 安装包（`.msi`）**。
 
 <Callout type="warning">
   正式包由公开的 GitHub Actions 自动构建且暂未购买商业代码签名证书。若首次运行安装程序时 Windows Defender SmartScreen 弹出“Windows 已保护你的电脑”，请点击**更多信息 → 仍要运行**；安装前也可对照 `SHA256SUMS.txt` 校验文件哈希。
@@ -45,11 +45,11 @@ import { Steps, Callout } from "nextra/components";
 
 ## Linux
 
-GitHub Releases 提供 x86_64 安装包。Debian / Ubuntu 系选择 `.deb`，Fedora 等 RPM 系选择 `.rpm`。也可下载 `.AppImage`，赋予执行权限后运行。
+GitHub Releases 同时提供 **x86_64** 与 **ARM64（aarch64）** 安装包。Debian / Ubuntu 系选择 `.deb`（`amd64` / `arm64`），Fedora 等 RPM 系选择 `.rpm`（`x86_64` / `aarch64`）。也可下载 `.AppImage`，赋予执行权限后运行。
 
 ```sh
-chmod +x Lindo-*-linux-x86_64.AppImage
-./Lindo-*-linux-x86_64.AppImage
+chmod +x Lindo-*-linux-*.AppImage
+./Lindo-*-linux-*.AppImage
 ```
 
 Arch Linux / Omarchy 可从源码构建。克隆仓库后进入 `packaging/arch`，以普通用户运行 `makepkg -si`。[打包配置](https://github.com/lucaslus/LinDo/tree/main/packaging/arch)

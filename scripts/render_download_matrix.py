@@ -21,6 +21,10 @@ def find_asset(names: list[str], predicate) -> str | None:
     return None
 
 
+def is_arm64_name(name: str) -> bool:
+    return "arm64" in name or "aarch64" in name
+
+
 def resolve_asset_urls(
     repo: str,
     tag: str,
@@ -37,13 +41,24 @@ def resolve_asset_urls(
 
     return {
         "apk_arm64": url_for(lambda n: n.endswith(".apk")),
-        "win_setup": url_for(lambda n: n.endswith("-setup.exe") or (n.endswith(".exe") and "windows" in n)),
-        "win_msi": url_for(lambda n: n.endswith(".msi")),
-        "mac_arm64": url_for(lambda n: n.endswith(".dmg") and ("arm64" in n or "aarch64" in n)),
+        "win_setup": url_for(
+            lambda n: (n.endswith("-setup.exe") or (n.endswith(".exe") and "windows" in n))
+            and not is_arm64_name(n)
+        ),
+        "win_msi": url_for(lambda n: n.endswith(".msi") and not is_arm64_name(n)),
+        "win_setup_arm64": url_for(
+            lambda n: (n.endswith("-setup.exe") or (n.endswith(".exe") and "windows" in n))
+            and is_arm64_name(n)
+        ),
+        "win_msi_arm64": url_for(lambda n: n.endswith(".msi") and is_arm64_name(n)),
+        "mac_arm64": url_for(lambda n: n.endswith(".dmg") and is_arm64_name(n)),
         "mac_x64": url_for(lambda n: n.endswith(".dmg") and ("x64" in n or "x86_64" in n)),
-        "linux_appimage": url_for(lambda n: n.endswith(".appimage")),
-        "linux_deb": url_for(lambda n: n.endswith(".deb")),
-        "linux_rpm": url_for(lambda n: n.endswith(".rpm")),
+        "linux_appimage": url_for(lambda n: n.endswith(".appimage") and not is_arm64_name(n)),
+        "linux_deb": url_for(lambda n: n.endswith(".deb") and not is_arm64_name(n)),
+        "linux_rpm": url_for(lambda n: n.endswith(".rpm") and not is_arm64_name(n)),
+        "linux_appimage_arm64": url_for(lambda n: n.endswith(".appimage") and is_arm64_name(n)),
+        "linux_deb_arm64": url_for(lambda n: n.endswith(".deb") and is_arm64_name(n)),
+        "linux_rpm_arm64": url_for(lambda n: n.endswith(".rpm") and is_arm64_name(n)),
     }
 
 
@@ -60,6 +75,8 @@ def render_os_table(urls: dict[str, str], *, badges: bool = True) -> str:
             [
                 ("win_setup", "安装程序 · x64", "https://img.shields.io/badge/Setup-x64-0078D4"),
                 ("win_msi", "MSI · x64", "https://img.shields.io/badge/MSI-x64-4B9CD3"),
+                ("win_setup_arm64", "安装程序 · arm64", "https://img.shields.io/badge/Setup-ARM64-005A9E"),
+                ("win_msi_arm64", "MSI · arm64", "https://img.shields.io/badge/MSI-ARM64-3B82C4"),
             ],
         ),
         (
@@ -75,6 +92,9 @@ def render_os_table(urls: dict[str, str], *, badges: bool = True) -> str:
                 ("linux_appimage", "AppImage · x86_64", "https://img.shields.io/badge/AppImage-x64-D94625?logo=linux&logoColor=white"),
                 ("linux_deb", "DEB · x86_64", "https://img.shields.io/badge/DebPackage-x64-E95420?logo=debian&logoColor=white"),
                 ("linux_rpm", "RPM · x86_64", "https://img.shields.io/badge/RpmPackage-x64-D97706?logo=redhat&logoColor=white"),
+                ("linux_appimage_arm64", "AppImage · arm64", "https://img.shields.io/badge/AppImage-ARM64-B83B1D?logo=linux&logoColor=white"),
+                ("linux_deb_arm64", "DEB · arm64", "https://img.shields.io/badge/DebPackage-ARM64-C7461A?logo=debian&logoColor=white"),
+                ("linux_rpm_arm64", "RPM · arm64", "https://img.shields.io/badge/RpmPackage-ARM64-B45309?logo=redhat&logoColor=white"),
             ],
         ),
     ]
