@@ -19,8 +19,7 @@ class PrivateMailboxUiTest {
     @Test fun lightweightDarkNarrow() = mailbox(dark = true, light = true, width = 320, scale = 1.18f)
 
     private fun mailbox(dark: Boolean, light: Boolean, width: Int = 390, scale: Float = 1f) =
-        runDesktopComposeUiTest(width = width, height = 610) {
-            useTestImageLoader()
+        runImageComposeUiTest(width = width, height = 610) {
             val style = if (light) LinDoVisualStyle.LIGHTWEIGHT else LinDoVisualStyle.STANDARD
             val palette = buildLinDoPalette(dark, visualStyle = style)
             val sample = (if (light) "lightweight" else "standard") + (if (dark) "-dark" else "-light")

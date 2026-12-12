@@ -14,29 +14,46 @@ import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-// Even Coil's preview handler touches the singleton. Install the same offline-capable
-// loader before either a chat portrait or a post image is composed, regardless of test order.
-internal fun useTestImageLoader() {
-    coil3.SingletonImageLoader.setSafe { context ->
-      coil3.ImageLoader.Builder(context).diskCache(null).components {
+// A different test may already have composed an avatar using Coil's default loader.
+// Keep the fixture alive until Compose has disposed its requests, then restore the
+// exact previous instance so the tests can run in any order in the same worker.
+@OptIn(ExperimentalTestApi::class, coil3.annotation.DelicateCoilApi::class)
+internal fun runImageComposeUiTest(width: Int, height: Int, block: ComposeUiTest.() -> Unit) {
+    val context = coil3.PlatformContext.INSTANCE
+    val previous = coil3.SingletonImageLoader.get(context)
+    val fixture = coil3.ImageLoader.Builder(context).diskCache(null).components {
         add(coil3.network.ktor3.KtorNetworkFetcherFactory(httpClient = { LinuxDoRepository.imageHttpClient }))
-      }.build()
+    }.build()
+    coil3.SingletonImageLoader.setUnsafe(fixture)
+    try {
+        runDesktopComposeUiTest(width = width, height = height) { block() }
+    } finally {
+        coil3.SingletonImageLoader.setUnsafe(previous)
+        fixture.shutdown()
     }
 }
 
 @OptIn(ExperimentalTestApi::class)
 class PostImageRecoveryTest {
+ @Test fun restoresAlreadyInitializedLoaderAfterComposition() {
+    val context = coil3.PlatformContext.INSTANCE
+    val previous = coil3.SingletonImageLoader.get(context)
+    runImageComposeUiTest(width = 200, height = 200) {
+      kotlin.test.assertNotSame(previous, coil3.SingletonImageLoader.get(context))
+    }
+    kotlin.test.assertSame(previous, coil3.SingletonImageLoader.get(context))
+ }
+
  @Test fun interruptedThenHealthy() = recover(0)
  @Test fun rateLimitRequiresExplicitRetry() = recover(429)
  @Test fun serviceUnavailableRequiresExplicitRetry() = recover(503)
  @Test fun gatewayTimeoutRequiresExplicitRetry() = recover(504)
  @Test fun twoRestoresCannotLoop() = recover(0, secondFailure = true)
 
- private fun recover(status: Int, secondFailure: Boolean = false) = runDesktopComposeUiTest(width=420,height=340) {
+ private fun recover(status: Int, secondFailure: Boolean = false) = runImageComposeUiTest(width=420,height=340) {
     val image = ByteArrayOutputStream().apply {
       ImageIO.write(BufferedImage(2,1,BufferedImage.TYPE_INT_RGB),"png",this)
     }.toByteArray()
-    useTestImageLoader()
     val tag="post_image_skeleton_0"
     val gallery=PostBlockNode.ImageGallery(urls=listOf("https://linux.do/uploads/default/original/3X/a/a/fixture-$status-$secondFailure.png"),
       captions=listOf("body"), widths=listOf(320), heights=listOf(160))

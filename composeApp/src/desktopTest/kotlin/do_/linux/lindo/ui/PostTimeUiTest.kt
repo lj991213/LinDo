@@ -28,8 +28,7 @@ class PostTimeUiTest {
     @Test fun toggleChangesLoadedRowsInPlace() = preview(false)
     @Test fun narrowReaderWithLargeText() = preview(true)
 
-    private fun preview(narrow: Boolean) = runDesktopComposeUiTest(width = if (narrow) 320 else 390, height = 440) {
-        useTestImageLoader()
+    private fun preview(narrow: Boolean) = runImageComposeUiTest(width = if (narrow) 320 else 390, height = 440) {
         val palette = buildLinDoPalette(narrow)
         val variant = if (narrow) "narrow" else "standard"
         val saved = CommunityCustomization.preferences

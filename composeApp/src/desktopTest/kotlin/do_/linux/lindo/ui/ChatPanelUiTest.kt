@@ -45,8 +45,7 @@ class ChatPanelUiTest {
     @Test fun lightweightDarkNarrow() = preview(true, true, 320, 1.18f)
 
     private fun preview(dark: Boolean, light: Boolean, width: Int = 390, scale: Float = 1f) =
-        runDesktopComposeUiTest(width = width, height = 800) {
-            useTestImageLoader()
+        runImageComposeUiTest(width = width, height = 800) {
             val theme = if (light) LinDoVisualStyle.LIGHTWEIGHT else LinDoVisualStyle.STANDARD
             val palette = buildLinDoPalette(dark, visualStyle = theme)
             val sample = (if (light) "lightweight" else "standard") + (if (dark) "-dark" else "-light")
