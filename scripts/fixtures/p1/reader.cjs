@@ -193,6 +193,8 @@ async function exercisePagination(page) {
   await floor(840).waitFor();
   await page.waitForTimeout(500);
   const tailAfter = await top(visibleFloor);
+  assert.equal(await root.evaluate(el=>getComputedStyle(el).overflowAnchor), "auto",
+    "browser anchoring was not restored after appending floors");
   const requests = await page.evaluate(()=>window.pageRequests.map(ids=>ids.map(id=>id%10000)));
   console.log(JSON.stringify({before,pending,after,label,nextLabel,height,loadingHeight,floorDelta,hiddenHeight,retreat,visibleFloor,tailBefore,tailAfter,batches:requests.map(r=>[r[0],r.length])}));
   assert.deepEqual(requests,[781,821].map(start=>Array.from({length:20},(_,i)=>start+i)));

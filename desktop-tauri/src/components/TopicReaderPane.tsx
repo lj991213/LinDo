@@ -921,6 +921,40 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const replyFetchQueue = useMemo(() => createReplyFetchQueue(), [detail?.id]);
   useEffect(() => () => replyFetchQueue.cancelPending(), [replyFetchQueue]);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // On WebView2 the offscreen estimates can change again after the visible floor
+  // updates. During a tail append that can make Chromium move a stationary reader.
+  const previousPage = useRef<{ topic: number; last: number; count: number } | null>(null);
+  const lastPostId = detail?.posts.at(-1)?.id;
+  useLayoutEffect(() => {
+    const root = scrollContainerRef.current;
+    if (!root || document.documentElement.dataset.platform !== "windows") return;
+    const previous = previousPage.current;
+    previousPage.current = detail && lastPostId != null
+      ? { topic: detail.id, last: lastPostId, count: detail.posts.length }
+      : null;
+    // Keep normal anchoring for earlier pages, gaps, topic switches and replacements.
+    if (!previous || !detail || previous.topic !== detail.id ||
+        previous.count >= detail.posts.length || detail.posts[previous.count - 1]?.id !== previous.last) return;
+    const saved = root.style.overflowAnchor;
+    root.style.overflowAnchor = "none";
+    let height = -1, stableFrames = 0, frames = 0;
+    const restore = () => { root.style.overflowAnchor = saved; };
+    const measure = () => {
+      const next = root.scrollHeight;
+      stableFrames = next === height ? stableFrames + 1 : 0;
+      height = next;
+      // Stop after two unchanged frames, bounded even if media keeps resizing.
+      if (stableFrames >= 2 || ++frames >= 8) restore();
+      else frame = requestAnimationFrame(measure);
+    };
+    let frame = requestAnimationFrame(measure);
+    return () => {
+      cancelAnimationFrame(frame);
+      restore();
+    };
+  }, [detail?.id, lastPostId, detail?.posts.length]);
+
   const headlineRef = useRef<HTMLHeadingElement | null>(null);
   const [headlineAboveToolbar, setHeadlineAboveToolbar] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
