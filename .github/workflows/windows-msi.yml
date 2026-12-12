@@ -24,7 +24,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+      - uses: ./.github/actions/gradle-dependencies
 
       - name: Ensure WiX Toolset v3.14 is available for jpackage MSI
         shell: pwsh

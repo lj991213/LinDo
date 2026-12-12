@@ -10,6 +10,10 @@ pluginManagement {
                 includeGroupAndSubgroups("com.google")
             }
         }
+        // Gradle resolves plugin markers and their classpath before app dependencies.
+        if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+            maven("https://maven-central.storage-download.googleapis.com/maven2/")
+        }
         mavenCentral()
         gradlePluginPortal()
     }

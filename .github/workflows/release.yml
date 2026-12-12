@@ -560,7 +560,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+      - uses: ./.github/actions/gradle-dependencies
 
       - name: Ensure Ninja & CMake for BoringSSL Android NDK build
         run: |

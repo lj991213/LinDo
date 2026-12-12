@@ -1,0 +1,18 @@
+name: Cache Gradle dependency downloads
+description: Reuse downloaded dependencies across release version bumps without restoring test results.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.gradle/wrapper/dists
+          ~/.gradle/caches/modules-2
+          !~/.gradle/caches/modules-2/**/*.lock
+          !~/.gradle/caches/modules-2/**/gc.properties
+        # Separate test and packaging writers. On a miss, prefer the same job's
+        # previous downloads, then other jobs using the same OS, arch and wrapper.
+        key: lindo-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ github.job }}-${{ hashFiles('*.gradle.kts', 'gradle.properties', 'gradle/libs.versions.toml', 'buildSrc/*.gradle.kts', 'composeApp/*.gradle.kts') }}
+        restore-keys: |
+          lindo-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ github.job }}-
+          lindo-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-

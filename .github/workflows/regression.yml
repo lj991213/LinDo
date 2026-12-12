@@ -126,7 +126,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+      - uses: ./.github/actions/gradle-dependencies
       - name: Run Android unit tests and shared UI regressions on a virtual display
         env:
           LINDO_UI_SCREENSHOT_DIR: ${{ github.workspace }}/build/ui-verify/compose

@@ -27,7 +27,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+      - uses: ./.github/actions/gradle-dependencies
       - uses: astral-sh/setup-uv@v5
       - name: Run Core & Desktop Automated UI Tests (arm64)
         run: ./gradlew :composeApp:desktopTest --no-daemon --console=plain
@@ -70,7 +70,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+      - uses: ./.github/actions/gradle-dependencies
       - uses: astral-sh/setup-uv@v5
       - name: Run Core & Desktop Automated UI Tests (x64)
         run: ./gradlew :composeApp:desktopTest --no-daemon --console=plain
