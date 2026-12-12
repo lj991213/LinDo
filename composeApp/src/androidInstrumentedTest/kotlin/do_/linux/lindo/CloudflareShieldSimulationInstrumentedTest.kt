@@ -11,6 +11,7 @@ import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.core.view.descendants
 import androidx.test.core.app.ActivityScenario
@@ -397,6 +399,20 @@ class CloudflareShieldSimulationInstrumentedTest {
     @Test fun p1BrowserHandoffLeavesAlternativeLoginAvailable() = checkBrowserFallback(launchFails = false)
     @Test fun p1MissingBrowserLeavesAlternativeLoginAvailable() = checkBrowserFallback(launchFails = true)
 
+    private fun openBrowserAuthorizationFromAccounts() {
+        composeRule.onNodeWithText("我的").performTouchInput { click() }
+        val list = composeRule.onAllNodes(hasScrollToNodeAction()).onLast()
+        list.performScrollToNode(hasText("账号管理"))
+        // Compose considers a row behind the floating dock visible. Move it clear
+        // before the real tap, otherwise small screens can hit Publish instead.
+        val row = composeRule.onNodeWithText("账号管理")
+        val dy = row.fetchSemanticsNode().boundsInRoot.center.y - list.fetchSemanticsNode().boundsInRoot.center.y
+        if (dy > 0f) list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, dy) }
+        row.performClick()
+        composeRule.onNodeWithText("添加账号").performClick()
+        composeRule.onNodeWithText("浏览器授权").performClick()
+    }
+
     private fun checkBrowserFallback(launchFails: Boolean) {
         seedLoggedInPrefsAndCookies()
         val opens = java.util.concurrent.atomic.AtomicInteger()
@@ -411,11 +427,7 @@ class CloudflareShieldSimulationInstrumentedTest {
                 if (launchFails) throw android.content.ActivityNotFoundException()
             }
         }
-        composeRule.onNodeWithText("我的").performTouchInput { click() }
-        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("账号管理"))
-        composeRule.onNodeWithText("账号管理").performClick()
-        composeRule.onNodeWithText("添加账号").performClick()
-        composeRule.onNodeWithText("浏览器授权").performClick()
+        openBrowserAuthorizationFromAccounts()
         composeRule.waitUntil(10_000) { opens.get() == 1 }
         assertEquals("jedilus", UserApiKeyAuthManager.currentUser?.username)
         assertFalse(SavedAccounts.adding)
@@ -731,11 +743,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
         launchAndWaitReady()
         scenario!!.onActivity { UserApiKeyAuthManager.openAuthTabLauncher = { opened.set(true) } }
-        composeRule.onNodeWithText("我的").performTouchInput { click() }
-        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("账号管理"))
-        composeRule.onNodeWithText("账号管理").performClick()
-        composeRule.onNodeWithText("添加账号").performClick()
-        composeRule.onNodeWithText("浏览器授权").performClick()
+        openBrowserAuthorizationFromAccounts()
         composeRule.waitUntil(10_000) { opened.get() }
         assertEquals("jedilus", UserApiKeyAuthManager.currentUser?.username)
         assertFalse(SavedAccounts.adding)
