@@ -5,6 +5,9 @@ const fs = require("node:fs");
 const assert = require("node:assert/strict");
 const root = path.resolve(process.argv[2] || "desktop-tauri/dist");
 const win = process.platform === "win32";
+// Keep the Windows offscreen-estimation regression reproducible on any host.
+const hostPlatform = process.argv.includes("--host-platform");
+const platform = hostPlatform && !win ? (process.platform === "darwin" ? "macos" : "linux") : "windows";
 const os = require("node:os");
 const local = "http://127.0.0.1:41277";
 async function exercise(profile, phase) {
@@ -23,7 +26,7 @@ async function exercise(profile, phase) {
       if (url.origin !== local || !file.startsWith(root+path.sep) || !fs.existsSync(file)) return route.abort();
       await route.fulfill({path:file});
     });
-    await page.addInitScript(({tabs, phase}) => {
+    await page.addInitScript(({tabs, phase, platform}) => {
       const paging = phase === "pagination";
       const total = paging ? 1500 : 40;
       window.pageRequests = [];
@@ -48,7 +51,7 @@ async function exercise(profile, phase) {
         metadata: {currentWindow:{label:"main"},currentWebview:{label:"main"}},
         transformCallback: () => ++seq, unregisterCallback() {}, convertFileSrc: x => x,
         async invoke(cmd,args){
-          if(cmd==="bootstrap_state")return {platform:"windows",isAuthorized:true,state:{
+          if(cmd==="bootstrap_state")return {platform,isAuthorized:true,state:{
             currentUser:phase==="other" ? {userId:48,username:"other"} : {userId:42,username:"reader"},readFloors:{"711":36},
             preferences:{autoOpenFirstTopic:phase==="auto",enableAnimations:false,keepOpenTopics:tabs,rememberReadingFloor:phase!=="disabled"}}};
           if (cmd==="site_request" && paging && args.url.includes("/posts.json?")) {
@@ -59,7 +62,7 @@ async function exercise(profile, phase) {
           return {};
         }
       };
-    },{tabs,phase});
+    },{tabs,phase,platform});
     const row = page.locator('[data-floor="17"]').first();
     const open = async id => {
       await page.locator('[data-topic-id="'+id+'"]').first().click();
@@ -96,7 +99,16 @@ async function exercise(profile, phase) {
       await open(712);
       await open(711);
       const switchBack = await read();
-      await page.getByRole("button",{name:"关闭帖子：测试话题711",exact:true}).click();
+      const close = page.getByRole("button",{name:"关闭帖子：测试话题711",exact:true});
+      if (hostPlatform) {
+        const modifier = platform === "macos" ? "Meta" : "Control";
+        assert.equal(await close.getAttribute("aria-keyshortcuts"), modifier+"+W");
+        await page.keyboard.press(modifier+"+w");
+        await close.waitFor({state:"detached"});
+        await page.getByRole("button",{name:"关闭帖子：测试话题712",exact:true}).waitFor();
+      } else {
+        await close.click();
+      }
       await page.waitForTimeout(500);
       await open(711);
       const reopen = await read();
@@ -132,18 +144,28 @@ async function exercisePagination(page) {
   await floor(781).waitFor();
   await page.waitForTimeout(600);
   const after = await top(801);
-  // Settle offscreen height estimates just outside the prefetch threshold first.
+  // Compare a staged scroll with a direct jump across the prefetch threshold.
   const fast = process.argv.includes("--fast-scroll");
   if (!fast) {
     await root.evaluate(el=>{el.scrollTop=el.scrollHeight-el.clientHeight-800;});
     await page.waitForTimeout(500);
   }
-  const height = await root.evaluate(el=>{el.scrollTop=el.scrollHeight;return el.scrollHeight;});
+  // Offscreen floors switch between 220px estimates and measured content as the
+  // visible floor changes. Account for that delta separately from the hint.
+  const measure = jump => root.evaluate((el, jump)=>{
+    const rows = [...el.querySelectorAll("article[data-floor]")];
+    const floors = rows.reduce((sum, row)=>sum+row.getBoundingClientRect().height,0);
+    const height = el.scrollHeight;
+    if (jump) el.scrollTop = height;
+    return {height, floors, count:rows.length};
+  },jump);
+  const {height, floors, count} = await measure(true);
   const later = page.locator("[data-reader-loading-bottom]");
   await later.waitFor();
   const nextLabel = await later.innerText();
   await page.waitForTimeout(350);
-  const loadingHeight = await root.evaluate(el=>el.scrollHeight);
+  const {height:loadingHeight, floors:loadingFloors, count:loadingCount} = await measure(false);
+  const floorDelta = loadingFloors - floors;
   const retreat = await root.evaluate(el=>Math.round(el.scrollHeight-el.clientHeight-el.scrollTop));
   const hiddenHeight = await later.evaluate(el=>{
     const scroller=el.closest(".lindo-reader-scroll");
@@ -172,11 +194,13 @@ async function exercisePagination(page) {
   await page.waitForTimeout(500);
   const tailAfter = await top(visibleFloor);
   const requests = await page.evaluate(()=>window.pageRequests.map(ids=>ids.map(id=>id%10000)));
-  console.log(JSON.stringify({before,pending,after,label,nextLabel,height,loadingHeight,hiddenHeight,retreat,visibleFloor,tailBefore,tailAfter,batches:requests.map(r=>[r[0],r.length])}));
+  console.log(JSON.stringify({before,pending,after,label,nextLabel,height,loadingHeight,floorDelta,hiddenHeight,retreat,visibleFloor,tailBefore,tailAfter,batches:requests.map(r=>[r[0],r.length])}));
   assert.deepEqual(requests,[781,821].map(start=>Array.from({length:20},(_,i)=>start+i)));
   assert(Math.abs(before-pending)<=1 && Math.abs(before-after)<=1, "earlier pages shifted the reader");
   assert(Math.abs(tailBefore-tailAfter)<=1,"later pages shifted the reader");
-  if (!fast) assert.equal(loadingHeight,height,"loading inserted extra scroll space");
+  assert.equal(count,40,"missing floors before the second page request");
+  assert.equal(loadingCount,count,"floors changed before the second response");
+  assert(Math.abs(loadingHeight-height-floorDelta)<=1,"loading inserted extra scroll space");
   assert.equal(hiddenHeight,loadingHeight,"removing the loading hint changed the list height");
   assert(retreat<=1,"height estimates moved the viewport back from the end before the response");
   assert.equal(label,"加载中");
