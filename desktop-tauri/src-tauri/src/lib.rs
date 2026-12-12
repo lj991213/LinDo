@@ -4857,6 +4857,134 @@ mod tests {
     }
 
     #[test]
+    fn mixed_x64_and_arm64_windows_and_linux_assets_resolve_strictly_by_arch() {
+        let rel = serde_json::json!({
+            "tag_name": "v1.1.61",
+            "published_at": "2026-12-12T12:00:00Z",
+            "body": "- 新增 Windows 与 Linux ARM64 原生包",
+            "assets": [
+                {
+                    "name": "Lindo-1.1.61-windows-arm64-setup.exe",
+                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-windows-arm64-setup.exe"
+                },
+                {
+                    "name": "Lindo-1.1.61-windows-arm64.msi",
+                    "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-windows-arm64.msi"
+                },
+                {
+                    "name": "Lindo-1.1.61-windows-x64-setup.exe",
+                    "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-windows-x64-setup.exe"
+                },
+                {
+                    "name": "Lindo-1.1.61-windows-x64.msi",
+                    "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-windows-x64.msi"
+                },
+                {
+                    "name": "Lindo-1.1.61-linux-aarch64.AppImage",
+                    "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-linux-aarch64.AppImage"
+                },
+                {
+                    "name": "Lindo-1.1.61-linux-arm64.deb",
+                    "digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-linux-arm64.deb"
+                },
+                {
+                    "name": "Lindo-1.1.61-linux-aarch64.rpm",
+                    "digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-linux-aarch64.rpm"
+                },
+                {
+                    "name": "Lindo-1.1.61-linux-x86_64.AppImage",
+                    "digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-linux-x86_64.AppImage"
+                },
+                {
+                    "name": "Lindo-1.1.61-linux-amd64.deb",
+                    "digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-linux-amd64.deb"
+                },
+                {
+                    "name": "Lindo-1.1.61-linux-x86_64.rpm",
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.1.61/Lindo-1.1.61-linux-x86_64.rpm"
+                }
+            ]
+        });
+
+        let win_arm_nsis = parse_github_release_for_desktop_with_sums_and_kind(
+            &rel,
+            None,
+            None,
+            "1.1.60",
+            "windows",
+            "arm64",
+            WindowsInstallKind::NsisExe,
+        );
+        assert!(win_arm_nsis.has_update);
+        assert_eq!(win_arm_nsis.arch, "windows-arm64");
+        assert!(win_arm_nsis.zip_url.ends_with("Lindo-1.1.61-windows-arm64-setup.exe"));
+        assert_eq!(win_arm_nsis.sha256, "1111111111111111111111111111111111111111111111111111111111111111");
+
+        let win_arm_msi = parse_github_release_for_desktop_with_sums_and_kind(
+            &rel,
+            None,
+            None,
+            "1.1.60",
+            "windows",
+            "arm64",
+            WindowsInstallKind::Msi,
+        );
+        assert!(win_arm_msi.has_update);
+        assert!(win_arm_msi.zip_url.ends_with("Lindo-1.1.61-windows-arm64.msi"));
+        assert_eq!(win_arm_msi.sha256, "2222222222222222222222222222222222222222222222222222222222222222");
+
+        let win_x64_nsis = parse_github_release_for_desktop_with_sums_and_kind(
+            &rel,
+            None,
+            None,
+            "1.1.60",
+            "windows",
+            "x64",
+            WindowsInstallKind::NsisExe,
+        );
+        assert!(win_x64_nsis.has_update);
+        assert!(win_x64_nsis.zip_url.ends_with("Lindo-1.1.61-windows-x64-setup.exe"));
+        assert_eq!(win_x64_nsis.sha256, "3333333333333333333333333333333333333333333333333333333333333333");
+
+        let win_x64_msi = parse_github_release_for_desktop_with_sums_and_kind(
+            &rel,
+            None,
+            None,
+            "1.1.60",
+            "windows",
+            "x64",
+            WindowsInstallKind::Msi,
+        );
+        assert!(win_x64_msi.has_update);
+        assert!(win_x64_msi.zip_url.ends_with("Lindo-1.1.61-windows-x64.msi"));
+        assert_eq!(win_x64_msi.sha256, "4444444444444444444444444444444444444444444444444444444444444444");
+
+        let linux_arm = parse_github_release_for_desktop(&rel, None, "1.1.60", "linux", "arm64");
+        assert!(linux_arm.has_update);
+        assert_eq!(linux_arm.arch, "linux-arm64");
+        assert!(linux_arm.zip_url.ends_with("Lindo-1.1.61-linux-aarch64.AppImage"));
+        assert!(linux_arm.dmg_url.ends_with("Lindo-1.1.61-linux-arm64.deb"));
+        assert_eq!(linux_arm.sha256, "5555555555555555555555555555555555555555555555555555555555555555");
+
+        let linux_x64 = parse_github_release_for_desktop(&rel, None, "1.1.60", "linux", "x64");
+        assert!(linux_x64.has_update);
+        assert_eq!(linux_x64.arch, "linux-x64");
+        assert!(linux_x64.zip_url.ends_with("Lindo-1.1.61-linux-x86_64.AppImage"));
+        assert!(linux_x64.dmg_url.ends_with("Lindo-1.1.61-linux-amd64.deb"));
+        assert_eq!(linux_x64.sha256, "8888888888888888888888888888888888888888888888888888888888888888");
+    }
+
+    #[test]
     fn unique_update_filename_embeds_version_timestamp_pid_and_preserves_package_extension() {
         let exe_a = build_unique_update_filename(
             "https://github.com/lucaslus/LinDo/releases/download/v1.1.60/Lindo-1.1.60-windows-x64-setup.exe?token=1",

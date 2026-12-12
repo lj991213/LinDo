@@ -98,9 +98,21 @@ jobs:
           path: desktop-tauri/dist-release/*
 
   build-windows:
-    name: Windows Tauri (x64 NSIS + MSI)
-    runs-on: windows-latest
-    timeout-minutes: 35
+    name: Windows Tauri (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runs_on: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: x64 NSIS + MSI
+          - arch: arm64
+            runs_on: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            label: arm64 NSIS + MSI
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -116,12 +128,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop-tauri/src-tauri -> target"
-          key: windows-x64
+          key: windows-${{ matrix.arch }}
 
       - name: Install frontend dependencies & verify TypeScript
         working-directory: desktop-tauri
@@ -129,8 +141,8 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm tsc --noEmit
 
-      - name: Run Windows Rust unit tests (RSA + Release Asset Parser)
-        working-directory: desktop-tauri/src-tauri
+      - name: Configure Windows x64 BoringSSL toolchain (NASM)
+        if: matrix.arch == 'x64'
         shell: pwsh
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
@@ -140,7 +152,152 @@ jobs:
               "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
             }
           }
-          cargo test --locked --lib
+
+      - name: Configure Windows ARM64 BoringSSL toolchain (Ninja + Clang/MSVC)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = ""
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1)
+            if (-not $vsPath) {
+              $vsPath = (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+            }
+          }
+          if (-not $vsPath) {
+            Write-Error "Visual Studio installation not found on windows-11-arm runner"
+            exit 1
+          }
+          Write-Host "Using Visual Studio at: $vsPath"
+
+          # Export MSVC ARM64 developer environment (INCLUDE/LIB/PATH) to subsequent steps
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          if (-not (Test-Path $vcvars)) {
+            Write-Error "vcvarsall.bat not found at $vcvars"
+            exit 1
+          }
+          $origPathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p) { [void]$origPathSet.Add($p.TrimEnd('\')) }
+          }
+          $vcvarsWrapper = Join-Path $env:RUNNER_TEMP "dump-vcvars-arm64.cmd"
+          @(
+            '@echo off'
+            "call `"$vcvars`" arm64 >nul || exit /b 1"
+            'set'
+          ) | Set-Content -Path $vcvarsWrapper -Encoding ascii
+          $envDump = & cmd.exe /d /c $vcvarsWrapper
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to initialize MSVC ARM64 environment via $vcvars"
+            exit 1
+          }
+          foreach ($line in $envDump) {
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $k = $line.Substring(0, $eq)
+            $v = $line.Substring($eq + 1)
+            if ($k -ieq 'PATH') {
+              foreach ($p in ($v -split ';')) {
+                $clean = $p.TrimEnd('\')
+                if ($clean -and (Test-Path $clean) -and $origPathSet.Add($clean)) {
+                  $clean | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                }
+              }
+              $env:PATH = $v
+            } elseif ($k -in @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsRedistDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'WindowsSDKLibVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'VSCMD_ARG_TGT_ARCH', 'VSCMD_ARG_HOST_ARCH')) {
+              "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+            }
+          }
+
+          # Ensure LLVM (clang-cl, clang, libclang.dll for bindgen) and Ninja are discoverable
+          $extraBins = @(
+            (Join-Path $vsPath "VC\Tools\Llvm\ARM64\bin"),
+            (Join-Path $vsPath "VC\Tools\Llvm\x64\bin"),
+            "C:\Program Files\LLVM\bin",
+            (Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"),
+            (Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin")
+          )
+          foreach ($dir in $extraBins) {
+            $clean = $dir.TrimEnd('\')
+            if (Test-Path $clean) {
+              if ($origPathSet.Add($clean)) {
+                $clean | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+              $env:PATH = "$clean;$env:PATH"
+            }
+          }
+
+          $libclang = @(
+            (Join-Path $vsPath "VC\Tools\Llvm\ARM64\bin\libclang.dll"),
+            "C:\Program Files\LLVM\bin\libclang.dll",
+            (Join-Path $vsPath "VC\Tools\Llvm\x64\bin\libclang.dll")
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($libclang) {
+            $libclangDir = Split-Path -Parent $libclang
+            Write-Host "LIBCLANG_PATH=$libclangDir"
+            "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+          $clangCl = @(
+            (Join-Path $vsPath "VC\Tools\Llvm\ARM64\bin\clang-cl.exe"),
+            "C:\Program Files\LLVM\bin\clang-cl.exe",
+            (Get-Command clang-cl -ErrorAction SilentlyContinue)?.Source
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          $ninja = (Get-Command ninja -ErrorAction SilentlyContinue)?.Source
+          Write-Host "Tools: clang-cl=$clangCl ninja=$ninja"
+
+          $toolchainPath = Join-Path $env:RUNNER_TEMP "boringssl-win-arm64.cmake"
+          if ($clangCl -and $ninja) {
+            $clangClNorm = $clangCl -replace '\\', '/'
+            @(
+              'set(CMAKE_SYSTEM_NAME Windows)'
+              'set(CMAKE_SYSTEM_PROCESSOR ARM64)'
+              'set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)'
+              'set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)'
+              'set(CMAKE_C_FLAGS_DEBUG_INIT "/MD /Zi /Ob0 /Od")'
+              'set(CMAKE_CXX_FLAGS_DEBUG_INIT "/MD /Zi /Ob0 /Od")'
+              'set(CMAKE_C_FLAGS_DEBUG "/MD /Zi /Ob0 /Od" CACHE STRING "" FORCE)'
+              'set(CMAKE_CXX_FLAGS_DEBUG "/MD /Zi /Ob0 /Od" CACHE STRING "" FORCE)'
+              'set(CMAKE_C_FLAGS_RELEASE "/MD /O2 /Ob2 /DNDEBUG" CACHE STRING "" FORCE)'
+              'set(CMAKE_CXX_FLAGS_RELEASE "/MD /O2 /Ob2 /DNDEBUG" CACHE STRING "" FORCE)'
+              'set(CMAKE_C_FLAGS_RELWITHDEBINFO "/MD /Zi /O2 /Ob1 /DNDEBUG" CACHE STRING "" FORCE)'
+              'set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/MD /Zi /O2 /Ob1 /DNDEBUG" CACHE STRING "" FORCE)'
+              'set(CMAKE_C_FLAGS_MINSIZEREL "/MD /O1 /Ob1 /DNDEBUG" CACHE STRING "" FORCE)'
+              'set(CMAKE_CXX_FLAGS_MINSIZEREL "/MD /O1 /Ob1 /DNDEBUG" CACHE STRING "" FORCE)'
+              "set(CMAKE_C_COMPILER `"$clangClNorm`")"
+              "set(CMAKE_CXX_COMPILER `"$clangClNorm`")"
+              "set(CMAKE_ASM_COMPILER `"$clangClNorm`")"
+              'set(CMAKE_C_COMPILER_TARGET "aarch64-pc-windows-msvc")'
+              'set(CMAKE_CXX_COMPILER_TARGET "aarch64-pc-windows-msvc")'
+              'set(CMAKE_ASM_COMPILER_TARGET "aarch64-pc-windows-msvc")'
+            ) | Set-Content -Path $toolchainPath -Encoding ascii
+            "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Warning "clang-cl/ninja unavailable; falling back to OPENSSL_NO_ASM for BoringSSL Windows ARM64"
+            @(
+              'set(CMAKE_SYSTEM_NAME Windows)'
+              'set(CMAKE_SYSTEM_PROCESSOR ARM64)'
+              'set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)'
+              'set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)'
+              'set(CMAKE_C_FLAGS_DEBUG_INIT "/MD /Zi /Ob0 /Od")'
+              'set(CMAKE_CXX_FLAGS_DEBUG_INIT "/MD /Zi /Ob0 /Od")'
+              'set(CMAKE_C_FLAGS_DEBUG "/MD /Zi /Ob0 /Od" CACHE STRING "" FORCE)'
+              'set(CMAKE_CXX_FLAGS_DEBUG "/MD /Zi /Ob0 /Od" CACHE STRING "" FORCE)'
+              'set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)'
+            ) | Set-Content -Path $toolchainPath -Encoding ascii
+          }
+          $toolchainNorm = $toolchainPath -replace '\\', '/'
+          "CMAKE_TOOLCHAIN_FILE=$toolchainNorm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-Content $toolchainPath
+
+      - name: Run Windows Rust unit tests (RSA + Release Asset Parser)
+        working-directory: desktop-tauri/src-tauri
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo test --locked --lib --target ${{ matrix.target }}
 
       - name: Build Windows NSIS (-setup.exe) & MSI installers
         working-directory: desktop-tauri
@@ -151,9 +308,9 @@ jobs:
             # WiX MSI only allows numeric-only pre-release identifiers (<= 65535), and using X.Y.Z.1
             # would block upgrading to formal stable X.Y.Z.0. Pre-release builds ship NSIS (-setup.exe),
             # which preserves full SemVer and upgrades cleanly to the formal release.
-            pnpm tauri build --bundles nsis -- --locked
+            pnpm tauri build --target ${{ matrix.target }} --bundles nsis -- --locked
           } else {
-            pnpm tauri build --bundles nsis,msi -- --locked
+            pnpm tauri build --target ${{ matrix.target }} --bundles nsis,msi -- --locked
           }
 
       - name: Collect canonical Windows release assets
@@ -161,24 +318,42 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content package.json | ConvertFrom-Json).version
-          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-
-          $nsisExe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $nsisExe) {
-            $nsisExe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $arch = "${{ matrix.arch }}"
+          $targetReleaseDir = "src-tauri/target/${{ matrix.target }}/release"
+          $exePath = Join-Path $targetReleaseDir "lindo-desktop.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Missing compiled Windows binary at $exePath"
+            exit 1
           }
-          if ($nsisExe) {
-            Copy-Item $nsisExe.FullName "dist-release/Lindo-$ver-windows-x64-setup.exe" -Force
-          } else {
-            Write-Error "Missing expected Windows NSIS installer output"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exePath))
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          $expectedMachine = if ($arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
+          Write-Host ("Built binary PE machine: 0x{0:X4} (expected 0x{1:X4})" -f $machine, $expectedMachine)
+          if ($machine -ne $expectedMachine) {
+            Write-Error "PE architecture mismatch for $exePath"
             exit 1
           }
 
-          $msiPkg = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $targetDir = Join-Path $targetReleaseDir "bundle"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+
+          $nsisExe = Get-ChildItem "$targetDir/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $nsisExe) {
+            $nsisExe = Get-ChildItem "$targetDir/nsis/*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($nsisExe) {
+            Copy-Item $nsisExe.FullName "dist-release/Lindo-$ver-windows-$arch-setup.exe" -Force
+          } else {
+            Write-Error "Missing expected Windows NSIS installer output ($arch)"
+            exit 1
+          }
+
+          $msiPkg = Get-ChildItem "$targetDir/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($msiPkg) {
-            Copy-Item $msiPkg.FullName "dist-release/Lindo-$ver-windows-x64.msi" -Force
+            Copy-Item $msiPkg.FullName "dist-release/Lindo-$ver-windows-$arch.msi" -Force
           } elseif ($ver -notlike '*-*') {
-            Write-Error "Missing expected Windows MSI installer output for stable release"
+            Write-Error "Missing expected Windows MSI installer output for stable release ($arch)"
             exit 1
           }
 
@@ -186,13 +361,31 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows-x64
+          name: release-windows-${{ matrix.arch }}
           path: desktop-tauri/dist-release/*
 
   build-linux:
-    name: Linux Tauri (x64 AppImage + DEB + RPM)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    name: Linux Tauri (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runs_on: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            rpm_arch: x86_64
+            appimage_arch: x86_64
+            label: x64 AppImage + DEB + RPM
+          - arch: arm64
+            runs_on: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            rpm_arch: aarch64
+            appimage_arch: aarch64
+            label: arm64 AppImage + DEB + RPM
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -213,7 +406,9 @@ jobs:
             rpm \
             libfuse2 \
             cmake \
-            ninja-build
+            ninja-build \
+            xdg-utils \
+            libclang-dev
 
       - uses: pnpm/action-setup@v4
         with:
@@ -227,12 +422,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop-tauri/src-tauri -> target"
-          key: linux-x64
+          key: linux-${{ matrix.arch }}
 
       - name: Install frontend dependencies & verify TypeScript
         working-directory: desktop-tauri
@@ -242,7 +437,9 @@ jobs:
 
       - name: Run Linux Rust unit tests (Bridge + Release Asset Parser)
         working-directory: desktop-tauri/src-tauri
-        run: cargo test --locked --lib
+        run: |
+          rustc -Vv
+          cargo test --locked --lib --target ${{ matrix.target }}
 
       - name: Build Linux DEB, RPM & AppImage bundles
         working-directory: desktop-tauri
@@ -254,27 +451,43 @@ jobs:
           if [[ "$VER" == *-* ]]; then
             # RPM forbids '-' in Version; follow Fedora pre-release convention: Version=X.Y.Z, Release=0.<pre> (< 1)
             # so dnf/rpm upgrades cleanly from pre-release to formal X.Y.Z-1 while keeping full SemVer in binary.
-            pnpm tauri build --bundles deb,appimage -- --locked
+            pnpm tauri build --target ${{ matrix.target }} --bundles deb,appimage -- --locked
             BASE_VER="${VER%%-*}"
             PRE_TAG="${VER#*-}"
             RPM_REL="0.${PRE_TAG//[^0-9A-Za-z._]/.}"
-            pnpm exec tauri bundle --bundles rpm --config "{\"version\":\"${BASE_VER}\",\"bundle\":{\"linux\":{\"rpm\":{\"release\":\"${RPM_REL}\"}}}}"
+            pnpm exec tauri bundle --target ${{ matrix.target }} --bundles rpm --config "{\"version\":\"${BASE_VER}\",\"bundle\":{\"linux\":{\"rpm\":{\"release\":\"${RPM_REL}\"}}}}"
           else
-            pnpm tauri build --bundles deb,rpm,appimage -- --locked
+            pnpm tauri build --target ${{ matrix.target }} --bundles deb,rpm,appimage -- --locked
           fi
 
       - name: Collect canonical Linux release assets
         working-directory: desktop-tauri
         run: |
           VER=$(node -p "require('./package.json').version")
+          BIN_PATH="src-tauri/target/${{ matrix.target }}/release/lindo-desktop"
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
           mkdir -p dist-release
 
-          DEB_SRC=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name "*.deb" | head -n1)
-          RPM_SRC=$(find src-tauri/target/release/bundle/rpm -maxdepth 1 -name "*.rpm" | head -n1)
-          APPIMAGE_SRC=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name "*.AppImage" | head -n1)
+          FILE_INFO=$(file "$BIN_PATH")
+          echo "Built Linux binary: $FILE_INFO"
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            echo "$FILE_INFO" | grep -qiE 'ARM aarch64|aarch64' || { echo "ERROR: Expected aarch64 ELF binary" >&2; exit 1; }
+          else
+            echo "$FILE_INFO" | grep -qiE 'x86-64|x86_64' || { echo "ERROR: Expected x86-64 ELF binary" >&2; exit 1; }
+          fi
+
+          DEB_SRC=$(find "$BUNDLE_DIR/deb" -maxdepth 1 -name "*.deb" | head -n1)
+          RPM_SRC=$(find "$BUNDLE_DIR/rpm" -maxdepth 1 -name "*.rpm" | head -n1)
+          APPIMAGE_SRC=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n1)
 
           if [ -z "$DEB_SRC" ] || [ -z "$RPM_SRC" ] || [ -z "$APPIMAGE_SRC" ]; then
             echo "ERROR: Missing expected Linux bundle output (deb=$DEB_SRC rpm=$RPM_SRC appimage=$APPIMAGE_SRC)" >&2
+            exit 1
+          fi
+
+          DEB_ARCH_ACTUAL=$(dpkg-deb --field "$DEB_SRC" Architecture)
+          if [ "$DEB_ARCH_ACTUAL" != "${{ matrix.deb_arch }}" ]; then
+            echo "ERROR: Unexpected DEB architecture: got=$DEB_ARCH_ACTUAL expected=${{ matrix.deb_arch }}" >&2
             exit 1
           fi
 
@@ -283,15 +496,15 @@ jobs:
             exit 1
           fi
 
-          cp -f "$DEB_SRC" "dist-release/Lindo-${VER}-linux-amd64.deb"
-          cp -f "$RPM_SRC" "dist-release/Lindo-${VER}-linux-x86_64.rpm"
-          cp -f "$APPIMAGE_SRC" "dist-release/Lindo-${VER}-linux-x86_64.AppImage"
-          chmod 755 "dist-release/Lindo-${VER}-linux-x86_64.AppImage"
+          cp -f "$DEB_SRC" "dist-release/Lindo-${VER}-linux-${{ matrix.deb_arch }}.deb"
+          cp -f "$RPM_SRC" "dist-release/Lindo-${VER}-linux-${{ matrix.rpm_arch }}.rpm"
+          cp -f "$APPIMAGE_SRC" "dist-release/Lindo-${VER}-linux-${{ matrix.appimage_arch }}.AppImage"
+          chmod 755 "dist-release/Lindo-${VER}-linux-${{ matrix.appimage_arch }}.AppImage"
           ls -lh dist-release/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-x64
+          name: release-linux-${{ matrix.arch }}
           path: desktop-tauri/dist-release/*
 
   build-android:
