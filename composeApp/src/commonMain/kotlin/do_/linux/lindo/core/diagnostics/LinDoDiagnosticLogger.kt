@@ -51,8 +51,8 @@ data class DiagnosticLogEntry(
  * 3. 本地双文件滚动持久化（上限约 1.5 MB），支持跨重启保留上次崩溃现场，并支持一键导出 `.log` 或在清理缓存时一并清空。
  */
 object LinDoDiagnosticLogger {
-    const val DEFAULT_APP_VERSION_NAME: String = "1.1.61-beta.1"
-    const val DEFAULT_APP_BUILD: Int = 163
+    const val DEFAULT_APP_VERSION_NAME: String = "1.1.61"
+    const val DEFAULT_APP_BUILD: Int = 164
 
     @Volatile
     var APP_VERSION_NAME: String = DEFAULT_APP_VERSION_NAME
