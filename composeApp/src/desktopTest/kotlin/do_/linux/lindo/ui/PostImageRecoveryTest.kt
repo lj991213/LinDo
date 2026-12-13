@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 // A different test may already have composed an avatar using Coil's default loader.
 // Keep the fixture alive until Compose has disposed its requests, then restore the
@@ -45,17 +46,33 @@ class PostImageRecoveryTest {
  }
 
  @Test fun interruptedThenHealthy() = recover(0)
+ @Test fun rateLimitFromEarlierFixtureDoesNotSuppressRecovery() {
+    // Model a different test finishing with an outstanding server wait in the shared JVM.
+    LinuxDoRepository.recordServerRateLimit("60")
+    try {
+      assertTrue(LinuxDoRepository.isRateLimitedNow())
+      recover(0)
+    } finally {
+      LinuxDoRepository.clearTransientRateLimit()
+    }
+ }
+ @Test fun activeRetryAfterInThisSessionBlocksAutomaticRetry() = recover(0, limitedOnRestore = true)
  @Test fun rateLimitRequiresExplicitRetry() = recover(429)
  @Test fun serviceUnavailableRequiresExplicitRetry() = recover(503)
  @Test fun gatewayTimeoutRequiresExplicitRetry() = recover(504)
  @Test fun twoRestoresCannotLoop() = recover(0, secondFailure = true)
 
- private fun recover(status: Int, secondFailure: Boolean = false) = runImageComposeUiTest(width=420,height=340) {
+ private fun recover(status: Int, secondFailure: Boolean = false, limitedOnRestore: Boolean = false) = runImageComposeUiTest(width=420,height=340) {
+    // Start an independent simulated session. Never clear a wait on a restore event.
+    LinuxDoRepository.clearTransientRateLimit()
+    LinuxDoRepository.clearChallengeCooldown()
     val image = ByteArrayOutputStream().apply {
       ImageIO.write(BufferedImage(2,1,BufferedImage.TYPE_INT_RGB),"png",this)
     }.toByteArray()
     val tag="post_image_skeleton_0"
-    val gallery=PostBlockNode.ImageGallery(urls=listOf("https://linux.do/uploads/default/original/3X/a/a/fixture-$status-$secondFailure.png"),
+    // The repository binary cache outlives the per-test Coil loader.
+    val fixtureId = java.util.UUID.randomUUID()
+    val gallery=PostBlockNode.ImageGallery(urls=listOf("https://linux.do/uploads/default/original/3X/a/a/fixture-$fixtureId.png"),
       captions=listOf("body"), widths=listOf(320), heights=listOf(160))
     val hits=AtomicInteger(0)
     var restore by mutableStateOf(0)
@@ -80,6 +97,15 @@ class PostImageRecoveryTest {
       }
       waitUntil(timeoutMillis=6000) { onAllNodesWithText("查看图片").fetchSemanticsNodes().isNotEmpty() }
       assertEquals(1,hits.get())
+      if (limitedOnRestore) {
+        LinuxDoRepository.recordServerRateLimit("60")
+        runOnIdle { restore++ }
+        waitForIdle()
+        onNodeWithText("重试图片").assertExists()
+        assertEquals(1, hits.get(), "a network change must respect the current Retry-After")
+        assertTrue(LinuxDoRepository.hasActiveServerRateLimitWait())
+        return@runImageComposeUiTest
+      }
       if (secondFailure) {
         runOnIdle { restore++ }
         waitUntil(timeoutMillis=6000) { hits.get() == 2 && onAllNodesWithText("重试图片").fetchSemanticsNodes().isNotEmpty() }
@@ -93,6 +119,8 @@ class PostImageRecoveryTest {
       waitUntil(timeoutMillis=6000){hits.get()>=2 && onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty() && onAllNodesWithContentDescription("body",useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()}
       assertEquals(if (secondFailure) 3 else 2,hits.get(),"visible image should recover in-place on restore")
     } finally {
+      LinuxDoRepository.clearTransientRateLimit()
+      LinuxDoRepository.clearChallengeCooldown()
       UserApiKeyAuthManager.webViewBinaryFetcher=old
       UserApiKeyAuthManager.requireBrowserTransportOnly=oldRequired
     }
