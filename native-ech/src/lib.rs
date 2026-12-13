@@ -96,6 +96,9 @@ struct GatewayStatusPayload {
     last_ech_accepted: bool,
     #[serde(rename = "lastBindErrno")]
     last_bind_errno: i32,
+    #[cfg(any(windows, test))]
+    #[serde(rename = "forumProxyStage", skip_serializing_if = "Option::is_none")]
+    forum_proxy_stage: Option<&'static str>,
     #[serde(rename = "lastError")]
     last_error: String,
 }
@@ -431,6 +434,8 @@ pub fn get_status_json() -> String {
         };
         GatewayStatusPayload {
             active: true,
+            #[cfg(any(windows, test))]
+            forum_proxy_stage: proxy::recent_forum_proxy_stage(),
             listen_port,
             route_mode: route_mode_name.to_string(),
             sticky_ip,
@@ -446,6 +451,8 @@ pub fn get_status_json() -> String {
     } else {
         GatewayStatusPayload {
             active: false,
+            #[cfg(any(windows, test))]
+            forum_proxy_stage: None,
             listen_port: 0,
             route_mode: "stopped".to_string(),
             sticky_ip: String::new(),
@@ -1358,7 +1365,14 @@ mod tests {
             if code == 200 { client.write_all(b"hello").await.unwrap(); }
             client.shutdown().await.unwrap();
             client.read_to_end(&mut reply).await.unwrap();
-            let status = get_status_json();
+            // Peer EOF can arrive before the copy task publishes its final byte counts.
+            let status = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    let status = get_status_json();
+                    if status.contains(stage) { break status; }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
             assert!(!status.contains("private-proxy-message"));
             let data: serde_json::Value = serde_json::from_str(&status).unwrap();
             assert_eq!(data["forumProxyStage"], stage);

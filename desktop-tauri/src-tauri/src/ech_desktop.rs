@@ -1246,6 +1246,13 @@ fn format_diag_line(
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_route_change_pending() -> bool {
+    let current = detect_net_env().signature();
+    let previous = last_env_sig_lock().lock().unwrap();
+    !previous.is_empty() && *previous != current
+}
+
 pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
     let mode = EchRoutingMode::from_pref(mode_pref);
     let prev = last_snapshot_lock().lock().unwrap().clone();

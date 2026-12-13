@@ -459,6 +459,11 @@ fn observe_main_document(wv: &WebviewWindow, app: &AppHandle) -> Result<(), Stri
                 args.WebErrorStatus(&mut reason)?;
                 if reason != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                     NAVIGATION_ERROR.store(reason.0, Ordering::Release);
+                    let recent = lindo_ech::proxy::recent_forum_proxy_stage().unwrap_or("none");
+                    crate::bridge::emit_diag(
+                        &app, "WARN", "NET", "WebView2Navigation", "主文档未收到 HTTP 响应",
+                        Some(&format!("code={} recentForumProxy={recent}", reason.0)),
+                    );
                 }
             }
             // Completion can wake the verifier before the queued title-change callback.
@@ -1056,11 +1061,14 @@ pub async fn native_call(
             }
             let pending = DOCUMENT_PENDING.load(Ordering::Acquire);
             let main_status = MAIN_STATUS.load(Ordering::Acquire);
+            let nav_error = NAVIGATION_ERROR.load(Ordering::Acquire);
             Ok(json!({
                 "cancelled": cancelled,
                 "loading": loading,
-                "error": match NAVIGATION_ERROR.load(Ordering::Acquire) {
-                    0 => String::new(), code => format!("WebView2 导航失败 ({code})"),
+                "navigationErrorCode": nav_error,
+                "error": match nav_error {
+                    0 => String::new(),
+                    code => crate::bridge::windows_navigation_notice(code, lindo_ech::proxy::recent_forum_proxy_stage()),
                 },
                 "documentPending": pending,
                 "mainFrameStatus": main_status,

@@ -582,6 +582,57 @@ pub fn should_mitm_host(host: &str) -> bool {
         || h.ends_with(".idcflare.com")
 }
 
+// A recent observation for the Windows forum tunnel. This is diagnostic only:
+// never use it to change route, repeat a request or decide that a user is logged out.
+#[cfg(any(windows, test))]
+mod forum_tunnel {
+    use super::*;
+    use std::time::Instant;
+
+    struct Observation {
+        generation: u64,
+        started: Instant,
+        stage: &'static str,
+    }
+
+    static LAST: parking_lot::Mutex<Option<Observation>> = parking_lot::Mutex::new(None);
+
+    pub(super) fn begin(mode: &GatewayRouteMode, host: &str, port: u16) -> Option<Instant> {
+        let GatewayRouteMode::SystemPassThroughSpec {
+            spec: SystemProxySpec::Proxy { proxy, bypass },
+        } = mode else { return None };
+        if port != 443 || !host.eq_ignore_ascii_case("linux.do")
+            || proxy.scheme != UpstreamProxyScheme::Http
+            || !proxy.as_socket_addr().is_some_and(|addr| addr.ip().is_loopback())
+            || host_matches_bypass(host, port, bypass)
+        {
+            return None;
+        }
+        let mut last = LAST.lock();
+        let started = Instant::now();
+        *last = Some(Observation { generation: net_bind::network_gen(), started, stage: "connecting" });
+        Some(started)
+    }
+
+    pub(super) fn update(attempt: Option<Instant>, stage: &'static str) {
+        let Some(started) = attempt else { return };
+        if let Some(last) = LAST.lock().as_mut().filter(|last| last.started == started) {
+            last.stage = stage;
+        }
+    }
+
+    pub(super) fn recent() -> Option<&'static str> {
+        LAST.lock().as_ref().filter(|last| {
+            last.generation == net_bind::network_gen() && last.started.elapsed() < Duration::from_secs(20)
+        }).map(|last| last.stage)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn recent_forum_proxy_stage() -> Option<&'static str> {
+    forum_tunnel::recent()
+}
+
 pub struct GatewayServer {
     pub listen_port: u16,
     pub ca: Arc<CaAuthority>,
@@ -959,6 +1010,8 @@ async fn handle_proxy_client(
         Ok(())
     } else {
         // Transparent tunnel pass-through: either Turnstile/third-party host or SystemPassThrough mode.
+        #[cfg(any(windows, test))]
+        let attempt = forum_tunnel::begin(&mode_now, &host, port);
         let remote = match mode_now {
             GatewayRouteMode::SystemPassThrough { http_proxy }
             | GatewayRouteMode::SystemTlsBridge { http_proxy } => {
@@ -972,6 +1025,14 @@ async fn handle_proxy_client(
         let mut remote_stream = match remote {
             Ok(s) => s,
             Err(err_msg) => {
+                #[cfg(any(windows, test))]
+                forum_tunnel::update(attempt, if err_msg.starts_with("upstream proxy rejected CONNECT:") {
+                    "connect_rejected"
+                } else if err_msg.contains("timeout") {
+                    "connect_timeout"
+                } else {
+                    "connect_failed"
+                });
                 let _ = client_stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                     .await;
@@ -983,7 +1044,16 @@ async fn handle_proxy_client(
             .await
             .map_err(|e| format!("write tunnel connect ok: {e}"))?;
         let _ = client_stream.flush().await;
-        let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut remote_stream).await;
+        #[cfg(any(windows, test))]
+        forum_tunnel::update(attempt, "established");
+        let _result = tokio::io::copy_bidirectional(&mut client_stream, &mut remote_stream).await;
+        #[cfg(any(windows, test))]
+        forum_tunnel::update(attempt, match _result {
+            Ok((0, _)) => "unused",
+            Ok((_, 0)) => "closed_before_reply",
+            Ok(_) => "exchanged",
+            Err(_) => "io_error",
+        });
         Ok(())
     }
 }
@@ -1169,6 +1239,23 @@ async fn tunnel_via_upstream_http_proxy(
     port: u16,
     creds: Option<(&str, &str)>,
 ) -> Result<TcpStream, String> {
+    // Keep the old per-read limit on other transports. A Windows loopback HTTP
+    // proxy can defer 200 until its upstream is connected. Bound the *whole*
+    // handshake, well inside the existing 12s document window. Never retry it.
+    let deadline = (cfg!(windows) && proxy_addr.ip().is_loopback())
+        .then(|| tokio::time::Instant::now() + WINDOWS_CONNECT_BUDGET);
+    tunnel_http_with_deadline(proxy_addr, host, port, creds, deadline).await
+}
+
+const WINDOWS_CONNECT_BUDGET: Duration = Duration::from_secs(9);
+
+async fn tunnel_http_with_deadline(
+    proxy_addr: SocketAddr,
+    host: &str,
+    port: u16,
+    creds: Option<(&str, &str)>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<TcpStream, String> {
     let mut stream = timeout(Duration::from_millis(2500), TcpStream::connect(proxy_addr))
         .await
         .map_err(|_| format!("upstream proxy {proxy_addr} timeout"))?
@@ -1198,7 +1285,8 @@ async fn tunnel_via_upstream_http_proxy(
     let mut one = [0u8; 1];
     let mut found_end = false;
     while hdr_buf.len() < 4096 {
-        let n = timeout(Duration::from_millis(6000), stream.read(&mut one))
+        let until = deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(6));
+        let n = tokio::time::timeout_at(until, stream.read(&mut one))
             .await
             .map_err(|_| "upstream proxy header timeout".to_string())?
             .map_err(|e| format!("upstream proxy read: {e}"))?;
@@ -1931,6 +2019,75 @@ mod tests {
 
         let decoded_null = unsafe { decode_wide_ptr_bounded(std::ptr::null(), 8192) };
         assert!(decoded_null.is_empty());
+    }
+
+    #[test]
+    fn forum_tunnel_does_not_observe_direct_bypass_pac_or_unrelated_targets() {
+        let local = |bypass| GatewayRouteMode::SystemPassThroughSpec {
+            spec: SystemProxySpec::Proxy { proxy: UpstreamProxy::http("127.0.0.1", 10808), bypass },
+        };
+        for mode in [
+            GatewayRouteMode::EchDirect,
+            GatewayRouteMode::SystemPassThrough { http_proxy: None },
+            local(vec!["linux.do".into()]),
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::WindowsPac {
+                    pac_url: "https://example.invalid/pac".into(),
+                    fallback_proxy: None, bypass: vec![],
+                },
+            },
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::Proxy { proxy: UpstreamProxy::socks5("127.0.0.1", 10808), bypass: vec![] },
+            },
+        ] {
+            assert!(forum_tunnel::begin(&mode, "linux.do", 443).is_none());
+        }
+        assert!(forum_tunnel::begin(&local(vec![]), "challenges.cloudflare.com", 443).is_none());
+        assert!(forum_tunnel::begin(&local(vec![]), "linux.do", 80).is_none());
+    }
+
+    // A loopback proxy may wait for its upstream before acknowledging CONNECT.
+    // Use a real socket: completing the tunnel must not send a second CONNECT or
+    // consume the first tunneled bytes along with the response headers.
+    #[tokio::test]
+    async fn loopback_connect_accepts_a_slow_first_byte_within_the_document_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"CONNECT forum.test:443 HTTP/1.1"));
+            tokio::time::sleep(Duration::from_millis(6800)).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nfirst").await.unwrap();
+        });
+        let deadline = tokio::time::Instant::now() + WINDOWS_CONNECT_BUDGET;
+        let mut stream = tunnel_http_with_deadline(addr, "forum.test", 443, None, Some(deadline))
+            .await.expect("a slow but successful CONNECT was cut off by the local gateway");
+        let mut bytes = [0; 5];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"first");
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_connect_drip_feed_does_not_restart_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for byte in b"HTTP/1.1 200 OK\r\n\r\n" {
+                if stream.write_all(&[*byte]).await.is_err() { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let err = tunnel_http_with_deadline(addr, "forum.test", 443, None, Some(deadline))
+            .await.unwrap_err();
+        assert_eq!(err, "upstream proxy header timeout");
+        peer.abort();
     }
 
     #[tokio::test]
