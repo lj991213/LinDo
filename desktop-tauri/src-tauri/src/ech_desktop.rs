@@ -1691,3 +1691,31 @@ mod tests {
         assert_eq!(unsafe { lindo_macos_test_dns_digest_safety() }, 0);
     }
 }
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+#[ignore = "Run on an isolated Windows runner with scripts/windows-proxy-lab"]
+fn windows_loopback_webview() {
+    use std::process::Command;
+    let lab = std::path::PathBuf::from(std::env::var_os("LINDO_WIN_LAB").unwrap());
+    let env = NetEnv {
+        sys_proxy: true,
+        upstream_proxy: parse_upstream_proxy("127.0.0.1:10808"),
+        proxy_bypass: "localhost;127.*;10.*;192.168.*;<local>".to_string(),
+        ..Default::default()
+    };
+    let (cert, key) = lindo_ech::ca::generate_root_ca_pem().unwrap();
+    let port = lindo_ech::start_gateway_with_mode(
+        &cert, &key, 0, false, build_system_route_for_env(&env),
+    ).unwrap();
+    let mut failures = Vec::new();
+    for mode in [EchRoutingMode::SmartAuto, EchRoutingMode::SystemDefault] {
+        assert_eq!(decide_should_use_ech(mode, &env), (false, false));
+        lindo_ech::set_gateway_route_mode(build_system_route_for_env(&env));
+        let status = Command::new(lab.join("out/Lab.exe")).current_dir(&lab)
+            .arg(port.to_string()).arg(mode.as_str()).status().unwrap();
+        if !status.success() { failures.push(mode.as_str()); }
+    }
+    lindo_ech::stop_gateway();
+    assert!(failures.is_empty(), "failed modes: {failures:?}");
+}
