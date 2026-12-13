@@ -372,11 +372,12 @@ describe("Lottery & reply_cost participation hints, confirm dialog, and toast (#
       sendBtn.click();
     });
     expect(publishCalls).toBe(0);
-    expect(el.textContent).toContain("确认参与并回复？");
-    expect(el.textContent).toContain("回复本话题将自动扣除 24 社区点数，回复成功即计入参与楼层。");
+    const confirmation = document.querySelector<HTMLDialogElement>('dialog[aria-label="确认参与并回复？"]')!;
+    expect(confirmation.textContent).toContain("确认参与并回复？");
+    expect(confirmation.textContent).toContain("回复本话题将自动扣除 24 社区点数，回复成功即计入参与楼层。");
 
     // Click 确认并回复 -> executes publishReply!
-    const confirmBtn = Array.from(el.querySelectorAll("button")).find(
+    const confirmBtn = Array.from(confirmation.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "确认并回复"
     )!;
     await act(async () => {

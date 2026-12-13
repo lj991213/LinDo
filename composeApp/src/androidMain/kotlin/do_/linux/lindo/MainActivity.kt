@@ -4281,6 +4281,7 @@ class MainActivity : ComponentActivity() {
         var dispatchedClearances: List<String> = emptyList()
         var rawRetryAfter: String? = null
         var uploadResult: Pair<Int, String>? = null
+        var uploadMeta: PendingHttpEdgeMeta? = null
         try {
             if (LinuxDoRepository.isRateLimitedNow()) {
                 return LinuxDoRepository.localRateLimitResponse()
@@ -4378,9 +4379,15 @@ class MainActivity : ComponentActivity() {
                         let csrfLastBody = '';
                         let csrfLastMitigated = '';
                         let csrfLastRetryAfter = '';
-                        function reportUpload(status, body, cfMitigated, retryAfter) {
+                        let targetDispatched = false;
+                        let csrfHeaders;
+                        function reportUpload(status, body, cfMitigated, retryAfter, source = 'local', headers) {
                             if (cancelledByKotlin) return;
-                            if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultWithRetryAfter) {
+                            if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultDiag) {
+                                window.LinDoJsBridge.onHttpResultDiag(reqKey, status, body || '', cfMitigated || '',
+                                    retryAfter || '', '', (headers && headers.get('cf-ray')) || '',
+                                    (headers && headers.get('server')) || '', '', source, targetDispatched);
+                            } else if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultWithRetryAfter) {
                                 window.LinDoJsBridge.onHttpResultWithRetryAfter(reqKey, status, body || '', cfMitigated || '', retryAfter || '');
                             } else if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultWithMeta) {
                                 window.LinDoJsBridge.onHttpResultWithMeta(reqKey, status, body || '', cfMitigated || '');
@@ -4406,6 +4413,7 @@ class MainActivity : ComponentActivity() {
                                     csrfOpts.referrer = 'https://linux.do/';
                                 }
                                 const csrfResp = await fetch('https://linux.do/session/csrf.json', csrfOpts);
+                                csrfHeaders = csrfResp.headers;
                                 csrfLastStatus = csrfResp.status || 0;
                                 csrfLastMitigated = csrfResp.headers.get('cf-mitigated') || '';
                                 csrfLastRetryAfter = csrfResp.headers.get('Retry-After') || '';
@@ -4449,7 +4457,7 @@ class MainActivity : ComponentActivity() {
                             }
                             const csrf = await refreshCsrfToken(false);
                             if (!csrf) {
-                                reportUpload(csrfLastStatus || 0, csrfLastBody, csrfLastMitigated, csrfLastRetryAfter);
+                                reportUpload(csrfLastStatus || 0, csrfLastBody, csrfLastMitigated, csrfLastRetryAfter, 'csrf', csrfHeaders);
                                 return;
                             }
                             hdrs['X-CSRF-Token'] = csrf;
@@ -4499,7 +4507,9 @@ class MainActivity : ComponentActivity() {
                                 }
                                 return uo;
                             }
-                            let resp = await fetch('https://linux.do/uploads.json', buildUploadOpts());
+                            const uploadOptions = buildUploadOpts();
+                            targetDispatched = true;
+                            let resp = await fetch('https://linux.do/uploads.json', uploadOptions);
                             let text = await resp.text();
                             let cfMitigated = (resp && resp.headers && resp.headers.get('cf-mitigated')) || '';
                             if (!cfMitigated && (resp.status === 403 || resp.status === 422) && /csrf|invalid authenticity token|bad csrf/i.test(text)) {
@@ -4508,7 +4518,7 @@ class MainActivity : ComponentActivity() {
                                     window.LinDoJsBridge.onCsrfTokenUpdated('');
                                 }
                             }
-                            reportUpload(resp.status, text, cfMitigated, resp.headers.get('Retry-After'));
+                            reportUpload(resp.status, text, cfMitigated, resp.headers.get('Retry-After'), 'target', resp.headers);
                         } catch (err) {
                             reportUpload(0, '', '');
                         } finally {
@@ -4552,7 +4562,7 @@ class MainActivity : ComponentActivity() {
             pendingHttpCallbacks.remove(reqId)
             pendingHttpMeta.remove(reqId)
             rawRetryAfter = pendingHttpRetryAfter.remove(reqId)
-            pendingHttpEdgeMeta.remove(reqId)
+            uploadMeta = pendingHttpEdgeMeta.remove(reqId)
             val targetWv = dispatchedWv
             if (!completedFromJs && targetWv != null) {
                 runOnUiThread {
@@ -4570,6 +4580,23 @@ class MainActivity : ComponentActivity() {
         }
 
         if (uploadResult?.first == REBUILD_ABORTED_STATUS) return null
+
+        // Report the actual failing step, never a file name, upload body or CSRF token.
+        val meta = uploadMeta
+        val status = uploadResult?.first ?: 0
+        if (meta != null && status >= 400 && meta.responseSource in setOf("csrf", "target")) {
+            val preflight = meta.responseSource == "csrf"
+            LinDoDiagnosticLogger.recordHttpFailure(
+                method = if (preflight) "GET" else "POST",
+                url = if (preflight) "https://linux.do/session/csrf.json" else "https://linux.do/uploads.json",
+                statusCode = status, transport = "WebViewUpload",
+                elapsedMs = (System.currentTimeMillis() - createdWallMs).coerceAtLeast(0L),
+                cfMitigated = if (meta.challengeHeader) "challenge" else null,
+                cfRay = meta.cfRay, retryAfter = rawRetryAfter, server = meta.server,
+                diagnosticMeta = "bg=false source=${meta.responseSource} targetDispatched=${meta.targetDispatched} " +
+                    "challenge=${isChallengeResponse(uploadResult)}"
+            )
+        }
 
         if (isChallengeResponse(uploadResult)) {
             if (uploadResult?.first == 429) {

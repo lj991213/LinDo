@@ -666,7 +666,7 @@ private fun PostRichContentBody(
                                                 expandingFull = true
                                                 quoteScope.launch {
                                                     val fullPost = runCatching {
-                                                        LinuxDoRepository.fetchPostByNumber(node.topicId!!, quoteFloorNum!!)
+                                                        LinuxDoRepository.fetchPostByNumber(node.topicId!!, quoteFloorNum!!, background = false)
                                                     }.getOrNull()
                                                     if (fullPost != null && fullPost.cookedHtml.isNotBlank()) {
                                                         expandedFullNodes = DiscourseAstParser.parseOrGetCached(fullPost.id, fullPost.cookedHtml)

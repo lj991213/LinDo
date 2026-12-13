@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getVersion as getTauriAppVersion } from "@tauri-apps/api/app";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.62-beta.3";
+export const DESKTOP_APP_VERSION = "1.1.62-beta.4";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";
@@ -589,14 +589,24 @@ export async function fetchDiagRuntimeSnapshot(): Promise<DiagRuntimeSnapshot | 
   }
 }
 
+export const DIAGNOSTIC_RANGES = [
+  [0, "全部时间"], [1, "近 1 小时"], [6, "近 6 小时"], [24, "近 24 小时"],
+  [168, "近 7 天"], [720, "近 30 天"],
+] as const;
+export type DiagnosticHours = typeof DIAGNOSTIC_RANGES[number][0];
+
 export function buildDiagReport(
   appVersion: string,
   isAuthorized: boolean,
   category?: DiagCategory | "ALL",
   snapshot?: DiagRuntimeSnapshot | null,
-  username?: string | null
+  username?: string | null,
+  hours: DiagnosticHours = 0
 ): string {
-  const entries = getDiagEntries(category);
+  const now = Date.now();
+  const from = now - hours * 3_600_000;
+  const inRange = (ts: number | null) => !hours || (ts != null && ts >= from && ts <= now);
+  const entries = getDiagEntries(category).filter(e => inRange(Date.parse(e.timestampIso)));
   const warnCount = entries.filter((e) => e.level === "WARN").length;
   const errCount = entries.filter((e) => e.level === "ERROR").length;
   const sessionLabel = isAuthorized
@@ -662,6 +672,7 @@ export function buildDiagReport(
     headerLines.push(`Traffic(60s) : ${trafficSummary}`);
   }
   headerLines.push(
+    `Time range   : ${hours ? "last " + hours + "h" : "all retained"}`,
     `Entries      : ${entries.length} (filter=${category || "ALL"}, errors=${errCount}, warns=${warnCount})`,
     `Privacy      : All tokens, cookies, CSRF headers, emails, usernames, search queries and OTP payloads are automatically redacted.`,
     `========================================`,
@@ -669,7 +680,9 @@ export function buildDiagReport(
   );
 
   if (snapshot?.startupLog && (!category || category === "ALL" || category === "SYSTEM")) {
-    headerLines.push("Native startup", snapshot.startupLog.trimEnd(), "");
+    const startup = hours ? snapshot.startupLog.split(/\r?\n/)
+      .filter(line => inRange(Date.parse(line.split(" ", 1)[0]))).join("\n") : snapshot.startupLog.trimEnd();
+    if (startup) headerLines.push("Native startup", redactDiagText(startup), "");
   }
   if (snapshot?.nativeDiagRing && snapshot.nativeDiagRing.length > 0 && (!category || category === "ALL" || category === "SYSTEM" || category === "NETWORK")) {
     const mirroredKeys = new Set<string>();
@@ -680,6 +693,7 @@ export function buildDiagReport(
     const uniqueNativeLines = snapshot.nativeDiagRing.filter((rawLine) => {
       const safeLine = redactDiagText(rawLine);
       const parsed = parseNativeRingLine(safeLine);
+      if (!inRange(parsed?.tsMs ?? null)) return false;
       if (!parsed) return true;
       const key = `${parsed.level}|${parsed.category}|${parsed.tag}|${normalizeSummaryForFoldKey(parsed.summary)}`;
       return !mirroredKeys.has(key);
@@ -692,7 +706,7 @@ export function buildDiagReport(
       );
     }
   }
-  const breadcrumbs = ensureBreadcrumbsLoaded();
+  const breadcrumbs = ensureBreadcrumbsLoaded().filter(b => inRange(Date.parse(b.tsIso)));
   if (breadcrumbs.length > 0 && (!category || category === "ALL" || category === "SYSTEM")) {
     headerLines.push(
       `--- Recent Breadcrumbs (last ${breadcrumbs.length}) ---`,
@@ -718,9 +732,14 @@ export function buildDiagReport(
 export async function exportDiagLogToFile(
   appVersion: string,
   isAuthorized: boolean,
-  category?: DiagCategory | "ALL",
-  username?: string | null
+  _legacyCategory?: DiagCategory | "ALL",
+  username?: string | null,
+  hours: DiagnosticHours = 0
 ): Promise<string> {
+  return (await saveDiagnostics(appVersion, isAuthorized, username, hours)).path;
+}
+
+export async function saveDiagnostics(appVersion: string, isAuthorized: boolean, username?: string | null, hours: DiagnosticHours = 0) {
   await resolveRuntimeAppVersion();
   const snapshot = await fetchDiagRuntimeSnapshot();
   const now = new Date();
@@ -729,8 +748,9 @@ export async function exportDiagLogToFile(
     now.getHours()
   )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const fileName = `lindo-desktop-diagnostics-${stamp}.log`;
-  const content = buildDiagReport(appVersion, isAuthorized, category, snapshot, username);
-  return invoke<string>("export_diagnostic_log", { fileName, content });
+  const content = buildDiagReport(appVersion, isAuthorized, "ALL", snapshot, username, hours);
+  const path = await invoke<string>("export_diagnostic_log", { fileName, content });
+  return { path, content, fileName, generation: snapshot?.sessionGeneration };
 }
 
 export function recordErrorBoundaryCrash(

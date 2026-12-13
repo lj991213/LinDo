@@ -67,7 +67,7 @@ internal fun BetaCheckPrompt(close: () -> Unit, feedback: (String?) -> Unit) {
         title = "体验 Beta 测试版",
         detail = "我的 → Beta 版本 · 当前 ${do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger.APP_VERSION_NAME}\n\nBeta 版本包含尚未正式发布的改进，可能不稳定。仅手动获取，不会触发全局更新弹窗提醒。正式版发布后可直接覆盖升级回正式版。检查后由你选择是否下载。",
         confirmLabel = "检查 Beta 版本", busy = checking,
-        alternateAction = { CopyFeatureLink(NativeFeature.BETA) },
+        titleAction = { CopyFeatureLink(NativeFeature.BETA) },
         onDismiss = close,
         onConfirm = {
             if (!checking && !AppUpdateManager.downloading && !AppUpdateManager.betaChecking) {
@@ -91,7 +91,10 @@ internal fun BetaCheckPrompt(close: () -> Unit, feedback: (String?) -> Unit) {
 }
 
 @Composable
-internal fun FeatureOverlay(item: NativeFeature?, style: LinDoVisualStyle, selectStyle: (LinDoVisualStyle) -> Unit, close: () -> Unit) {
+internal fun FeatureOverlay(
+    item: NativeFeature?, style: LinDoVisualStyle, selectStyle: (LinDoVisualStyle) -> Unit,
+    onDiagnosticChat: ((Int) -> Unit)? = null, close: () -> Unit
+) {
     var feedback by remember { mutableStateOf<String?>(null) }
     feedback?.let { text ->
         AlertDialog(onDismissRequest = { feedback = null }, text = { Text(text) },
@@ -100,7 +103,7 @@ internal fun FeatureOverlay(item: NativeFeature?, style: LinDoVisualStyle, selec
     when (item) {
         null -> Unit
         NativeFeature.BETA -> BetaCheckPrompt(close) { feedback = it }
-        NativeFeature.DIAGNOSTICS -> DebugDiagnosticsSheet(onDismiss = close)
+        NativeFeature.DIAGNOSTICS -> DebugDiagnosticsSheet(onChat = onDiagnosticChat, onDismiss = close)
         else -> AlertDialog(
             onDismissRequest = close, containerColor = LocalPalette.current.cardSurface,
             title = { Row(verticalAlignment = Alignment.CenterVertically) {

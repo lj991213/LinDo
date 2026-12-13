@@ -2066,7 +2066,7 @@ pub fn transient_backoff_ms(attempt_idx: u8, jitter_unit: f64) -> u64 {
 /// Detects Cloudflare `HTTP 429 [cf-mitigated: challenge]` verification loops:
 /// - Tracks interactive verification passes within a 15-minute sliding window.
 /// - Tracks challenge-429 hits within a 10-minute sliding window (for `chl429` diagnostics).
-/// - Triggers loop guidance when >= 2 passes occurred in 15 minutes AND a challenge-429 occurs
+/// - Triggers loop guidance when >= 2 passes occurred in 15 minutes AND a foreground challenge-429 occurs
 ///   within 10 minutes of the latest pass.
 /// - Supports per-network-signature 24-hour user dismissal.
 #[derive(Debug, Default)]
@@ -2074,7 +2074,7 @@ pub struct ChallengeLoopDetector {
     verify_passes_ms: VecDeque<u64>,
     challenge_429_hits_ms: VecDeque<u64>,
     last_pass_at_ms: Option<u64>,
-    loop_active: bool,
+    last_loop_hit_ms: Option<u64>,
     dismissed_until_by_net: HashMap<String, u64>,
 }
 
@@ -2100,8 +2100,10 @@ impl ChallengeLoopDetector {
             }
         }
         self.dismissed_until_by_net.retain(|_, &mut until| until > now_ms);
-        if self.verify_passes_ms.len() < 2 || self.challenge_429_hits_ms.is_empty() {
-            self.loop_active = false;
+        if self.verify_passes_ms.len() < 2
+            || self.last_loop_hit_ms.is_some_and(|t| now_ms.saturating_sub(t) > Self::RECENT_429_WINDOW_MS)
+        {
+            self.last_loop_hit_ms = None;
         }
     }
 
@@ -2111,26 +2113,32 @@ impl ChallengeLoopDetector {
         self.last_pass_at_ms = Some(now_ms);
     }
 
+    pub fn note_background_challenge_429(&mut self, now_ms: u64) {
+        // Background reads count for diagnostics only, including after a successful verification.
+        self.prune(now_ms);
+        self.challenge_429_hits_ms.push_back(now_ms);
+    }
+
     pub fn note_challenge_429(&mut self, now_ms: u64) -> bool {
         self.prune(now_ms);
         self.challenge_429_hits_ms.push_back(now_ms);
         let recently_passed = self
             .last_pass_at_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) <= Self::POST_PASS_CHALLENGE_WINDOW_MS);
+            .is_some_and(|t| now_ms >= t && now_ms - t <= Self::POST_PASS_CHALLENGE_WINDOW_MS);
         if self.verify_passes_ms.len() >= 2 && recently_passed {
-            self.loop_active = true;
+            self.last_loop_hit_ms = Some(now_ms);
         }
-        self.loop_active
+        self.last_loop_hit_ms.is_some()
     }
 
     pub fn is_loop_detected(&mut self, now_ms: u64) -> bool {
         self.prune(now_ms);
-        self.loop_active
+        self.last_loop_hit_ms.is_some()
     }
 
     pub fn should_show_hint(&mut self, net_sig: &str, now_ms: u64) -> bool {
         self.prune(now_ms);
-        if !self.loop_active {
+        if self.last_loop_hit_ms.is_none() {
             return false;
         }
         let key = if net_sig.trim().is_empty() {
@@ -2169,7 +2177,7 @@ impl ChallengeLoopDetector {
         self.verify_passes_ms.clear();
         self.challenge_429_hits_ms.clear();
         self.last_pass_at_ms = None;
-        self.loop_active = false;
+        self.last_loop_hit_ms = None;
     }
 
     pub fn reset_all(&mut self) {
@@ -3420,6 +3428,20 @@ mod tests {
         //    and releases promptly (>650ms doc settle) once 403 rejects the candidate so 1st retry shield is never deadlocked!
         assert!(should_hold_post_challenge_confirm_mask(1, 1_800, true, 1_600, true));
         assert!(!should_hold_post_challenge_confirm_mask(1, 900, true, 750, false));
+    }
+
+    #[test]
+    fn challenge_loop_background_hits_are_counted_without_starting_or_extending_guidance() {
+        let mut det = ChallengeLoopDetector::default();
+        det.note_verify_passed(1_000);
+        det.note_verify_passed(2_000);
+        det.note_background_challenge_429(3_000);
+        assert_eq!(det.recent_challenge_429_count(3_000), 1);
+        assert!(!det.should_show_hint("wifi", 3_000));
+        assert!(det.note_challenge_429(4_000));
+        det.note_background_challenge_429(600_000);
+        assert!(!det.should_show_hint("wifi", 605_000));
+        assert_eq!(det.recent_challenge_429_count(605_000), 1);
     }
 
     #[test]

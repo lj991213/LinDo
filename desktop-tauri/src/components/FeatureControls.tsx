@@ -1,7 +1,9 @@
+import { DiagnosticTimeRange } from "./DiagnosticTimeRange";
+import { LINDO_AUTHOR_USERNAME, sendDiagnosticReport } from "../lib/api";
 import {useEffect, useRef, useState, type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {destinations, featureMarkdown, readGuestChoice, writeGuestChoice, type Destination} from "../lib/guestAndLinks";
-import {DESKTOP_APP_VERSION, exportDiagLogToFile, getDiagEntries} from "../lib/diagnostics";
+import {type DiagnosticHours, DESKTOP_APP_VERSION, saveDiagnostics, getDiagEntries} from "../lib/diagnostics";
 import {LinDoIcons as I} from "./LinDoIcons";
 
 export function GuestWelcome({browse}:{browse:(saved:boolean)=>void}) {
@@ -81,7 +83,7 @@ export function CopyFeature({id}:{id: Destination["id"]}) {
   </>;
 }
 
-export function FeatureFrame({title,close,children,id}:{title:string;close:()=>void;children:ReactNode;id?:Destination["id"]}) {
+export function FeatureFrame({title,close,children,id,compact=false}:{compact?:boolean;title:string;close:()=>void;children:ReactNode;id?:Destination["id"]}) {
   const dialog=useRef<HTMLDialogElement>(null);
   useEffect(()=>{
     const node=dialog.current;
@@ -90,21 +92,85 @@ export function FeatureFrame({title,close,children,id}:{title:string;close:()=>v
   },[]);
   return createPortal(<dialog ref={dialog} aria-label={title} onCancel={e=>{e.preventDefault();close();}}
     onClick={e=>{e.stopPropagation();if(e.target===e.currentTarget)close();}}
-    className="fixed m-auto max-h-[86vh] w-[460px] max-w-[94vw] overflow-y-auto rounded-2xl bg-[var(--card-surface)] text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/50">
-    <div className="p-4"><header className="mb-3 flex items-center gap-2">
+    className={compact ? "lindo-settings-confirm" : "fixed m-auto max-h-[86vh] w-[460px] max-w-[94vw] overflow-y-auto rounded-2xl bg-[var(--card-surface)] text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/50"}>
+    <div className={compact ? undefined : "p-4"}><header className="mb-3 flex items-center gap-2">
       <strong className="grow text-base">{title}</strong>{id&&<CopyFeature id={id}/>}
-      <button type="button" aria-label="关闭" className="lindo-interactive p-2" onClick={close}><I.Close size={17}/></button>
+      {!compact && <button type="button" aria-label="关闭" className="lindo-interactive p-2" onClick={close}><I.Close size={17}/></button>}
     </header>{children}</div>
   </dialog>,document.body);
 }
 
-export function DiagnosticEntry({authorized,user}:{authorized:boolean;user?:string}) {
+type ExportProps = {
+  authorized: boolean;
+  user?: string;
+  onChat?: (channel: number) => void;
+};
+
+export function DiagnosticExportButton({authorized, user, onChat, notify, label, className, version}:
+  ExportProps & {notify:(text:string)=>void; label:string; className:string; version?:string}) {
+  const [show, setShow] = useState(false);
+  const [hours, setHours] = useState<DiagnosticHours>(0);
+  const [share, setShare] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const running = useRef(false);
+  const mounted = useRef(false);
+  const canSend = Boolean(onChat && authorized && user && user !== "linuxdo_user" &&
+    user.toLowerCase() !== LINDO_AUTHOR_USERNAME);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const close = () => { if (!running.current) { setShare(false); setShow(false); } };
+  const confirm = async () => {
+    if (running.current) return;
+    running.current = true;
+    setBusy(true);
+    let saved = false;
+    try {
+      const report = await saveDiagnostics(version || DESKTOP_APP_VERSION, authorized, user, hours);
+      if (!report.path) throw new Error("未保存");
+      saved = true;
+      if (canSend && share && user && onChat) {
+        const id = await sendDiagnosticReport(user, report, () => mounted.current);
+        if (mounted.current) onChat(id);
+      } else if (mounted.current) {
+        notify("已导出 " + report.path.split(/[/\\]/).pop());
+      }
+    } catch {
+      if (mounted.current) notify(saved ? "已导出，发送未确认，请查看聊天" : "导出失败");
+    } finally {
+      running.current = false;
+      if (mounted.current) { setBusy(false); close(); }
+    }
+  };
+  return <>
+    <button type="button" className={className} disabled={busy} onClick={() => {
+      setHours(0);
+      setShare(canSend);
+      setShow(true);
+    }}><I.Download size={16}/>{label}</button>
+    {show && <FeatureFrame title="导出日志？" compact close={close}>
+      <DiagnosticTimeRange hours={hours} onChange={setHours} disabled={busy}/>
+      {canSend && <label className="lindo-settings-check">
+        <input type="checkbox" checked={share} disabled={busy} onChange={e => setShare(e.target.checked)}/>
+        导出并发给 @{LINDO_AUTHOR_USERNAME}
+      </label>}
+      <div className="lindo-settings-actions">
+        <button type="button" className="lindo-settings-button" disabled={busy} onClick={close}>取消</button>
+        <button type="button" className="lindo-settings-button is-primary" disabled={busy} onClick={confirm}>
+          {busy ? "处理中…" : canSend && share ? "导出并发送" : "导出"}
+        </button>
+      </div>
+    </FeatureFrame>}
+  </>;
+}
+
+export function DiagnosticEntry(props: ExportProps) {
   const [notice,setNotice]=useState("");
   return <div className="text-sm">
-    <p>本机记录了 {getDiagEntries("ALL").length} 条诊断日志。导出前请确认内容，分享前检查个人信息。</p>
-    <button className="mt-4 rounded-xl bg-[var(--active-chip-bg)] px-4 py-2 text-[var(--active-chip-text)]" onClick={async()=>{
-      try{const path=await exportDiagLogToFile(DESKTOP_APP_VERSION,authorized,"ALL",user);setNotice("已导出 "+path.split(/[/\\]/).pop());}
-      catch{setNotice("导出未完成");}
-    }}>导出日志</button><p role="status">{notice}</p>
+    <p>本机记录了 {getDiagEntries("ALL").length} 条诊断日志。</p>
+    <DiagnosticExportButton key={props.authorized ? props.user : ""} {...props} notify={setNotice} label="导出日志"
+      className="lindo-settings-button is-primary mt-4"/>
+    <p role="status">{notice}</p>
   </div>;
 }

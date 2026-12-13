@@ -1087,8 +1087,9 @@ it("challenge-loop-hint banner displays env-specific actions, dismisses via comm
       })
     );
     expect(node.querySelector('[data-testid="challenge-loop-guidance"]')).toBeTruthy();
-    expect(node.textContent).toContain("当前代理节点可能正被站点频繁风控");
-    expect(node.textContent).toContain("系统代理出口");
+    expect(node.textContent).toContain("近期多次触发站点验证");
+    expect(node.textContent).not.toContain("当前代理节点可能正被站点频繁风控");
+    expect(node.textContent).toContain("系统代理");
     expect(buttonContaining("查看排查方法")).toBeDefined();
     expect(buttonContaining("不再提示")).toBeDefined();
 
@@ -1111,7 +1112,7 @@ it("challenge-loop-hint banner displays env-specific actions, dismisses via comm
         payload: { visible: true, env: "direct", echMode: "smart_auto" },
       })
     );
-    expect(node.textContent).toContain("当前网络出口近期频繁触发站点验证");
+    expect(node.textContent).toContain("导出全部诊断日志");
     expect(node.textContent).not.toContain("当前代理节点可能正被站点频繁风控");
 
     // 4. Diagnostics report contains chl429 and lastPassAge fields

@@ -97,6 +97,7 @@ internal fun LinDoConfirmDialog(
     destructive: Boolean = false,
     dismissLabel: String = LinDoCommonCopy.CANCEL.text,
     alternateAction: (@Composable () -> Unit)? = null,
+    titleAction: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -136,6 +137,13 @@ internal fun LinDoConfirmDialog(
                 }
             }
         }
+    }
+    if (alternateAction == null) {
+        SettingsConfirmation(
+            title, confirmLabel, onDismiss, onConfirm, dismissLabel, destructive, busy,
+            titleAction = titleAction, content = body
+        )
+        return
     }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },

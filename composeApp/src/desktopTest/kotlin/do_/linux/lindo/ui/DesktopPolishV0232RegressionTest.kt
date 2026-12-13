@@ -545,10 +545,15 @@ class DesktopPolishV0232RegressionTest {
 
             // Export .log file via platform save handler
             onEdt { onNodeWithTag("debug_export_logs_btn").performClick() }
+            onEdt { onNodeWithText("导出并发给 @jedilus").assertIsOn().performClick() }
+            onEdt { onNodeWithTag("diagnostic_export_confirm").performClick() }
             waitUntil(timeoutMillis = 3_000L) { exportedText != null }
             assertNotNull(exportedText)
             assertTrue(exportedText!!.contains("test-ray-999"))
 
+            waitUntil(timeoutMillis = 3_000L) {
+                onEdt { onAllNodes(hasTestTag("debug_clear_logs_btn") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            }
             // Clear diagnostic logs from DebugDiagnosticsSheet confirm dialog
             onEdt { onNodeWithTag("debug_clear_logs_btn").performClick() }
             waitUntil(timeoutMillis = 3_000L) {

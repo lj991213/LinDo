@@ -1,5 +1,5 @@
 import { clearTopicPositions } from "./topicResume";
-import { messageRows, optionValues, type Options } from "./communityTools";
+import { chatFile, messageRows, optionValues, type Options } from "./communityTools";
 import { siteEmojiGroup } from "./siteEmojiPacks";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -232,12 +232,14 @@ export async function testForumConnection(): Promise<string> {
   return `站点已响应 · HTTP ${response.status}${challenge}`;
 }
 
+type ExpectedSession = { username: string; generation: number };
+
 export async function siteRequest(
   url: string,
   method: "GET" | "POST" | "PUT" | "DELETE" = "GET",
   form?: Record<string, string>,
   headers?: Record<string, string>,
-  opts?: { silentDiag?: boolean; readOwner?: string }
+  opts?: { silentDiag?: boolean; readOwner?: string; expectedSession?: ExpectedSession }
 ): Promise<SiteHttpResponse> {
   const isGet = method === "GET";
   const isWrite = method === "POST" || method === "PUT" || method === "DELETE";
@@ -256,7 +258,9 @@ export async function siteRequest(
     const t0 = performance.now();
     const silent = Boolean(opts?.silentDiag);
     try {
-      const res = await invoke<SiteHttpResponse>("site_request", { url, method, form, headers });
+      const res = await invoke<SiteHttpResponse>("site_request", {
+        url, method, form, headers, ...(opts?.expectedSession && { expectedSession: opts.expectedSession })
+      });
       const ms = Math.round(performance.now() - t0);
       if (res.isChallenge || res.isUnauthenticated || res.status === 429) recoveryEpoch++;
       recordApiTraffic(method, url, res.status, ms, bgKey, Boolean(res.isChallenge));
@@ -981,11 +985,14 @@ export async function readDroppedFilesInRust(paths: string[]): Promise<Clipboard
 export async function uploadMediaToSite(
   filename: string,
   mime: string,
-  dataBase64: string
+  dataBase64: string,
+  expectedSession?: ExpectedSession
 ): Promise<{ uploadId?: number; shortUrl: string; url: string; width: number; height: number; originalFilename: string }> {
   const t0 = performance.now();
   const approxBytes = Math.floor((dataBase64.length * 3) / 4);
-  const res = await invoke<SiteHttpResponse>("site_upload", { filename, mime, dataBase64 }).catch(err => {
+  const res = await invoke<SiteHttpResponse>("site_upload", {
+    filename, mime, dataBase64, ...(expectedSession && { expectedSession })
+  }).catch(err => {
     if (err === FORUM_CONNECTION_PENDING) throw new SiteError(FORUM_CONNECTION_PENDING);
     throw typeof err === "string" ? new SiteError(err) : err;
   });
@@ -1220,9 +1227,10 @@ async function mutateJsonOrThrow(
   url: string,
   method: "POST" | "PUT" | "DELETE",
   form?: Record<string, string>,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  expectedSession?: ExpectedSession
 ): Promise<any> {
-  const res = await siteRequest(url, method, form, extraHeaders);
+  const res = await siteRequest(url, method, form, extraHeaders, { expectedSession });
   if (res.status === 429) throw siteRateLimitError(res);
   if (res.isChallenge) {
     throw buildChallengeSiteError(res, "需要完成安全确认");
@@ -3687,13 +3695,47 @@ export async function fetchChatHistory(owner: string, channel: number, before?: 
   return messageRows(await getJsonOrThrow(url, false, undefined, owner), channel);
 }
 
-export async function sendChatMessage(channel: number, message: string, replyTo?: number, uploadId?: number): Promise<number> {
+export const LINDO_AUTHOR_USERNAME = "jedilus";
+
+export async function sendDiagnosticReport(
+  username: string,
+  report: { generation?: number; content: string; fileName: string },
+  stillOpen: () => boolean
+): Promise<number> {
+  const generation = report.generation;
+  if (!username.trim() || username.toLowerCase() === LINDO_AUTHOR_USERNAME ||
+      !generation || !Number.isSafeInteger(generation) || generation < 1 || !stillOpen()) {
+    throw new Error("账号已切换");
+  }
+  const session = {username, generation};
+  const {channel} = await mutateJsonOrThrow("https://linux.do/chat/api/direct-message-channels", "POST",
+    {"target_usernames[]": LINDO_AUTHOR_USERNAME}, undefined, session);
+  const chat = channel?.chatable;
+  if (channel?.chatable_type !== "DirectMessage" || !Number.isSafeInteger(channel.id) || channel.id <= 0 ||
+      chat?.group !== false || !Array.isArray(chat.users) || chat.users.length !== 1 ||
+      chat.users[0]?.username?.toLowerCase() !== LINDO_AUTHOR_USERNAME || !stillOpen()) {
+    throw new Error("无法确认收件人");
+  }
+  const bytes = new TextEncoder().encode(report.content);
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += 0x4000) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x4000)));
+  }
+  const upload = await uploadMediaToSite(report.fileName.replace(/\.log$/, ".txt"), "text/plain",
+    btoa(chunks.join("")), session);
+  const file = chatFile(upload.uploadId, upload.originalFilename, upload.url);
+  if (!file || !stillOpen()) throw new Error("未确认附件");
+  await sendChatMessage(channel.id, "Lindo 诊断日志", undefined, file.id, session);
+  return channel.id;
+}
+
+export async function sendChatMessage(channel: number, message: string, replyTo?: number, uploadId?: number, expectedSession?: ExpectedSession): Promise<number> {
   if (uploadId != null && (!Number.isSafeInteger(uploadId) || uploadId <= 0)) throw new Error("附件无效");
   if (!message.trim() && !uploadId) throw new Error("请输入消息或附加文件");
   const form: Record<string, string> = { message };
   if (replyTo) form.in_reply_to_id = String(replyTo);
   if (uploadId) form["upload_ids[]"] = String(uploadId);
-  const data = await mutateJsonOrThrow("https://linux.do/chat/" + channel + ".json", "POST", form);
+  const data = await mutateJsonOrThrow("https://linux.do/chat/" + channel + ".json", "POST", form, undefined, expectedSession);
   if (!Number.isSafeInteger(data?.message_id) || data.message_id <= 0) throw new Error("未确认发送结果，请先刷新核对");
   return data.message_id;
 }

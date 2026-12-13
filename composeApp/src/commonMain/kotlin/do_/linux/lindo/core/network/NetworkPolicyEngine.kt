@@ -781,6 +781,7 @@ class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
         server?.takeIf { it.isNotBlank() }?.let { add("server=$it") }
         refPath?.takeIf { it.isNotBlank() }?.let { add("ref=$it") }
         isBackground?.let { add("bg=$it") }
+        targetDispatched?.let { add("targetDispatched=$it") }
     }.joinToString(" ")
 }
 
@@ -893,7 +894,8 @@ class BackgroundChallengeTracker(
 
 /**
  * 验证循环检测器（双端一致）：
- * - 15 分钟内验证通过 >= 2 次，且最近一次验证通过后 10 分钟内又收到 Cloudflare 挑战型 429，即判定为验证循环；
+ * - 15 分钟内验证通过 >= 2 次，且最近一次验证通过后 10 分钟内前台又收到 Cloudflare 挑战型 429，即判定为验证循环；
+ * - 后台 429 仅保留在诊断计数里，不触发或延长面向用户的提示。
  * - 支持按网络签名 24h 免打扰（切换网络或过期后自动恢复提示）。
  */
 enum class ChallengeLoopNetworkEnv {
@@ -912,7 +914,7 @@ class ChallengeLoopDetector(
     private val passTimesMs = ArrayDeque<Long>()
     private val challenge429TimesMs = ArrayDeque<Long>()
     private var lastPassAtMs: Long = 0L
-    private var loopActive: Boolean = false
+    private var lastLoopHitMs: Long? = null
     private var dismissedUntilMs: Long = 0L
     private var dismissedNetSig: String = ""
 
@@ -935,21 +937,21 @@ class ChallengeLoopDetector(
     }
 
     @Synchronized
-    fun noteChallenge429(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun noteChallenge429(nowMs: Long = System.currentTimeMillis(), background: Boolean = false): Boolean {
         pruneLocked(nowMs)
         challenge429TimesMs.addLast(nowMs)
-        if (passTimesMs.size >= 2 && lastPassAtMs > 0L && (nowMs - lastPassAtMs) <= postPass429WindowMs) {
-            loopActive = true
+        if (!background && passTimesMs.size >= 2 && lastPassAtMs > 0L && nowMs - lastPassAtMs in 0..postPass429WindowMs) {
+            lastLoopHitMs = nowMs
         }
-        return loopActive
+        return isLoopDetected(nowMs)
     }
 
     @Synchronized
     fun isLoopDetected(nowMs: Long = System.currentTimeMillis()): Boolean {
         pruneLocked(nowMs)
-        if (!loopActive) return false
-        if (passTimesMs.size < 2 || challenge429TimesMs.isEmpty()) {
-            loopActive = false
+        val hit = lastLoopHitMs ?: return false
+        if (passTimesMs.size < 2 || nowMs - hit > recent429CountWindowMs) {
+            lastLoopHitMs = null
             return false
         }
         return true
@@ -986,7 +988,7 @@ class ChallengeLoopDetector(
         passTimesMs.clear()
         challenge429TimesMs.clear()
         lastPassAtMs = 0L
-        loopActive = false
+        lastLoopHitMs = null
         if (clearDismiss) {
             dismissedUntilMs = 0L
             dismissedNetSig = ""
@@ -1463,8 +1465,8 @@ object NetworkPolicyEngine {
         refreshChallengeLoopHintState(nowMs)
     }
 
-    fun noteChallenge429ForLoop(nowMs: Long = System.currentTimeMillis()): Boolean {
-        val detected = challengeLoopDetector.noteChallenge429(nowMs)
+    fun noteChallenge429ForLoop(nowMs: Long = System.currentTimeMillis(), background: Boolean = false): Boolean {
+        val detected = challengeLoopDetector.noteChallenge429(nowMs, background)
         refreshChallengeLoopHintState(nowMs)
         return detected
     }

@@ -2520,6 +2520,11 @@ internal fun LinDoApp(
         PlatformSessionRecovery.preferredVerifyPageUrl = null
     }
 
+    fun openDiagnosticChat(channel: Int) {
+        showAboutSheet = false
+        community.open("https://linux.do/chat/c/-/$channel")
+    }
+
     fun openFeature(item: NativeFeature) {
         if (authCompleting || SavedAccounts.busy || showSiteVerifySheet) return
         if (item == NativeFeature.APPS) community.open(CommunityPage.APPS.web) else feature = item
@@ -4015,11 +4020,11 @@ internal fun LinDoApp(
     suspend fun refreshEditedTopic(topicId: Int) {
         val previous = activeTopicDetail?.takeIf { it.id == topicId } ?: return
         val summary = activeTopicSummary?.takeIf { it.id == topicId } ?: return
-        val refreshed = LinuxDoRepository.fetchTopicDetail(topicId, summary, trackVisit = false)
+        val refreshed = LinuxDoRepository.fetchTopicDetail(topicId, summary, trackVisit = false, background = true)
         if (refreshed.loadError != null || refreshed.posts.isEmpty()) return
         val knownIds = previous.streamIds.toHashSet().also { ids -> refreshed.posts.forEach { ids.add(it.id) } }
         val tailIds = refreshed.streamIds.filterNot { it in knownIds }.takeLast(20)
-        val tail = if (tailIds.isEmpty()) emptyList() else LinuxDoRepository.fetchMoreTopicPosts(topicId, tailIds)
+        val tail = if (tailIds.isEmpty()) emptyList() else LinuxDoRepository.fetchMoreTopicPosts(topicId, tailIds, background = true)
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         if (activeTopicDetail === previous && activeTopicSummary?.id == topicId) {
             syncUpdatedTopicDetail(mergeMessageBusTopicRefresh(previous, refreshed, tail))
@@ -6306,7 +6311,7 @@ internal fun LinDoApp(
                     )
                 }
 
-                FeatureOverlay(feature, themeStyle, ::updateThemeStyle) { feature = null }
+                FeatureOverlay(feature, themeStyle, ::updateThemeStyle, ::openDiagnosticChat) { feature = null }
 
                 val pendingMobileUpdate = if (AppUpdateManager.betaDialogVisible) {
                     AppUpdateManager.betaUpdateInfo
@@ -6325,6 +6330,7 @@ internal fun LinDoApp(
 
                 if (showDebugDiagnosticsSheet) {
                     DebugDiagnosticsSheet(
+                        onChat = ::openDiagnosticChat,
                         onDismiss = { showDebugDiagnosticsSheet = false }
                     )
                 }
@@ -6572,6 +6578,7 @@ internal fun LinDoApp(
                 if (showLogoutConfirm) LinDoConfirmDialog(
                     title = LinDoAuthCopy.CONFIRM_LOGOUT_TITLE.text,
                     confirmLabel = LinDoAuthCopy.CONFIRM_LOGOUT_ACTION.text,
+                    destructive = true,
                     onDismiss = { showLogoutConfirm = false }, onConfirm = {
                         showLogoutConfirm = false
                         wasAuthorized = false
@@ -9936,12 +9943,13 @@ internal fun CommunityHomeFeedPane(
     }
 }
 
+private val ChatUnreadDotSize = 8.dp
+
 @Composable
 private fun ChatUnreadDot(modifier: Modifier = Modifier) {
     val palette = LocalPalette.current
-    val dotColor = if (palette.isLightweight) palette.inkPrimary else Color(0xFFEF4444)
-    val dotShape = if (palette.isLightweight) RectangleShape else CircleShape
-    Box(modifier.size(8.dp).background(dotColor, dotShape)
+    val dotColor = if (palette.isLightweight) Color(0xFFE05A56) else Color(0xFFEF4444)
+    Box(modifier.size(ChatUnreadDotSize).background(dotColor, CircleShape)
         .semantics { contentDescription = "有未读聊天" })
 }
 
@@ -9950,7 +9958,8 @@ internal fun LinDoSectionTabs(
     labels: List<String>,
     selectedIndex: Int,
     fontSize: TextUnit = 15.sp,
-    unreadIndex: Int? = null,
+    unreadTabIndex: Int? = null,
+    showUnreadDot: Boolean = false,
     spacing: Dp = 18.dp,
     onSelect: (Int) -> Unit
 ) {
@@ -9961,6 +9970,8 @@ internal fun LinDoSectionTabs(
     ) {
         labels.forEachIndexed { index, label ->
             val selected = index == selectedIndex
+            // Reserve space inside the scroll viewport even after the dot clears.
+            val badgeSpace = if (index == unreadTabIndex) ChatUnreadDotSize + 2.dp else 0.dp
             val interactionSource = remember { MutableInteractionSource() }
             val hovered by interactionSource.collectIsHoveredAsState()
             Box(
@@ -9979,6 +9990,7 @@ internal fun LinDoSectionTabs(
             ) {
                 Text(
                     text = label,
+                    modifier = Modifier.padding(end = badgeSpace),
                     fontSize = fontSize,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     color = when {
@@ -9989,11 +10001,11 @@ internal fun LinDoSectionTabs(
                     maxLines = 1,
                     softWrap = false
                 )
-                if (index == unreadIndex) {
-                    ChatUnreadDot(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = 8.dp))
+                if (index == unreadTabIndex && showUnreadDot) {
+                    ChatUnreadDot(Modifier.align(Alignment.TopEnd).padding(top = 8.dp))
                 }
                 if (selected) {
-                    Box(Modifier.align(Alignment.BottomCenter).width(14.dp).height(3.dp)
+                    Box(Modifier.align(Alignment.BottomCenter).padding(end = badgeSpace).width(14.dp).height(3.dp)
                         .background(palette.tabIndicatorColor, CircleShape))
                 }
             }
@@ -16489,7 +16501,7 @@ internal fun CommunityPostContent(
                 if (repliedHtml == null && resolvedTopicId > 0 && fetchedParentPost == null) {
                     loadingUnloadedParent = true
                     fetchedParentPost = runCatching {
-                        LinuxDoRepository.fetchPostByNumber(resolvedTopicId, targetReplyFloorNum)
+                        LinuxDoRepository.fetchPostByNumber(resolvedTopicId, targetReplyFloorNum, background = true)
                     }.getOrNull()
                     loadingUnloadedParent = false
                 }
@@ -17823,7 +17835,7 @@ internal fun CommunityMessagesScreen(
                 if (isAuthorized) {
                     val subTabs = MessagesSubTab.entries
                     LinDoSectionTabs(subTabs.map { it.labelCopy.text }, subTabs.indexOf(subTab),
-                        unreadIndex = subTabs.indexOf(MessagesSubTab.CHAT).takeIf { chatUnread }) { idx ->
+                        unreadTabIndex = subTabs.indexOf(MessagesSubTab.CHAT), showUnreadDot = chatUnread) { idx ->
                         val target = subTabs.getOrElse(idx) { MessagesSubTab.NOTIFICATIONS }
                         if (target == MessagesSubTab.CHAT) {
                             onOpenWebUrl("https://linux.do/chat")

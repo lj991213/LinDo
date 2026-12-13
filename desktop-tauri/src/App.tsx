@@ -3988,6 +3988,7 @@ export const App: React.FC = () => {
               />
             ) : currentTab === "PROFILE" ? (
               <ProfileSettingsView
+                onDiagnosticChat={channel => setCommunity({page: "chat", channel})}
                 isAuthorized={isAuthorized}
                 isDark={isDark}
                 currentUser={currentUser}
@@ -5006,7 +5007,8 @@ export const App: React.FC = () => {
             aria-pressed={normalizeThemeStyle(preferences.themeStyle)===style}
             onClick={()=>updatePreferences({...preferences,themeStyle:style})}>{style==="standard"?"标准":"轻量"}</button>)}
         </div>}
-        {feature.id === "diagnostics" && <DiagnosticEntry authorized={isAuthorized} user={currentUser?.username}/>}
+        {feature.id === "diagnostics" && <DiagnosticEntry authorized={isAuthorized} user={currentUser?.username}
+          onChat={channel => { setFeature(undefined); setCommunity({page: "chat", channel}); }}/>}
         {feature.id === "shortcuts" && <ShortcutGuide platform={platform === "macos"?"macOS":platform === "windows"?"Windows":"Linux"} keepOpenTopics={preferences.keepOpenTopics}/>}
       </FeatureFrame>}
       {betaModalInfo && (
@@ -5192,19 +5194,17 @@ export const App: React.FC = () => {
             />
             <div className="min-w-0 flex-1">
               <div className="text-[12.5px] font-semibold leading-snug">
-                {challengeLoopHint.env === "direct"
-                  ? "当前网络出口近期频繁触发站点验证"
-                  : "当前代理节点可能正被站点频繁风控"}
+                近期多次触发站点验证
               </div>
               <p
                 className="mt-1 text-[11.8px] leading-relaxed"
                 style={{ color: "var(--ink-secondary)" }}
               >
                 {challengeLoopHint.env === "tun"
-                  ? "检测到 TUN / 全局代理出口频繁触发验证，建议切换固定低负载节点或在代理软件为 linux.do 配置固定节点 / 直连规则。"
+                  ? "请检查 TUN / 全局代理的分流规则，验证期间尽量保持同一出口。"
                   : challengeLoopHint.env === "system_proxy"
-                    ? "检测到系统代理出口频繁触发验证，建议切换固定低负载节点，或在代理软件为 linux.do 配置固定节点 / 直连规则。"
-                    : "当前网络出口短时间内多次触发站点验证，建议稍后再试、切换网络环境或查看排查方法。"}
+                    ? "请检查系统代理的分流规则，验证期间尽量保持同一出口。"
+                    : "若验证后仍反复出现，请导出全部诊断日志以便排查。"}
               </p>
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <button

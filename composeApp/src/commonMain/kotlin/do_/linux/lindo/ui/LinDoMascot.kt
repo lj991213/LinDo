@@ -603,13 +603,12 @@ internal fun ChallengeLoopGuidanceNotice(
     val env = NetworkPolicyEngine.currentChallengeLoopNetworkEnv()
     val hintText = when (env) {
         ChallengeLoopNetworkEnv.SIDE_ROUTER_FAKE_IP ->
-            "检测到路由器/旁路由代理，当前节点多人共用导致站点频繁要求验证（并非 LinDo 故障）。建议换一个固定的冷门节点，或在路由器规则中为 linux.do 与 challenges.cloudflare.com 指定固定单节点。"
-        ChallengeLoopNetworkEnv.LOCAL_VPN ->
-            "检测到当前代理/VPN 节点可能多人共用，导致站点频繁要求验证（并非 LinDo 故障）。建议换一个固定的冷门节点，或在梯子分应用代理中排除 LinDo。"
+            "近期多次验证。检测到 Fake-IP，请检查 linux.do 和 challenges.cloudflare.com 是否使用同一出口。"
+        ChallengeLoopNetworkEnv.LOCAL_VPN,
         ChallengeLoopNetworkEnv.SYSTEM_PROXY ->
-            "检测到当前系统代理节点可能多人共用，导致站点频繁要求验证（并非 LinDo 故障）。建议换一个固定的冷门节点，或在系统 Wi-Fi 设置中关闭代理后使用内置直连。"
+            "近期多次验证。请检查代理或 VPN 的分流规则，验证期间尽量保持同一出口。"
         ChallengeLoopNetworkEnv.DIRECT ->
-            "当前网络出口近期频繁触发站点安全检查，建议稍后再试或切换网络环境。"
+            "近期多次验证。若验证后仍反复出现，请导出全部诊断日志以便排查。"
     }
     Column(
         modifier = modifier

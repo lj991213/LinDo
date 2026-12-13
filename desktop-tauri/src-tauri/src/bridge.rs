@@ -1172,6 +1172,23 @@ struct SessionRecoveryResult {
     recovered: bool,
 }
 
+#[derive(Deserialize)]
+pub struct ExpectedSession {
+    username: String,
+    generation: u64,
+}
+
+impl ExpectedSession {
+    fn check(&self, state: &PersistedState, generation: u64) -> Result<(), String> {
+        if state.account_change_pending || self.generation != generation || self.username.is_empty()
+            || !state.current_user.as_ref().is_some_and(|u| u.username == self.username)
+        {
+            return Err("账号已切换，发送已取消".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct BridgeEngine {
     pub state: StdMutex<PersistedState>,
     bootstrap_lock: Mutex<()>,
@@ -3680,11 +3697,23 @@ impl BridgeEngine {
         form: Option<HashMap<String, String>>,
         headers: Option<HashMap<String, String>>,
     ) -> Result<SiteHttpResponse, String> {
+        self.request_for_session(app, url, method, form, headers, None).await
+    }
+
+    pub async fn request_for_session(
+        &self,
+        app: &AppHandle,
+        url: &str,
+        method: &str,
+        form: Option<HashMap<String, String>>,
+        headers: Option<HashMap<String, String>>,
+        expected_session: Option<&ExpectedSession>,
+    ) -> Result<SiteHttpResponse, String> {
         let connection_probe = method == "GET" && url == "https://linux.do/about.json" &&
             headers.as_ref().is_some_and(|headers| {
                 headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("x-lindo-connection-probe") && value == "1")
             });
-        let request = self.request_unlocked(app, url, method, form, headers, false);
+        let request = self.request_unlocked(app, url, method, form, headers, false, expected_session);
         let response = if connection_probe {
             tokio::time::timeout(Duration::from_secs(15), request).await
                 .map_err(|_| "站点连接测试已超时，请稍后重试".to_string())??
@@ -3705,6 +3734,7 @@ impl BridgeEngine {
         form: Option<HashMap<String, String>>,
         headers: Option<HashMap<String, String>>,
         in_verification: bool,
+        expected_session: Option<&ExpectedSession>,
     ) -> Result<SiteHttpResponse, String> {
         if !Self::is_allowed_forum_url(url) {
             return Err("Blocked non-forum URL".to_string());
@@ -3713,6 +3743,9 @@ impl BridgeEngine {
         let method_upper = method.to_uppercase();
         let (is_logged_in, csrf_owner) = {
             let st = self.state.lock().unwrap();
+            if let Some(expected) = expected_session {
+                expected.check(&st, session_gen)?;
+            }
             match st.current_user.as_ref() {
                 Some(u) if !u.username.trim().is_empty() => (true, u.username.to_ascii_lowercase()),
                 Some(_) => (true, "__auth__".to_string()),
@@ -4314,7 +4347,7 @@ impl BridgeEngine {
                     self.challenge_loop_detector
                         .lock()
                         .unwrap()
-                        .note_challenge_429(now_epoch_ms());
+                        .note_background_challenge_429(now_epoch_ms());
                     self.emit_challenge_loop_hint_if_changed(app);
                 }
                 if bg_escalated && !is_challenge_429 {
@@ -4890,8 +4923,12 @@ impl BridgeEngine {
         filename: &str,
         mime: &str,
         data_base64: &str,
+        expected_session: Option<&ExpectedSession>,
     ) -> Result<SiteHttpResponse, String> {
         let session_gen = self.session_generation.load(Ordering::Acquire);
+        if let Some(expected) = expected_session {
+            expected.check(&self.state.lock().unwrap(), session_gen)?;
+        }
         let cfg = json!({
             "name": filename,
             "mime": mime,
@@ -5736,7 +5773,7 @@ impl BridgeEngine {
             }
             SiteWindow::ImportedAccount(cookies) => {
                 self.replace_account_cookies_locked(cookies).await?;
-                let me = self.request_unlocked(app, "https://linux.do/session/current.json", "GET", None, None, true).await?;
+                let me = self.request_unlocked(app, "https://linux.do/session/current.json", "GET", None, None, true, None).await?;
                 if !me.is_challenge {
                     let data: Value = serde_json::from_str(&me.body).unwrap_or(Value::Null);
                     let profile = Self::user_from_json(&data["current_user"])
@@ -7648,6 +7685,23 @@ mod tests {
         let selected = lindo_ech::current_gateway_route_mode();
         lindo_ech::stop_gateway();
         assert_eq!(selected, Some(expected), "manual retry retained the previous proxy");
+    }
+
+    #[test]
+    fn diagnostic_chat_sender_guard_rejects_logout_switch_and_stale_generation() {
+        let bound = ExpectedSession { username: "alice".into(), generation: 15 };
+        let mut state = PersistedState::default();
+        assert!(bound.check(&state, 15).is_err());
+        state.current_user = Some(serde_json::from_value(json!({
+            "userId": 8, "username": "alice", "displayName": "Alice", "avatarTemplate": ""
+        })).unwrap());
+        assert!(bound.check(&state, 15).is_ok());
+        assert!(bound.check(&state, 16).is_err());
+        state.account_change_pending = true;
+        assert!(bound.check(&state, 15).is_err());
+        state.account_change_pending = false;
+        state.current_user.as_mut().unwrap().username = "other".into();
+        assert!(bound.check(&state, 15).is_err());
     }
 
     #[test]

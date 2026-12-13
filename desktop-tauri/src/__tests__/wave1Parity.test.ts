@@ -303,9 +303,10 @@ describe("P0-2: Real clear_local_caches command & ProfileSettingsView UI wiring"
     act(() => {
       rowBtn!.click();
     });
-    expect(el.textContent).toContain("清理缓存？");
+    const clearDialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="清理缓存？"]')!;
+    expect(clearDialog.textContent).toContain("清理缓存？");
 
-    const confirmBtn = Array.from(el.querySelectorAll("button")).find(
+    const confirmBtn = Array.from(clearDialog.querySelectorAll("button")).find(
       (btn) => (btn.textContent || "").trim() === "清理"
     );
     expect(confirmBtn).toBeTruthy();

@@ -322,3 +322,45 @@ test('Cloudflare 403 challenge on /session/csrf.json never poisons foreground Li
   assert.equal(env.results[1].status, 403);
   assert.equal(env.results[1].cfMitigated, 'challenge');
 });
+
+for (const blockedAt of ['csrf', 'target']) {
+  test('multipart challenge identifies ' + blockedAt + ' without replaying the upload', async () => {
+    const source = readFileSync(
+      new URL('../composeApp/src/androidMain/kotlin/do_/linux/lindo/MainActivity.kt', import.meta.url), 'utf8'
+    );
+    const js = source.split('private suspend fun uploadOnce(')[1].split('val jsCode = """')[1]
+      .split('""".trimIndent()')[0]
+      .replaceAll('$reqIdQuoted', '"test-id"')
+      .replaceAll('$hasBrowserSessionCookie', 'true')
+      .replace(/\$\{JSONObject.quote\((\w+)\)\}/g, (_, key) => JSON.stringify({
+        fileName: 'test.txt', mimeType: 'text/plain', initialCachedCsrf: '', currentCsrfOwner: 'test'
+      }[key]));
+    const paths = [];
+    const results = [];
+    const env = vm.createContext({
+      AbortController, Blob, FormData, atob, setTimeout, clearTimeout,
+      location: { origin: 'https://linux.do' }, document: { querySelector: () => null },
+      LinDoJsBridge: {
+        getUploadByteLength: () => 1, readUploadChunkBase64: () => 'AA==',
+        onHttpResultDiag: (...args) => results.push(args),
+        onHttpResultWithRetryAfter: (...args) => results.push(args)
+      },
+      fetch: async (url) => {
+        paths.push(new URL(url).pathname);
+        if (paths.length === 1 && blockedAt === 'target') return Response.json({ csrf: 'fixture' });
+        return new Response('<html>Just a moment...</html>', {
+          status: 429, headers: { 'cf-mitigated': 'challenge', 'cf-ray': 'fixture-ray', server: 'cloudflare' }
+        });
+      }
+    });
+    env.window = env;
+    await vm.runInContext(js, env);
+    assert.deepEqual(paths, blockedAt === 'csrf' ? ['/session/csrf.json'] : ['/session/csrf.json', '/uploads.json']);
+    assert.equal(results.length, 1);
+    assert.equal(results[0][1], 429);
+    assert.equal(results[0][3], 'challenge');
+    assert.equal(results[0][9], blockedAt);
+    assert.equal(results[0][10], blockedAt === 'target');
+    assert.equal(results[0][6], 'fixture-ray');
+  });
+}

@@ -1,5 +1,6 @@
 import { pastedFeature, type GuestTarget } from "../lib/guestAndLinks";
-import { GuestWelcome, GuestPreference, CopyFeature, FeaturePicker } from "./FeatureControls";
+import { LINDO_AUTHOR_USERNAME } from "../lib/api";
+import { DiagnosticExportButton, FeatureFrame, GuestWelcome, GuestPreference, CopyFeature, FeaturePicker } from "./FeatureControls";
 import { BrandMarkIcon, MascotIllustration } from "./MascotIllustration";
 import { normalizeThemeStyle, resolveUiVisualMode, useUiVisualMode } from "../lib/uiVisualMode";
 import { isWindowActive, subscribeWindowActive } from "../lib/scrollActivity";
@@ -48,7 +49,6 @@ import {
   getEffectiveDesktopAppVersion,
   type DiagCategory,
   diagLog,
-  exportDiagLogToFile,
   fetchDiagRuntimeSnapshot,
   getDiagEntries,
   normalizeApiPathForDiag,
@@ -4106,7 +4106,7 @@ export const MessagesView: React.FC<{
   );
 };
 
-export const LINDO_AUTHOR_USERNAME = "jedilus";
+export { LINDO_AUTHOR_USERNAME };
 
 export type FeedbackCategoryKey = "bug" | "ux" | "feature" | "other";
 
@@ -4612,6 +4612,7 @@ export const ProfileSettingsView: React.FC<{
   onOpenQrLoginSheet: () => void;
   onRequestGuestLogin: (title: string, subtitle: string) => void;
   onOpenInAppUrl: (url: string) => void;
+  onDiagnosticChat?: (channel: number) => void;
   onRequestLogout: () => void;
   onOpenTopicById: (topicId: number, title: string, postNumber?: number) => void;
   onResumeComposerDraft: (req: ComposerLaunchRequest) => void;
@@ -4666,6 +4667,7 @@ export const ProfileSettingsView: React.FC<{
   onOpenQrLoginSheet,
   onRequestGuestLogin,
   onOpenInAppUrl,
+  onDiagnosticChat,
   onRequestLogout,
   onOpenTopicById,
   onResumeComposerDraft,
@@ -4791,6 +4793,7 @@ export const ProfileSettingsView: React.FC<{
     }
     return out;
   }, [diagEntries]);
+  const [showClearLogs, setShowClearLogs] = useState(false);
   const [showClearCacheConfirm, setShowClearCacheConfirm] = useState(false);
   const [cacheClearedNotice, setCacheClearedNotice] = useState<string | null>(null);
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
@@ -5852,6 +5855,22 @@ export const ProfileSettingsView: React.FC<{
       )}
 
       {/* 清理缓存确认框 */}
+      {showClearLogs && (
+        <ConfirmDialog
+          title="清空诊断日志？"
+          detail="清空本地记录，不影响登录状态和草稿。"
+          confirmLabel="清空"
+          destructive
+          onCancel={() => setShowClearLogs(false)}
+          onConfirm={() => {
+            setShowClearLogs(false);
+            clearDiagEntries();
+            setExpandedDiagId(null);
+            setToast("已清空本地日志");
+          }}
+        />
+      )}
+
       {showClearCacheConfirm && (
         <ConfirmDialog
           title="清理缓存？"
@@ -5948,7 +5967,7 @@ export const ProfileSettingsView: React.FC<{
             <div
               className={`flex shrink-0 items-center justify-between px-5 ${
                 subSheet === "diagnostics"
-                  ? "lindo-hairline-b h-[48px]"
+                  ? "lindo-hairline-b flex-wrap gap-2 py-2.5"
                   : "h-[52px]"
               }`}
             >
@@ -5980,62 +5999,24 @@ export const ProfileSettingsView: React.FC<{
                 )}
               </div>
 
-              <div className="flex items-center gap-0.5">
+              <div className={subSheet === "diagnostics" ? "lindo-diagnostic-actions" : "flex items-center gap-0.5"}>
                 {subSheet === "diagnostics" && (
                   <>
                     <CopyFeature id="diagnostics"/>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const snap = await fetchDiagRuntimeSnapshot();
-                        const report = buildDiagReport(
-                          updateInfo?.currentVersion || DESKTOP_APP_VERSION,
-                          isAuthorized,
-                          diagFilter,
-                          snap ?? diagSnapshot,
-                          currentUser?.username
-                        );
-                        await navigator.clipboard.writeText(report);
-                        setToast("已复制日志（敏感凭据已脱敏）");
-                      }}
-                      className="lindo-interactive rounded-md px-2.5 py-1 text-[12px] cursor-pointer"
-                      style={{ color: "var(--ink-secondary)" }}
-                    >
-                      复制
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          const savedPath = await exportDiagLogToFile(
-                            updateInfo?.currentVersion || DESKTOP_APP_VERSION,
-                            isAuthorized,
-                            diagFilter,
-                            currentUser?.username
-                          );
-                          const base = savedPath.split(/[/\\]/).pop() || savedPath;
-                          setToast(`已导出 ${base}`);
-                        } catch (e: any) {
-                          setToast(e?.message || "导出日志失败");
-                        }
-                      }}
-                      className="lindo-interactive rounded-md px-2.5 py-1 text-[12px] font-medium cursor-pointer"
-                      style={{ color: "var(--ink-primary)" }}
-                    >
-                      导出
-                    </button>
+                    <DiagnosticExportButton key={isAuthorized ? currentUser?.username : ""}
+                      user={currentUser?.username} authorized={isAuthorized} label="导出" notify={setToast}
+                      version={updateInfo?.currentVersion} onChat={onDiagnosticChat && (id => {
+                        setSubSheet(null);
+                        onDiagnosticChat(id);
+                      })}
+                      className="lindo-settings-button"/>
                     {allDiagEntries.length > 0 && (
                       <button
-                        type="button"
-                        onClick={() => {
-                          clearDiagEntries();
-                          setExpandedDiagId(null);
-                          setToast("已清空本地日志");
-                        }}
-                        className="lindo-interactive rounded-md px-2.5 py-1 text-[12px] cursor-pointer"
-                        style={{ color: "var(--ink-tertiary)" }}
+                        type="button" aria-label="清空诊断日志" title="清空诊断日志"
+                        onClick={() => setShowClearLogs(true)}
+                        className="lindo-interactive grid size-9 place-items-center rounded-lg text-[var(--ink-secondary)]"
                       >
-                        清空
+                        <LinDoIcons.Trash size={16}/>
                       </button>
                     )}
                   </>
@@ -8081,20 +8062,6 @@ export const ProfileSettingsView: React.FC<{
                                               >
                                                 {fullTime} · {entry.level} · {entry.category}/{entry.tag}
                                               </span>
-                                              <button
-                                                type="button"
-                                                onClick={() => {
-                                                  const single = `[${entry.timestampIso}] [${entry.level}] [${entry.category}/${entry.tag}] ${entry.summary}${
-                                                    entry.detail ? `\n${entry.detail}` : ""
-                                                  }`;
-                                                  navigator.clipboard.writeText(single);
-                                                  setToast("已复制该条日志");
-                                                }}
-                                                className="text-[11px] transition-opacity hover:opacity-100 opacity-75 cursor-pointer"
-                                                style={{ color: "var(--ink-secondary)" }}
-                                              >
-                                                复制单条
-                                              </button>
                                             </div>
                                             <div
                                               className="lindo-selectable text-[11.5px] leading-[1.55] break-all"
@@ -8161,7 +8128,6 @@ export const ProfileSettingsView: React.FC<{
                             <span style={{ color: "#E5940A" }}> · 冷却 {cooldownSecs}s</span>
                           )}
                         </span>
-                        <span className="shrink-0">凭据已自动脱敏 · 保留最近 600 条</span>
                       </div>
                     </div>
                   );
@@ -10139,62 +10105,21 @@ export const ConfirmDialog: React.FC<{
   onCancel,
   onConfirm,
 }) => (
-  <div
-    className="fixed inset-0 z-[60] flex items-center justify-center bg-black/62"
-    onClick={onCancel}
-  >
-    <div
-      className="w-[340px] rounded-2xl p-5 shadow-2xl"
-      style={{
-        backgroundColor: "var(--card-surface)",
-        border: "0.5px solid var(--hairline)",
-      }}
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div className="text-[16px] font-bold" style={{ color: "var(--ink-primary)" }}>
-        {title}
-      </div>
-      {detail && (
-        <p
-          className="mt-1.5 text-[13px] leading-relaxed"
-          style={{ color: "var(--ink-secondary)" }}
-        >
-          {detail}
-        </p>
+  <FeatureFrame compact title={title} close={onCancel}>
+    {detail && <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">{detail}</p>}
+    <div className="lindo-settings-actions">
+      {alternateLabel && onAlternate && (
+        <button type="button" onClick={onAlternate} className="lindo-settings-button col-span-2">
+          {alternateLabel}
+        </button>
       )}
-      <div className="mt-5 flex items-center justify-end gap-2">
-        {alternateLabel && onAlternate && (
-          <button
-            type="button"
-            onClick={onAlternate}
-            className="lindo-interactive mr-auto rounded-xl px-3 py-1.5 text-[13px] font-medium cursor-pointer"
-            style={{ color: "#EF4444" }}
-          >
-            {alternateLabel}
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={onCancel}
-          className="lindo-interactive rounded-xl px-4 py-1.5 text-[13px] font-medium"
-          style={{ color: "var(--ink-secondary)" }}
-        >
-          {cancelLabel}
-        </button>
-        <button
-          type="button"
-          onClick={onConfirm}
-          className="rounded-xl px-4 py-1.5 text-[13px] font-semibold cursor-pointer"
-          style={{
-            backgroundColor: destructive ? "#EF4444" : "var(--publish-btn-bg)",
-            color: destructive ? "#FFFFFF" : "var(--publish-btn-fg)",
-          }}
-        >
-          {confirmLabel}
-        </button>
-      </div>
+      <button type="button" onClick={onCancel} className="lindo-settings-button">{cancelLabel}</button>
+      <button type="button" onClick={onConfirm}
+        className={destructive ? "lindo-settings-button is-danger" : "lindo-settings-button is-primary"}>
+        {confirmLabel}
+      </button>
     </div>
-  </div>
+  </FeatureFrame>
 );
 
 /* ==================== 7. 全站搜索（支持高级筛选、用户/标签直达、相关性/最新/获赞/浏览排序与分页） ==================== */
@@ -12916,29 +12841,9 @@ export const BetaUpdateConfirmModal: React.FC<{
         </li>
       </ul>
 
-      <div className="mt-5 grid grid-cols-2 gap-2.5">
-        <button
-          type="button"
-          onClick={onCancel}
-          className="lindo-interactive flex h-9 items-center justify-center rounded-lg text-[13px] font-medium whitespace-nowrap cursor-pointer"
-          style={{
-            backgroundColor: "var(--subtle-surface)",
-            color: "var(--ink-secondary)",
-          }}
-        >
-          取消
-        </button>
-        <button
-          type="button"
-          onClick={onConfirm}
-          className="flex h-9 items-center justify-center rounded-lg text-[13px] font-semibold whitespace-nowrap cursor-pointer"
-          style={{
-            backgroundColor: "var(--publish-btn-bg)",
-            color: "var(--publish-btn-fg)",
-          }}
-        >
-          检查 Beta 版本
-        </button>
+      <div className="lindo-settings-actions">
+        <button type="button" onClick={onCancel} className="lindo-settings-button">取消</button>
+        <button type="button" onClick={onConfirm} className="lindo-settings-button is-primary">检查 Beta 版本</button>
       </div>
     </div>
   </div>

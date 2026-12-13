@@ -693,8 +693,9 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
     act(() => {
       discardTrigger.click();
     });
-    expect(el.textContent).toContain("放弃当前草稿？");
-    const confirmBtns = Array.from(el.querySelectorAll("button")).filter((b) =>
+    const discardDialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="放弃当前草稿？"]')!;
+    expect(discardDialog.textContent).toContain("放弃当前草稿？");
+    const confirmBtns = Array.from(discardDialog.querySelectorAll("button")).filter((b) =>
       (b.textContent || "").trim() === "放弃草稿"
     );
     await act(async () => {
@@ -957,7 +958,8 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     act(() => {
       el.querySelector<HTMLButtonElement>('button[aria-label="返回私信箱"]')!.click();
     });
-    expect(el.textContent).toContain("放弃未发送的私信？");
+    const discardPM = document.querySelector<HTMLDialogElement>('dialog[aria-label="放弃未发送的私信？"]')!;
+    expect(discardPM.textContent).toContain("放弃未发送的私信？");
   });
 
   it("renders rich bookmark note/reminder + pagination, deduplicated drafts + clear-all, and badge tier filters in ProfileSettingsView", async () => {
@@ -1105,7 +1107,8 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
       findButtonByText(el, "清空全部草稿")!.click();
     });
     await act(async () => {
-      findButtonByText(el, "全部清空")!.click();
+      const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="清空全部草稿？"]')!;
+      findButtonByText(dialog, "全部清空")!.click();
       await Promise.resolve();
     });
     await flushPromises();

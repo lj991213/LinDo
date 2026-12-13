@@ -206,8 +206,9 @@ async fn site_request(
     method: String,
     form: Option<HashMap<String, String>>,
     headers: Option<HashMap<String, String>>,
+    expected_session: Option<bridge::ExpectedSession>,
 ) -> Result<SiteHttpResponse, String> {
-    engine.request(&app, &url, &method, form, headers).await
+    engine.request_for_session(&app, &url, &method, form, headers, expected_session.as_ref()).await
 }
 
 #[tauri::command]
@@ -217,8 +218,9 @@ async fn site_upload(
     filename: String,
     mime: String,
     data_base64: String,
+    expected_session: Option<bridge::ExpectedSession>,
 ) -> Result<SiteHttpResponse, String> {
-    engine.upload(&app, &filename, &mime, &data_base64).await
+    engine.upload(&app, &filename, &mime, &data_base64, expected_session.as_ref()).await
 }
 
 #[tauri::command]
