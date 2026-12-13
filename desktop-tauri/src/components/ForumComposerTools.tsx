@@ -1,10 +1,11 @@
+import { FeaturePicker } from "./FeatureControls";
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { fetchForumTemplates } from "../lib/api";
 import type { ForumTemplate } from "../lib/composerTemplates";
 import { chartMarkup, dateMarkup, forumMarkup, forumTools, wrapMarkup, type ForumTool, type MarkupTool, type ChartRow } from "../lib/forumComposerTools";
 import { useImeSearchInput } from "../lib/imeSearch";
 
-type Panel = "menu" | "templates" | "ai" | "date" | "wrap" | "chart" | "quote";
+type Panel = "feature" | "menu" | "templates" | "ai" | "date" | "wrap" | "chart" | "quote";
 interface Props {
   initialPanel: "menu" | "templates" | "date";
   owner: string;
@@ -83,15 +84,17 @@ export function ForumComposerTools({ initialPanel, owner, canQuote, canInsertToc
   return <section aria-label="更多创作工具" className="lindo-hairline-b max-h-[35vh] shrink-0 overflow-y-auto px-5 py-2 text-[var(--ink-primary)]" style={{ backgroundColor: "var(--subtle-surface)" }}>
     {panel !== "menu" && <div className="mb-2 flex items-center gap-3">
       <button type="button" className={button} onClick={() => { setPanel("menu"); setError(""); }}>‹ 返回</button>
-      <strong className="text-sm">{forumTools[panel]}</strong>
+      <strong className="text-sm">{panel === "feature" ? "插入功能链接" : forumTools[panel]}</strong>
     </div>}
     {panel === "menu" && <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
+      <button type="button" className={button} onClick={()=>setPanel("feature")}>插入功能链接</button>
       {(Object.keys(forumTools) as ForumTool[]).map(key => <button key={key} type="button" className={button + " disabled:opacity-40"}
         disabled={(key === "quote" && !canQuote) || (key === "toc" && !canInsertToc) || (key === "templates" && !canUseTemplates)}
         onClick={() => choose(key)}>{forumTools[key]}</button>)}
     </div>}
     {panel === "ai" && <div className="flex flex-wrap">{([["aiQuote", "引用"], ["aiDetails", "折叠内容"], ["aiCode", "代码"]] as const).map(([tool, label]) =>
       <button type="button" key={tool} className={button} onClick={() => insert(tool)}>{label}</button>)}</div>}
+    {panel === "feature" && <FeaturePicker selected={selection} select={markup=>onInsert(markup,true)}/>}
     {panel === "templates" && <>
       <input autoFocus aria-label="搜索模板" placeholder="搜索模板" className={field + " w-full"} {...searchInput.inputProps} />
       {visible?.map(t => <button type="button" key={t.id} className={button + " block w-full"} onClick={() => onTemplate(t)}>

@@ -69,6 +69,9 @@ class LoginQrAndFoldableSplitRegressionTest {
     }
 
     private fun resetGlobals() {
+        GuestStartup.persist = null
+        GuestStartup.choice = GuestChoice.WELCOME
+        GuestStartup.deferred = false
         isAndroidRuntimeOverrideForTest = null
         PlatformQrScanner.scannerContent = null
         PlatformQrScanner.pickImageAndDecodeQr = null
@@ -157,6 +160,93 @@ class LoginQrAndFoldableSplitRegressionTest {
         edt { onAllNodesWithText("继续以游客浏览").onLast().performClick() }
         waitForTextGone("继续以游客浏览")
     }
+
+    @Test
+    fun rememberedGuestReentersOnceWithoutSessionChecks() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            val calls = CopyOnWriteArrayList<String>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, _ ->
+                calls.add(url)
+                handleHttp(url, method, form)
+            }
+            isAndroidRuntimeOverrideForTest = true
+            val boot = androidx.compose.runtime.mutableIntStateOf(0)
+            var stored = GuestChoice.WELCOME
+            GuestStartup.persist = { stored = it }
+            setContent { androidx.compose.runtime.key(boot.intValue) { LinDoApp(systemAnimationsEnabled = false) } }
+            waitForText("先逛逛")
+            edt {
+                onNodeWithText("下次打开直接看帖").performClick()
+                onNodeWithText("先逛逛").performClick()
+            }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            assertEquals(GuestChoice.BROWSE, stored)
+            assertEquals(1, calls.count { it.contains("/latest.json") })
+            calls.clear()
+            edt { boot.intValue++ }
+            waitForIdle()
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt {
+                onAllNodesWithText("先逛逛").assertCountEquals(0)
+                onNodeWithText("消息").performClick()
+            }
+            waitForText("去登录")
+            assertTrue(calls.none { it.contains("/session/") || it.contains("/notifications") || it.contains("/chat/") }, calls.toString())
+            assertTrue(calls.count { it.contains("/latest.json") } <= 1)
+        }
+
+    @Test
+    fun guestDoesNotStartWhileCredentialsUnavailableOrTurn429IntoLogin() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            val calls = CopyOnWriteArrayList<String>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                calls.add(url)
+                429 to """{"errors":["busy"]}"""
+            }
+            GuestStartup.choice = GuestChoice.BROWSE
+            GuestStartup.deferred = true
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("暂时无法读取账号", substring = true)
+            assertTrue(calls.isEmpty(), calls.toString())
+            edt { GuestStartup.deferred = false }
+            waitUntil(timeoutMillis = 5000L) { calls.any { it.contains("/latest.json") } }
+            waitForIdle()
+            assertEquals(1, calls.count { it.contains("/latest.json") })
+            assertTrue(calls.none { it.contains("/session/") || it.contains("/notifications") || it.contains("/chat/") })
+            assertTrue(openedWebUrls.isEmpty())
+            assertEquals(GuestChoice.BROWSE, GuestStartup.choice)
+            edt { onAllNodesWithText("先逛逛").assertCountEquals(0) }
+        }
+
+    @Test
+    fun guestFloorReplyReturnsToEditorOnlyAfterSignIn() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            GuestStartup.choice = GuestChoice.BROWSE
+            val requests = CopyOnWriteArrayList<String>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, _ ->
+                requests.add("$method $url")
+                handleHttp(url, method, form)
+            }
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt { onNodeWithText("折叠屏沉浸阅读测试主帖").performClick() }
+            waitForContentDescription("登录后参与回复")
+            assertTrue(requests.none { it.contains("track_visit=true") }, requests.toString())
+            edt { onNodeWithTag("post_reply_btn_2").performScrollTo().performClick() }
+            waitForText("登录后回复 2 楼")
+            edt { onNodeWithText("继续以游客浏览").performClick() }
+            waitForTextGone("登录后回复 2 楼")
+            edt { onNodeWithTag("post_reply_btn_2").performClick() }
+            waitForText("登录后回复 2 楼")
+            edt { UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                rawCookies = "_t=valid_session_cookie"
+            ) }
+            waitForContentDescription("发送")
+            assertTrue(requests.none { it.startsWith("POST ") && it.contains("/posts") }, requests.toString())
+            assertEquals(GuestChoice.WELCOME, GuestStartup.choice)
+        }
 
     @Test
     fun allGenericGuestLoginEntriesOpenGuideSheetWhileQrShortcutOpensScanDirectly() =

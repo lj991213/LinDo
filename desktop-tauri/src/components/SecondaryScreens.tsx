@@ -1,3 +1,5 @@
+import { pastedFeature, type GuestTarget } from "../lib/guestAndLinks";
+import { GuestWelcome, GuestPreference, CopyFeature, FeaturePicker } from "./FeatureControls";
 import { BrandMarkIcon, MascotIllustration } from "./MascotIllustration";
 import { normalizeThemeStyle, resolveUiVisualMode, useUiVisualMode } from "../lib/uiVisualMode";
 import { isWindowActive, subscribeWindowActive } from "../lib/scrollActivity";
@@ -43,6 +45,7 @@ import {
   buildDiagReport,
   clearDiagEntries,
   DESKTOP_APP_VERSION,
+  getEffectiveDesktopAppVersion,
   type DiagCategory,
   diagLog,
   exportDiagLogToFile,
@@ -1436,7 +1439,7 @@ export const WelcomeLoginScreen: React.FC<{
   onBrowserOneClickAuth: () => void;
   onOpenQrLogin?: () => void;
   onOpenSavedAccounts?: () => void;
-  onGuestBrowse?: () => void;
+  onGuestBrowse?: (saved: boolean) => void;
   networkSettings?: React.ReactNode;
   onToggleDark?: () => void;
 }> = ({
@@ -1565,16 +1568,7 @@ export const WelcomeLoginScreen: React.FC<{
             </button>
           )}
 
-          {onGuestBrowse && (
-            <button
-              type="button"
-              onClick={onGuestBrowse}
-              className="lindo-interactive flex min-h-[44px] w-full items-center justify-center rounded-xl text-[14px]"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              先逛逛
-            </button>
-          )}
+          {onGuestBrowse && <GuestWelcome browse={onGuestBrowse} />}
           {networkSettings}
 
           {showHeader && (
@@ -2320,7 +2314,7 @@ export const MessagesView: React.FC<{
   const [pmPreviewMode, setPmPreviewMode] = useState(false);
   const [pmEmojiOpen, setPmEmojiOpen] = useState(false);
   const [pmLinkOpen, setPmLinkOpen] = useState(false);
-  const [pmLinkMode, setPmLinkMode] = useState<"TOPIC" | "URL">("TOPIC");
+  const [pmLinkMode, setPmLinkMode] = useState<"TOPIC" | "URL" | "FEATURE">("TOPIC");
   const pmTopicQueryInput = useImeSearchInput("");
   const pmTopicQuery = pmTopicQueryInput.committedValue;
   const [pmTopicHits, setPmTopicHits] = useState<CommunitySearchHit[]>([]);
@@ -3167,7 +3161,7 @@ export const MessagesView: React.FC<{
                     onClick={() => {
                       setPmPreviewMode(false);
                       setPmEmojiOpen(false);
-                      if (pmLinkOpen) {
+                      if (pmLinkOpen && pmLinkMode !== "FEATURE") {
                         setPmLinkOpen(false);
                       } else {
                         setPmLinkMode("TOPIC");
@@ -3175,9 +3169,20 @@ export const MessagesView: React.FC<{
                       }
                     }}
                     className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
-                    style={{ color: pmLinkOpen ? "var(--brand-gold)" : "var(--ink-secondary)" }}
+                    style={{ color: pmLinkOpen && pmLinkMode !== "FEATURE" ? "var(--brand-gold)" : "var(--ink-secondary)" }}
                   >
                     <LinDoIcons.Link size={14} />
+                  </button>
+                  <button type="button" title="插入功能链接" aria-label="插入功能链接"
+                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
+                    style={{color:pmLinkOpen && pmLinkMode==="FEATURE"?"var(--brand-gold)":"var(--ink-secondary)"}}
+                    onClick={() => {
+                      setPmPreviewMode(false);
+                      setPmEmojiOpen(false);
+                      setPmLinkOpen(!pmLinkOpen || pmLinkMode !== "FEATURE");
+                      setPmLinkMode("FEATURE");
+                    }}>
+                    <LinDoIcons.AppsGrid size={15}/>
                   </button>
                   <button
                     type="button"
@@ -3236,7 +3241,14 @@ export const MessagesView: React.FC<{
                 </div>
               </div>
 
-              {pmLinkOpen && (
+              {pmLinkOpen && pmLinkMode === "FEATURE" && <FeaturePicker
+                selected={() => {
+                  const field = pmTextareaRef.current;
+                  return field ? field.value.slice(field.selectionStart,field.selectionEnd) : "";
+                }}
+                select={text => { insertPmTextAtCursor(text); setPmLinkOpen(false); }}
+              />}
+              {pmLinkOpen && pmLinkMode !== "FEATURE" && (
                 <div
                   className="space-y-2 rounded-xl p-2.5"
                   style={{
@@ -3462,7 +3474,15 @@ export const MessagesView: React.FC<{
                     ref={pmTextareaRef}
                     value={pmBody}
                     onChange={(e) => setPmBody(e.target.value)}
-                    onPaste={(e) =>
+                    onPaste={(e) => {
+                      const field = e.currentTarget;
+                      const markup = pastedFeature(e.clipboardData.getData("text/plain"), field.value.slice(0,field.selectionStart),
+                        field.value.slice(field.selectionEnd), field.value.slice(field.selectionStart,field.selectionEnd));
+                      if (markup && !e.clipboardData.files.length) {
+                        e.preventDefault();
+                        insertPmTextAtCursor(markup);
+                        return;
+                      }
                       handleComposerTextareaPaste(e, {
                         textarea: pmTextareaRef.current,
                         value: pmBodyRef.current,
@@ -3470,8 +3490,8 @@ export const MessagesView: React.FC<{
                           void uploadPmFiles(files);
                         },
                         onInsertText: insertPmTextAtCursor,
-                      })
-                    }
+                      });
+                    }}
                     placeholder="写下私信内容（支持 Markdown 与直接粘贴图片）..."
                     rows={6}
                     className="w-full rounded-xl bg-transparent p-3 text-[13.5px] outline-none resize-none"
@@ -5438,6 +5458,7 @@ export const ProfileSettingsView: React.FC<{
               }
             >
               <div className="space-y-2">
+                <div className="flex justify-end"><CopyFeature id="appearance"/></div>
                 <SettingsSegmentedChoices
                   options={[
                     {
@@ -5652,6 +5673,7 @@ export const ProfileSettingsView: React.FC<{
           {/* 6. 通用 */}
           <div className="lindo-hairline-b">
             <GroupHeader title="通用" />
+            {!isAuthorized && <GuestPreference/>}
             <NetworkRoutingSetting
               mode={preferences.echRoutingMode}
               onSelect={(echRoutingMode) => onUpdatePreferences({ ...preferences, echRoutingMode })}
@@ -5738,6 +5760,7 @@ export const ProfileSettingsView: React.FC<{
               expanded={expandedRow === "shortcuts"}
               onToggle={() => setExpandedRow(expandedRow === "shortcuts" ? null : "shortcuts")}
             >
+              <div className="flex justify-end"><CopyFeature id="shortcuts"/></div>
               <ShortcutGuide platform={platformName} keepOpenTopics={preferences.keepOpenTopics} />
             </ExpandableSetting>
             <SettingRow
@@ -5960,6 +5983,7 @@ export const ProfileSettingsView: React.FC<{
               <div className="flex items-center gap-0.5">
                 {subSheet === "diagnostics" && (
                   <>
+                    <CopyFeature id="diagnostics"/>
                     <button
                       type="button"
                       onClick={async () => {
@@ -8489,11 +8513,12 @@ const ExpandableSetting: React.FC<{
   </div>
 );
 
-export function NetworkRoutingSetting({ mode, onSelect }: {
+export function NetworkRoutingSetting({ mode, onSelect, initiallyOpen = false }: {
+  initiallyOpen?: boolean;
   mode: UserPreferences["echRoutingMode"];
   onSelect: (mode: "smart_auto" | "system_default") => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(initiallyOpen);
   const [status, setStatus] = useState<EchDesktopSnapshot>();
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<{ mode: string; text: string }>();
@@ -8533,6 +8558,7 @@ export function NetworkRoutingSetting({ mode, onSelect }: {
       expanded={expanded}
       onToggle={() => setExpanded((open) => !open)}
     >
+      {!initiallyOpen && <div className="flex justify-end"><CopyFeature id="network"/></div>}
       <SettingsSegmentedChoices options={[...options]} selected={selected} onSelect={onSelect} />
       {status?.statusSubtitle && (
         <p role="status" className="mt-2 text-[13px]" style={{ color: "var(--ink-secondary)" }}>
@@ -11364,7 +11390,7 @@ export const PublicUserCardModal: React.FC<{
   onInspectBadge?: (badge: GrantedBadge) => void;
   onOpenSiteBadges?: () => void;
   onOpenInAppUrl?: (url: string) => void;
-  onRequestGuestLogin?: (title: string, subtitle: string) => void;
+  onRequestGuestLogin?: (title: string, subtitle: string, target?: GuestTarget) => void;
   onClose: () => void;
 }> = ({
   username,
@@ -11623,7 +11649,7 @@ export const PublicUserCardModal: React.FC<{
 
   const handlePmClick = () => {
     if (!isAuthorized) {
-      onRequestGuestLogin?.("登录后发送私信", `登录后即可向 @${username} 发送站内私信`);
+      onRequestGuestLogin?.("登录后发送私信", `登录后即可向 @${username} 发送站内私信`, { kind:"pm", recipient:profile?.username || username });
       return;
     }
     onClose();
@@ -12824,7 +12850,7 @@ export const BetaUpdateConfirmModal: React.FC<{
   onConfirm: () => void;
 }> = ({ onCancel, onConfirm }) => (
   <div
-    className="fixed inset-0 z-50 flex items-center justify-center bg-black/58 p-4"
+    className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/58 p-4"
     onClick={onCancel}
   >
     <div
@@ -12854,7 +12880,9 @@ export const BetaUpdateConfirmModal: React.FC<{
           style={{ color: "var(--ink-primary)" }}
         >
           体验 Beta 测试版
+          <div className="mt-0.5 text-xs font-normal text-[var(--ink-secondary)]">我的 → Beta 版本 · 当前 {getEffectiveDesktopAppVersion()}</div>
         </div>
+        <CopyFeature id="beta"/>
       </div>
 
       <ul
@@ -12909,7 +12937,7 @@ export const BetaUpdateConfirmModal: React.FC<{
             color: "var(--publish-btn-fg)",
           }}
         >
-          确定
+          检查 Beta 版本
         </button>
       </div>
     </div>
@@ -12930,7 +12958,7 @@ export const DesktopUpdateModal: React.FC<{
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/58 p-4"
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/58 p-4"
       onClick={() => {
         if (!installing) onClose();
       }}

@@ -53,11 +53,13 @@ internal fun ExpandableSetting(
     value: String,
     valueVisual: (@Composable () -> Unit)? = null,
     fullWidth: Boolean = false,
+    initialExpanded: Boolean = false,
+    share: NativeFeature? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalPalette.current
     val animations = LocalLinDoAnimations.current
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(initialExpanded) }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = LinDoTokens.SettingRowHeight)
@@ -81,6 +83,7 @@ internal fun ExpandableSetting(
                     color = palette.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(8.dp))
+            if (expanded && share != null && !initialExpanded) CopyFeatureLink(share)
             Icon(if (expanded) LinDoIcons.ChevronUp else LinDoIcons.ChevronDown,
                 null, Modifier.size(14.dp), tint = palette.inkTertiary)
         }
@@ -303,13 +306,13 @@ internal fun SettingsFontSlider(selected: ReaderFontScalePreset, onSelect: (Read
     }
 }
 @Composable
-internal fun NetworkRoutingSetting() {
+internal fun NetworkRoutingSetting(initialExpanded: Boolean = false) {
     if (!EchRoutingPolicy.snapshot.supported) return
     val selected = EchRoutingMode.fromSelectablePref(EchRoutingPolicy.mode.prefValue)
     val scope = rememberCoroutineScope()
     var probing by remember { mutableStateOf(false) }
     var result by remember(selected) { mutableStateOf<String?>(null) }
-    ExpandableSetting(LinDoIcons.Globe, "网络设置", selected.labelZh) {
+    ExpandableSetting(LinDoIcons.Globe, "网络设置", selected.labelZh, initialExpanded = initialExpanded, share = NativeFeature.NETWORK) {
         SettingsChoices(
             options = listOf(EchRoutingMode.SMART_AUTO, EchRoutingMode.SYSTEM_DEFAULT),
             selected = selected,

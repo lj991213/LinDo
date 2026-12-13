@@ -1,3 +1,4 @@
+import { pastedFeature } from "../lib/guestAndLinks";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MentionSuggestions } from "./MentionSuggestions";
 import { ForumComposerTools } from "./ForumComposerTools";
@@ -5149,7 +5150,14 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                     }
                   });
                 }}
-                onPaste={(e) =>
+                onPaste={(e) => {
+                  const el = e.currentTarget;
+                  const markup = pastedFeature(e.clipboardData.getData("text/plain"), el.value.slice(0, el.selectionStart), el.value.slice(el.selectionEnd));
+                  if (markup && el.selectionStart === el.selectionEnd && !e.clipboardData.files.length) {
+                    e.preventDefault();
+                    insertTextAtCursor(markup);
+                    return;
+                  }
                   handleComposerTextareaPaste(e, {
                     textarea: bodyTextareaRef.current,
                     value: rawRef.current,
@@ -5158,8 +5166,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                     },
                     onInsertText: insertTextAtCursor,
                     onWrapSelectionWithUrl: wrapSelectionWithUrl,
-                  })
-                }
+                  });
+                }}
                 placeholder={
                   request.action === "NEW_TOPIC"
                     ? `写下正文（支持粘贴或拖拽图片、键入 @提及 / :表情、Markdown 与 Discourse 语法，${submitShortcutLabel} 快速提交）`

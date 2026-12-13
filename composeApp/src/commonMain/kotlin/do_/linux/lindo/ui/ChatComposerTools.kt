@@ -123,11 +123,11 @@ internal fun ChatFormatBar(value: TextFieldValue, enabled: Boolean, edit: (TextF
     }
 }
 
-internal enum class ChatTool { MENU, DATE, TEMPLATE }
+internal enum class ChatTool { MENU, DATE, TEMPLATE, FEATURE }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> Unit, insert: (String) -> Unit) {
+internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, selected: String = "", pick: () -> Unit, insert: (String) -> Unit) {
     val state = timeline.state
     val p = LocalPalette.current
     val id = timeline.id
@@ -143,6 +143,7 @@ internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> U
             Text(when (tool) {
                 ChatTool.MENU -> "聊天工具"
                 ChatTool.DATE -> "插入日期/时间"
+                ChatTool.FEATURE -> "插入功能链接"
                 ChatTool.TEMPLATE -> "插入模板"
             }, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             IconButton(onClick = close) { Icon(LinDoIcons.Close, "关闭聊天工具", Modifier.size(18.dp)) }
@@ -159,11 +160,13 @@ internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> U
                 }
                 entry("附加文件", LinDoIcons.Paperclip, !state.paused && !timeline.uploading && state.attachments[id] == null) { close(); pick() }
                 entry("插入日期/时间", LinDoIcons.Calendar) { timeline.tool = ChatTool.DATE }
+                entry("插入功能链接", LinDoIcons.Link) { timeline.tool = ChatTool.FEATURE }
                 entry("插入模板", LinDoIcons.FileText, !state.paused || state.chatTemplates != null) { timeline.tool = ChatTool.TEMPLATE }
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), .5.dp, p.hairline)
                 SettingsToggleRow(LinDoIcons.Edit, "富文本", state.chatRich) { state.chatRich = it }
                 SettingsToggleRow(LinDoIcons.Sliders, "格式工具栏", state.chatBar) { state.chatBar = it }
             }
+            ChatTool.FEATURE -> FeaturePicker(selected, insert)
             ChatTool.DATE -> Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
                 ForumInsertionPanel(WorkbenchSubPanel.DATE_TIME, "", context, {}, { date, _ -> insert(date) })
             }

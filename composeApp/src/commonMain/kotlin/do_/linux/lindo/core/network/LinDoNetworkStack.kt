@@ -1578,7 +1578,8 @@ object UserApiKeyAuthManager {
                 "Server confirmed session expired for ${expiredName ?: "account"}; switching to guest"
             )
             SavedAccounts.markExpired(currentUser)
-            expiredSessionUsername = expiredName
+            // null means deliberate logout. Confirmed expiry may precede profile loading.
+            expiredSessionUsername = expiredName.orEmpty()
             logout(removeSavedAccount = false)
         } finally {
             invalidatingServerAuth.set(false)

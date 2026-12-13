@@ -706,7 +706,7 @@ private fun ChatComposer(timeline: ChatTimeline, send: () -> Unit) {
     val enabled = timeline.ready && !state.paused && !timeline.uploading && timeline.task == null &&
         (draft.isNotBlank() || state.attachments[timeline.id] != null)
     timeline.tool?.let { tool ->
-        ChatToolSheet(timeline, tool, pick = {
+        ChatToolSheet(timeline, tool, selected = value.text.substring(value.selection.min, value.selection.max), pick = {
             val picker = PlatformMediaPicker.launchPicker
             if (picker == null) timeline.uploadError = "当前无法选择文件"
             else picker("*/*") { name, mime, bytes -> scope.launch { timeline.attach(name, mime, bytes) } }
@@ -735,7 +735,7 @@ private fun ChatComposer(timeline: ChatTimeline, send: () -> Unit) {
             Icon(LinDoIcons.Plus, "聊天工具", Modifier.size(22.dp), p.inkSecondary)
         }
         val field = Modifier.readerReplySurface(p, shape)
-        BasicTextField(value, ::edit,
+        BasicTextField(value, { edit(featurePaste(value, it)) },
             visualTransformation = if (state.chatRich) ChatRichText else VisualTransformation.None,
             modifier = Modifier.weight(1f).focusRequester(timeline.editor).then(field)
                 .heightIn(min = 42.dp).padding(horizontal = 14.dp, vertical = 9.dp)

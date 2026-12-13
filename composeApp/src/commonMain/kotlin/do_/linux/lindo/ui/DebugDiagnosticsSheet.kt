@@ -278,6 +278,7 @@ internal fun DebugDiagnosticsSheet(
         ) {
             // 1. 统一的 Lindo 冷静顶栏：无刺眼色块，紧凑胶囊操作
             LinDoPageTopBar(title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text, onBack = onDismiss) {
+                CopyFeatureLink(NativeFeature.DIAGNOSTICS)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

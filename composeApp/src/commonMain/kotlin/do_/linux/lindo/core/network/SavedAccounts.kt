@@ -92,6 +92,32 @@ internal object SavedAccounts {
     var replaceBrowserCookies: (suspend (String) -> Unit)? = null
 
     private fun key(profile: AuthenticatedUserProfile) = profile.username.lowercase()
+    /**
+     * Repair a missing profile, never activate a saved account. Require a unique credential
+     * match with the active slot on disk AND the credential selected for this launch.
+     */
+    internal fun profileForActiveLogin(
+        encoded: String?, diskCookies: String, effectiveCookies: String, apiKey: String?
+    ): AuthenticatedUserProfile? {
+        if (encoded.isNullOrBlank()) return null
+        fun tokens(header: String) = header.split(';').mapNotNull { piece ->
+            val pair = piece.trim()
+            if (pair.startsWith("_t=")) pair.substringAfter('=') else null
+        }.distinct()
+        val selected = tokens(effectiveCookies)
+        val token = selected.singleOrNull()
+        val key = apiKey?.trim()?.takeIf { it.isNotBlank() }
+        if (selected.isNotEmpty()) {
+            if (token.isNullOrBlank() || token == "demo_session_token" || tokens(diskCookies) != selected) return null
+        } else if (key == null || tokens(diskCookies).isNotEmpty()) return null
+        val stored = runCatching { json.decodeFromString<Store>(encoded) }.getOrNull() ?: return null
+        if (stored.pendingSwitch || stored.addReturnTo != null || stored.pendingUsername != null) return null
+        return stored.sessions.singleOrNull { item ->
+            !item.needsLogin && item.profile.username.isNotBlank() && item.profile.username != "linuxdo_user" &&
+                if (token != null) tokens(item.cookies) == selected else item.apiKey == key
+        }?.profile
+    }
+
     fun configure(encoded: String?, save: (String) -> Unit) {
         synchronized(this) {
             sessions.clear()

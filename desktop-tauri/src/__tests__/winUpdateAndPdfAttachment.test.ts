@@ -186,7 +186,11 @@ describe("Windows update error surfacing & authenticated PDF/site-attachment flo
       findButton(activeContainer!, "Beta 版本")!.click();
     });
     await act(async () => {
-      findExactButton(activeContainer!.querySelector('[role="dialog"]') as HTMLElement, "确定")!.click();
+      findExactButton(activeContainer!.querySelector('[role="dialog"]') as HTMLElement, "检查 Beta 版本")!.click();
+    });
+    expect(activeContainer.textContent).not.toContain("已取消管理员授权，未启动 Windows 安装程序");
+    await act(async () => {
+      findExactButton(activeContainer!, "下载 Beta")!.click();
     });
     expect(activeContainer.textContent).toContain("已取消管理员授权，未启动 Windows 安装程序");
     expect(activeContainer.textContent).not.toContain("Beta 更新失败，请重试");

@@ -1,3 +1,8 @@
+import { createPortal } from "react-dom";
+import { resolveFeature, guestBoot, readGuestChoice, writeGuestChoice, type Destination, type GuestTarget } from "./lib/guestAndLinks";
+import { DiagnosticEntry, FeatureFrame } from "./components/FeatureControls";
+import { ShortcutGuide } from "./components/ShortcutGuide";
+import { BetaUpdateConfirmModal } from "./components/SecondaryScreens";
 import { chooseResumeFloor, createTopicPositions } from "./lib/topicResume";
 import { MascotIllustration } from "./components/MascotIllustration";
 import { normalizeThemeStyle, resolveUiVisualMode, UiVisualModeProvider } from "./lib/uiVisualMode";
@@ -269,6 +274,11 @@ export const App: React.FC = () => {
   const [platform, setPlatform] = useState<"macos" | "windows" | "linux">("macos");
   const [isAuthorized, setIsAuthorized] = useState(false);
   const [isGuestMode, setIsGuestMode] = useState(false);
+  const [feature, setFeature] = useState<Destination>();
+  const guestTarget = useRef<GuestTarget | undefined>(undefined);
+  const [resumeAfterLogin, setResumeAfterLogin] = useState<GuestTarget>();
+  const previousAuth = useRef<boolean | undefined>(undefined);
+  const bootSerial = useRef(0);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [expiredUsername, setExpiredUsername] = useState<string | null>(null);
   const [loginHint, setLoginHint] = useState<"none" | "visible" | "dismissed">("none");
@@ -434,6 +444,8 @@ export const App: React.FC = () => {
   );
   const [authStatusHint, setAuthStatusHint] = useState<string | null>(null);
   const [authCompleting, setAuthCompleting] = useState(false);
+  const authPending = useRef(false);
+  const deferredGuest = useRef(false);
   const browserAuthWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [switchingBusy, setSwitchingBusy] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
@@ -691,6 +703,15 @@ export const App: React.FC = () => {
   }, [preferences.keepOpenTopics, rememberOpenTopic]);
 
   const inMainApp = isAuthorized || isGuestMode;
+  const visibleReader = useRef(false);
+  visibleReader.current = currentTab === "HOME" && (isWideLayout || narrowShowingReader);
+  useEffect(() => {
+    if (isAuthorized) return;
+    const target = guestTarget.current;
+    if (target && "topic" in target && (!visibleReader.current || activeSummary?.id !== target.topic)) {
+      guestTarget.current = undefined;
+    }
+  }, [isAuthorized, currentTab, activeSummary?.id, isWideLayout, narrowShowingReader]);
 
   // Resizing from narrow overlay reader into wide split-pane keeps the open topic visible in the right pane.
   const prevWideLayoutRef = useRef(isWideLayout);
@@ -786,7 +807,31 @@ export const App: React.FC = () => {
   const accountOwner = useRef<string | null | undefined>(undefined);
   const syncFromRustState = useCallback(async () => {
     const started = performance.now();
+    const serial = ++bootSerial.current;
     const boot = await bootstrapApp();
+    if (serial !== bootSerial.current) return boot;
+    const initial = previousAuth.current === undefined;
+    const entered = previousAuth.current === false && boot.isAuthorized;
+    previousAuth.current = boot.isAuthorized;
+    if (entered) {
+      const pending = guestTarget.current;
+      guestTarget.current = undefined;
+      const topic = visibleReader.current ? activeSummaryRef.current : null;
+      const reading = topic && activeDetailRef.current?.archetype !== "private_message"
+        ? {kind:"reader" as const, topic:topic.id, floor:openFloors.current.get(topic.id) ?? targetFloorRef.current ?? undefined}
+        : undefined;
+      const wanted = pending && (!("topic" in pending) || pending.topic === reading?.topic) ? pending : reading;
+      if (wanted?.kind === "category") {
+        setCurrentTab("HOME");
+        setSelectedCategoryId(wanted.id);
+        setSelectedTag(null);
+      } else setResumeAfterLogin(wanted);
+    } else if (!initial && !boot.isAuthorized && boot.state.expiredUsername != null) {
+      guestTarget.current = undefined;
+      setResumeAfterLogin(undefined);
+      setSelectedCategoryId(null);setSelectedTag(null);setCurrentSort("latest");
+      setCurrentTab("HOME");setNarrowShowingReader(false);
+    }
     browserLoginUntil.current = started + (boot.recentBrowserLoginMs ?? 0);
     const username = boot.state.currentUser?.username ?? null;
     if (accountOwner.current !== undefined && accountOwner.current !== username) {
@@ -815,6 +860,12 @@ export const App: React.FC = () => {
       setReaderErrorIsChallenge429(false);
       setMsgSummary(null);
       setMsgDetail(null);
+      setHomeReaderHistory([]);
+      setMsgReaderHistory([]);
+      setPendingPmRecipient(null);
+      setComposerAppendQuote(null);
+      setInspectedUsername(null);
+      setInspectedBadge(null);
       setMsgTargetInlineReply(null);
       setMsgReaderError(null);
       setMsgReaderErrorIsChallenge429(false);
@@ -836,10 +887,19 @@ export const App: React.FC = () => {
     setIsAuthorized(boot.isAuthorized);
     setCurrentUser(boot.state.currentUser ?? null);
     setExpiredUsername(boot.state.expiredUsername ?? null);
-    if (boot.state.expiredUsername && !boot.isAuthorized) {
+    if (boot.state.expiredUsername != null && !boot.isAuthorized) {
+      if (!boot.state.expiredUsername) setExpiredUsername("");
+      writeGuestChoice("expired");
       setIsGuestMode(true);
+    } else if (initial && !boot.isAuthorized) {
+      const choice = readGuestChoice();
+      if (choice === "expired") setExpiredUsername("");
+      deferredGuest.current = authPending.current && choice !== "welcome";
+      setIsGuestMode(guestBoot(choice, false, authPending.current));
     }
     if (boot.isAuthorized) {
+      deferredGuest.current = false;
+      if (readGuestChoice() !== "welcome") writeGuestChoice("welcome");
       setIsGuestMode(false);
       setAuthStatusHint(null);
     }
@@ -1104,7 +1164,7 @@ export const App: React.FC = () => {
       const prevOnlyOp = onlyOpFilter;
       const prevSummary = summaryFilter;
       const prevPostsCount = curDetail?.postsCount ?? topic.postsCount ?? 0;
-      const shouldTrack = isInPlace || isFilterSwitch ? false : opts?.trackVisit !== false;
+      const shouldTrack = isAuthorized && !isInPlace && !isFilterSwitch && opts?.trackVisit !== false;
       const canHitCache =
         (!opts?.forceRefresh || isFilterSwitch) &&
         !isInPlace &&
@@ -1702,8 +1762,10 @@ export const App: React.FC = () => {
   const requestGuestLogin = useCallback(
     (
       title: string = DEFAULT_GUEST_LOGIN_PROMPT.title,
-      subtitle: string = DEFAULT_GUEST_LOGIN_PROMPT.subtitle
+      subtitle: string = DEFAULT_GUEST_LOGIN_PROMPT.subtitle,
+      target?: GuestTarget
     ) => {
+      guestTarget.current = target;
       setShowAuthModal(false);
       setAuthModalStartAdding(false);
       setAuthStatusHint(null);
@@ -1736,7 +1798,7 @@ export const App: React.FC = () => {
     (catId: number | null) => {
       const decision = resolveRestrictedCategorySelection(catId, categories, isAuthorized);
       if (decision.blocked) {
-        requestGuestLogin(decision.prompt.title, decision.prompt.subtitle);
+        requestGuestLogin(decision.prompt.title, decision.prompt.subtitle, catId ? {kind:"category",id:catId} : undefined);
         return;
       }
       recordBreadcrumb("UI", `filterCategory(id=${decision.categoryId ?? "all"})`);
@@ -1759,7 +1821,7 @@ export const App: React.FC = () => {
       if (!resolvedId) return;
       const decision = resolveRestrictedCategorySelection(resolvedId, categories, isAuthorized);
       if (decision.blocked) {
-        requestGuestLogin(decision.prompt.title, decision.prompt.subtitle);
+        requestGuestLogin(decision.prompt.title, decision.prompt.subtitle, resolvedId ? {kind:"category",id:resolvedId} : undefined);
         return;
       }
       recordBreadcrumb("UI", `filterCategory(id=${resolvedId})`);
@@ -1792,8 +1854,29 @@ export const App: React.FC = () => {
 
   const handleReactiveVerifyRef = useRef<() => void>(() => {});
 
+  const openFeature = useCallback((target: Destination) => {
+    if (authCompleting || switchingBusy || checkingBetaUpdate || installingBetaUpdate || betaModalInfo) return;
+    if (target.id === "apps") setCommunity({page:"apps"});
+    else setFeature(target);
+  }, [authCompleting, switchingBusy, checkingBetaUpdate, installingBetaUpdate, betaModalInfo, setCommunity]);
+  // React portals and rendered chat/post anchors all pass through the same allowlist.
+  useEffect(() => {
+    function follow(e: MouseEvent) {
+      if (e.button !== 0 || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey ||
+          !(e.target instanceof Element) || e.target.closest('[contenteditable="true"]')) return;
+      const href = e.target.closest("a[href]")?.getAttribute("href");
+      const target = href && resolveFeature(href);
+      if (!target) return;
+      e.preventDefault();e.stopPropagation();
+      openFeature(target);
+    }
+    document.addEventListener("click", follow, true);
+    return () => document.removeEventListener("click", follow, true);
+  }, [openFeature]);
   const handleOpenInAppUrl = useCallback(
     (url: string, opts?: { compact?: boolean; appTitle?: string }) => {
+      const local = resolveFeature(url);
+      if (local) { openFeature(local); return; }
       const trimmed = url.trim();
       const internalTopic = parseInternalTopicLink(trimmed);
       if (internalTopic) {
@@ -1845,7 +1928,7 @@ export const App: React.FC = () => {
         }
       });
     },
-    [navigateTopicLinkInReader, isDark, isAuthorized, requestGuestLogin, communityOwner, setCommunity]
+    [navigateTopicLinkInReader, isDark, isAuthorized, requestGuestLogin, communityOwner, setCommunity, openFeature]
   );
 
   const handleDecrementUnread = useCallback(() => {
@@ -2233,6 +2316,7 @@ export const App: React.FC = () => {
                 clearTimeout(browserAuthWatchdogRef.current);
                 browserAuthWatchdogRef.current = null;
               }
+              authPending.current = false;
               setAuthCompleting(false);
               setAuthStatusHint(null);
               setAuthModalStartAdding(false);
@@ -2282,7 +2366,12 @@ export const App: React.FC = () => {
           }
         ),
         listen<boolean>("lindo://auth-completing", (ev) => {
-          setAuthCompleting(Boolean(ev.payload));
+          authPending.current = Boolean(ev.payload);
+          setAuthCompleting(authPending.current);
+          if (!authPending.current && deferredGuest.current) {
+            deferredGuest.current = false;
+            if (previousAuth.current === false) setIsGuestMode(guestBoot(readGuestChoice(), false, false));
+          }
         }),
         listen<boolean>("lindo://cf-attention-needed", (ev) => {
           const needed = Boolean(ev.payload);
@@ -2449,32 +2538,71 @@ export const App: React.FC = () => {
 
   // Load site category catalog calmly after main feed boots (`homeReady`, single-flight + 5-min TTL inside api.ts)
   useEffect(() => {
-    if (!bootstrapped || !inMainApp || !homeReady) return;
+    if (!bootstrapped || !inMainApp || !homeReady || authCompleting || switchingBusy) return;
     const timer = setTimeout(() => {
       fetchSiteCategories(false, currentUser?.username ?? "")
         .then(rows => { if (accountOwner.current === (currentUser?.username ?? null)) setCategories(rows); })
         .catch(() => {});
     }, 900);
     return () => clearTimeout(timer);
-  }, [bootstrapped, inMainApp, homeReady, isAuthorized, currentUser?.username]);
+  }, [bootstrapped, inMainApp, homeReady, isAuthorized, currentUser?.username, authCompleting, switchingBusy]);
 
   // The current username is part of the follow feed URL.
   useEffect(() => {
     if (!bootstrapped || !inMainApp) return;
     loadFeed();
-  }, [bootstrapped, inMainApp, loadFeed]);
+  }, [bootstrapped, inMainApp, loadFeed, isAuthorized]);
+
+  const resumedTarget = useRef<GuestTarget | undefined>(undefined);
+  useEffect(() => {
+    if (!resumeAfterLogin || !isAuthorized || switchingBusy || authCompleting) return;
+    const target = resumeAfterLogin;
+    if (resumedTarget.current !== target) {
+      resumedTarget.current = target;
+      if (target.kind === "pm") {
+        setResumeAfterLogin(undefined);
+        if (target.recipient.toLowerCase() !== currentUser?.username?.toLowerCase()) {
+          setPendingPmRecipient(target.recipient);
+          setNarrowShowingReader(false);
+          setCurrentTab("MESSAGES");
+        } else setGlobalNotice("不能向自己发送私信");
+      } else if (target.kind === "new") {
+        setResumeAfterLogin(undefined);
+        launchOrAppendComposer({action:"NEW_TOPIC", initialCategoryId:selectedCategoryId ?? undefined});
+      } else if ("topic" in target) {
+        openTopicById(target.topic, "话题 #"+target.topic, target.floor, true);
+        if(target.kind === "reader") setResumeAfterLogin(undefined);
+      }
+      return;
+    }
+    if (target.kind !== "reply" || readerLoading) return;
+    if (readerError || !visibleReader.current || target.topic !== activeSummary?.id) {
+      setResumeAfterLogin(undefined);
+      return;
+    }
+    if (activeDetail?.id !== target.topic) return;
+    setResumeAfterLogin(undefined);
+    const post = activeDetail.posts.find(p=>p.id===target.post && p.postNumber===target.floor);
+    if (activeDetail.closed || activeDetail.archived || activeDetail.archetype==="private_message" || (target.post && !post)) {
+      setGlobalNotice("暂时无法回复原楼层，请确认帖子状态");
+      return;
+    }
+    launchOrAppendComposer({action:"REPLY", topicId:target.topic, topicTitle:activeDetail.title,
+      replyToPostNumber:post?.postNumber,replyToUsername:post?.username,
+      replyQuote:target.quote && post ? '[quote="'+post.username+', post:'+post.postNumber+', topic:'+target.topic+'"]\n'+target.quote+'\n[/quote]\n' : undefined});
+  }, [resumeAfterLogin, isAuthorized, currentUser?.username, switchingBusy, authCompleting, activeSummary, activeDetail, readerError, readerLoading, launchOrAppendComposer, openTopicById, selectedCategoryId]);
 
   // Calmly auto-open first regular topic on wide screen HOME without firing cold-start visit-tracking burst
   useEffect(() => {
     if (inMainApp && isWideLayout && !homeReaderManuallyCollapsedRef.current && preferences.autoOpenFirstTopic === true && !homeReaderClosed.current && !activeSummary && topics.length > 0 && currentTab === "HOME") {
       const first = topics.find((t) => !t.pinned) ?? topics[0];
-      if (!first) return;
+      if (!first || resumeAfterLogin || (!isAuthorized && !categories.some(c=>c.id===first.categoryId&&!c.readRestricted))) return;
       const timer = setTimeout(() => {
         if (!homeReaderClosed.current && !homeReaderManuallyCollapsedRef.current) void openTopic(first, { trackVisit: false, resumeTab: true });
       }, 150);
       return () => clearTimeout(timer);
     }
-  }, [inMainApp, isWideLayout, homeReaderCollapsed, preferences.autoOpenFirstTopic, activeSummary, topics, currentTab, openTopic]);
+  }, [inMainApp, isWideLayout, homeReaderCollapsed, preferences.autoOpenFirstTopic, activeSummary, topics, currentTab, openTopic, isAuthorized, categories, resumeAfterLogin]);
 
   const feedPollCtxRef = useRef({
     currentTab,
@@ -2872,7 +3000,7 @@ export const App: React.FC = () => {
         else
           requestGuestLogin(
             "登录后发布话题",
-            "登录 LINUX DO 账号，与佬友分享你的发现与见解"
+            "登录 LINUX DO 账号，与佬友分享你的发现与见解", { kind: "new" }
           );
       } else if (mod && e.key.toLowerCase() === "r" && inMainApp) {
         e.preventDefault();
@@ -2888,12 +3016,14 @@ export const App: React.FC = () => {
         else if (showSiteBadgesModal) setShowSiteBadgesModal(false);
         else if (inspectedUsername) setInspectedUsername(null);
         else if (showGlobalSearch) setShowGlobalSearch(false);
-        else if (guestPrompt) setGuestPrompt(null);
+        else if (guestPrompt) { guestTarget.current = undefined; setGuestPrompt(null); }
         else if (showLogoutConfirm) setShowLogoutConfirm(false);
         else if (showQrLoginModal) {
+          guestTarget.current = undefined;
           setShowQrLoginModal(false);
           setQrLoginInitialMode(undefined);
         } else if (showAuthModal) {
+          guestTarget.current = undefined;
           setAuthModalStartAdding(false);
           setShowAuthModal(false);
         }
@@ -2952,9 +3082,11 @@ export const App: React.FC = () => {
       if (ok) {
         await syncFromRustState();
       } else {
+        guestTarget.current = undefined;
         setAuthStatusHint("登录尚未完成，请重试。");
       }
     } catch (error) {
+      guestTarget.current = undefined;
       setAuthStatusHint(typeof error === "string" ? error : "暂时无法打开登录，请重试或使用浏览器授权。");
     }
   }, [isDark, syncFromRustState]);
@@ -3227,6 +3359,17 @@ export const App: React.FC = () => {
     [installingUpdate, installingBetaUpdate]
   );
 
+  useEffect(() => {
+    if (!feature) return;
+    const dismiss=(e:KeyboardEvent)=>{
+      if(e.key === "Escape" && !document.querySelector("dialog[open]")) {
+        e.preventDefault(); e.stopImmediatePropagation(); setFeature(undefined);
+      } else if(e.key==="Escape" && document.querySelector("dialog[open]")) e.stopImmediatePropagation();
+    };
+    window.addEventListener("keydown",dismiss,true);
+    return ()=>window.removeEventListener("keydown",dismiss,true);
+  },[feature]);
+
   const handleConfirmBetaUpdate = useCallback(async () => {
     if (checkingBetaUpdate || installingBetaUpdate || installingUpdate) return;
     setCheckingBetaUpdate(true);
@@ -3243,7 +3386,8 @@ export const App: React.FC = () => {
         return;
       }
       setCheckingBetaUpdate(false);
-      await startBetaInstall(betaInfo);
+      setUpdateProgress(null);
+      setBetaModalInfo(betaInfo);
     } catch (err: unknown) {
       const errMsg = extractTauriErrorMessage(err, "检查 Beta 版本失败，请稍后重试");
       diagLog("WARN", "SYSTEM", "GitHubBetaUpdate", "检查 Beta 版本失败", errMsg);
@@ -3251,7 +3395,7 @@ export const App: React.FC = () => {
     } finally {
       setCheckingBetaUpdate(false);
     }
-  }, [checkingBetaUpdate, installingBetaUpdate, installingUpdate, startBetaInstall]);
+  }, [checkingBetaUpdate, installingBetaUpdate, installingUpdate]);
 
   // 120fps DOM-direct resizable split divider drag (ZERO React re-renders during mousemove!)
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -3691,8 +3835,9 @@ export const App: React.FC = () => {
           onBrowserOneClickAuth={handleBrowserOneClickAuth}
           onOpenQrLogin={openQrLoginRedeem}
           onOpenSavedAccounts={openAccountManagement}
-          onGuestBrowse={() => {
+          onGuestBrowse={(saved) => {
             setIsGuestMode(true);
+            if (!saved) setGlobalNotice("本次可浏览，未能记住选择");
             setAuthStatusHint(null);
           }}
           networkSettings={<NetworkRoutingSetting
@@ -3783,7 +3928,7 @@ export const App: React.FC = () => {
               if (!isAuthorized) {
                 requestGuestLogin(
                   "登录后发布话题",
-                  "登录 LINUX DO 账号，与佬友分享你的发现与见解"
+                  "登录 LINUX DO 账号，与佬友分享你的发现与见解", { kind: "new" }
                 );
               } else {
                 launchOrAppendComposer({
@@ -3810,7 +3955,7 @@ export const App: React.FC = () => {
                 onSelectCategoryInHome={(catId) => {
                   const decision = resolveRestrictedCategorySelection(catId, categories, isAuthorized);
                   if (decision.blocked) {
-                    requestGuestLogin(decision.prompt.title, decision.prompt.subtitle);
+                    requestGuestLogin(decision.prompt.title, decision.prompt.subtitle, catId ? {kind:"category",id:catId} : undefined);
                     return;
                   }
                   setSelectedCategoryId(catId);
@@ -3873,7 +4018,7 @@ export const App: React.FC = () => {
                 }}
                 onStartPm={(recipient) => {
                   if (!isAuthorized) {
-                    requestGuestLogin("登录后发送私信", "登录 LINUX DO 账号即可私信交流");
+                    requestGuestLogin("登录后发送私信", `登录后继续给 @${recipient} 写私信`, {kind:"pm", recipient});
                     return;
                   }
                   setPendingPmRecipient(recipient);
@@ -4590,7 +4735,7 @@ export const App: React.FC = () => {
 
       {/* 被动过期温和提醒胶囊 */}
       {inMainApp &&
-        loginNoticeUser &&
+        loginNoticeUser != null &&
         !showAuthModal &&
         !guestPrompt &&
         !showQrLoginModal && (
@@ -4604,7 +4749,7 @@ export const App: React.FC = () => {
           <span className="text-[12.8px] font-medium" style={{ color: "var(--ink-primary)" }}>
             {suggestedLoginUser
               ? `站点未识别 @${loginNoticeUser} 的登录状态`
-              : `@${loginNoticeUser} 登录已过期，当前为访客模式`}
+              : loginNoticeUser ? `@${loginNoticeUser} 登录已过期，当前为访客模式` : "登录已过期，当前为访客模式"}
           </span>
           <button
             type="button"
@@ -4665,7 +4810,7 @@ export const App: React.FC = () => {
           onBrowserOneClickAuth={handleBrowserOneClickAuth}
           onOpenQrLogin={openQrLoginRedeem}
           onOpenSavedAccounts={savedAccounts.length > 0 ? openAccountManagement : undefined}
-          onDismiss={() => setGuestPrompt(null)}
+          onDismiss={() => {guestTarget.current=undefined; setGuestPrompt(null);}}
         />
       )}
 
@@ -4698,6 +4843,7 @@ export const App: React.FC = () => {
           }}
           onLogout={() => setShowLogoutConfirm(true)}
           onClose={() => {
+            guestTarget.current = undefined;
             setAuthModalStartAdding(false);
             setShowAuthModal(false);
           }}
@@ -4719,6 +4865,7 @@ export const App: React.FC = () => {
             await syncFromRustState();
           }}
           onClose={() => {
+            guestTarget.current = undefined;
             setShowQrLoginModal(false);
             setQrLoginInitialMode(undefined);
           }}
@@ -4735,6 +4882,8 @@ export const App: React.FC = () => {
           onConfirm={async () => {
             setShowLogoutConfirm(false);
             await logoutAccount(false);
+            writeGuestChoice("welcome");
+            guestTarget.current=undefined; setResumeAfterLogin(undefined);
             feedGenerationRef.current += 1;
             feedLoadedOnceRef.current = false;
             setFeedCollapsed(false);
@@ -4800,9 +4949,9 @@ export const App: React.FC = () => {
           onInspectBadge={(b) => setInspectedBadge(b)}
           onOpenSiteBadges={() => setShowSiteBadgesModal(true)}
           onOpenInAppUrl={handleOpenInAppUrl}
-          onRequestGuestLogin={(title, subtitle) => {
+          onRequestGuestLogin={(title, subtitle, target) => {
             setInspectedUsername(null);
-            requestGuestLogin(title, subtitle);
+            requestGuestLogin(title, subtitle, target);
           }}
           onClose={() => setInspectedUsername(null)}
         />
@@ -4845,6 +4994,21 @@ export const App: React.FC = () => {
         />
       )}
 
+      {feature?.id === "beta" && createPortal(
+        <BetaUpdateConfirmModal onCancel={()=>setFeature(undefined)}
+          onConfirm={()=>{setFeature(undefined);void handleConfirmBetaUpdate();}} />,document.body)}
+      {feature && feature.id !== "beta" && <FeatureFrame id={feature.id} title={feature.path} close={()=>setFeature(undefined)}>
+        {feature.id === "network" && <NetworkRoutingSetting initiallyOpen mode={preferences.echRoutingMode}
+          onSelect={echRoutingMode=>updatePreferences({...preferences,echRoutingMode})}/>}
+        {feature.id === "appearance" && <div className="flex gap-2">
+          {(["standard","lightweight"] as const).map(style=><button type="button" key={style}
+            className="grow rounded-xl p-3 text-sm aria-pressed:bg-[var(--active-chip-bg)] aria-pressed:text-[var(--active-chip-text)]"
+            aria-pressed={normalizeThemeStyle(preferences.themeStyle)===style}
+            onClick={()=>updatePreferences({...preferences,themeStyle:style})}>{style==="standard"?"标准":"轻量"}</button>)}
+        </div>}
+        {feature.id === "diagnostics" && <DiagnosticEntry authorized={isAuthorized} user={currentUser?.username}/>}
+        {feature.id === "shortcuts" && <ShortcutGuide platform={platform === "macos"?"macOS":platform === "windows"?"Windows":"Linux"} keepOpenTopics={preferences.keepOpenTopics}/>}
+      </FeatureFrame>}
       {betaModalInfo && (
         <DesktopUpdateModal
           info={betaModalInfo}

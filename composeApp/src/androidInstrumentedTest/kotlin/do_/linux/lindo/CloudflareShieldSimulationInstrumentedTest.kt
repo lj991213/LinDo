@@ -281,7 +281,83 @@ class CloudflareShieldSimulationInstrumentedTest {
         return resRef.get()
     }
 
-    // A non-interactive local layout, including a fixed, centered image grid.
+    // scripts/test-android-session-restart.sh launches separate processes without seeding a login.
+    @Test fun webLoginSurvivesProcessDeath() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("restartStep") ?: return org.junit.Assume.assumeTrue("Use restart test runner", false)
+        org.junit.Assume.assumeTrue("Isolated emulator package only", ctx.packageName.endsWith(".restartlab"))
+        val prefs = KeystorePreferences(ctx)
+        val logins = java.util.concurrent.atomic.AtomicInteger()
+        val identity = """{"id":81,"username":"window_user","name":"Fixture","trust_level":1}"""
+        val valid = """{"current_user":$identity}"""
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            when {
+                req.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    if (req.url.path == "/login") {
+                        logins.incrementAndGet()
+                        htmlResp(200, "OK", """<script>location.replace('/confirmed')</script>""")
+                    } else htmlResp(200, "OK", """<script>document.cookie="_t=fixture_login; Path=/; Secure"</script><script id="data-preloaded" type="application/json">{"currentUser":$identity}</script>""")
+                }
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                req.url.path == "/session/current.json" -> if (phase == "login") jsonResp(200, "OK", valid)
+                    else jsonResp(503, "Unavailable", "{}")
+                req.url.path == "/latest.json" -> jsonResp(200, "OK", """{"users":[],"topic_list":{"topics":[]}}""")
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        if (phase == "signedOut") {
+            launchAndWaitReady()
+            assertFalse(UserApiKeyAuthManager.isAuthorized())
+            assertNull(UserApiKeyAuthManager.currentUser)
+            assertNull(prefs.getString("username", null))
+            assertFalse(prefs.getString("raw_cookies", "").orEmpty().contains("_t=fixture_login"))
+            assertEquals(0, logins.get())
+            composeRule.onNodeWithText("使用 Linuxdo 登录").assertExists()
+            return
+        }
+        if (phase == "remembered") {
+            ctx.getSharedPreferences("lindo_startup", 0).edit().putString("guest_v1", "BROWSE").commit()
+        }
+        if (phase == "missing") {
+            // Simulate a previous version clearing the profile while the matching session survived.
+            prefs.edit().remove("username").commit()
+        }
+        if (phase == "legacy") {
+            // An incompatible non-account preference must never interrupt restoring a valid login.
+            prefs.edit().putString("ui_font_scale_v4", "0.95").commit()
+        }
+        if (phase == "login") {
+            assertTrue("Run in a fresh lab package", !prefs.contains("username"))
+        } else {
+            if (phase != "missing") assertEquals("Lost stored profile before Activity startup", "window_user", prefs.getString("username", null))
+            assertTrue("Missing saved login", prefs.getString("raw_cookies", "")!!.contains("_t=fixture_login"))
+        }
+        launchAndWaitReady()
+        if (phase == "login") {
+            composeRule.waitUntil(8_000L) { composeRule.onAllNodesWithText("使用 Linuxdo 登录").fetchSemanticsNodes().isNotEmpty() }
+            composeRule.onNodeWithText("使用 Linuxdo 登录").performClick()
+            composeRule.waitUntil(15_000L) { UserApiKeyAuthManager.currentUser?.username == "window_user" }
+            assertEquals(1, logins.get())
+        } else {
+            assertEquals("Did not restore active session from disk", "window_user", UserApiKeyAuthManager.currentUser?.username)
+            assertEquals(0, logins.get())
+        }
+        composeRule.waitUntil(12_000L) { composeRule.onAllNodesWithTag("home_top_glass_bar").fetchSemanticsNodes().isNotEmpty() }
+        if (phase != "missing") assertEquals("window_user", prefs.getString("username", null))
+        assertTrue("Active token must survive restart", UserApiKeyAuthManager.hasValidWebSessionCookie())
+        assertTrue("Expected encrypted session to persist", prefs.getString("raw_cookies", "")!!.contains("_t=fixture_login"))
+        assertTrue(composeRule.onAllNodesWithText("使用 Linuxdo 登录").fetchSemanticsNodes().isEmpty())
+        if (phase == "logout") {
+            scenario!!.onActivity { UserApiKeyAuthManager.logout() }
+            composeRule.waitUntil(5_000L) {
+                !UserApiKeyAuthManager.isAuthorized() && !prefs.contains("username") &&
+                    !prefs.getString("raw_cookies", "").orEmpty().contains("_t=fixture_login")
+            }
+        }
+    }
+
     // No third-party challenge or live login is requested by these tests.
     private fun loginPageFixture(delayMs: Long = 0, release: CountDownLatch? = null): java.util.concurrent.atomic.AtomicInteger {
         val loads = java.util.concurrent.atomic.AtomicInteger()

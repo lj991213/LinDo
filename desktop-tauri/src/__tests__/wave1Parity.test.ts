@@ -609,6 +609,7 @@ describe("P0-1: PublicUserCardModal full tabbed profile, safety guards, follow r
       findButtonByText(guestEl, "发私信")!.click();
     });
     expect(onRequestGuestLogin).toHaveBeenCalledTimes(2);
+    expect(onRequestGuestLogin).toHaveBeenLastCalledWith("登录后发送私信", expect.any(String), {kind:"pm",recipient:"alice"});
     expect(onStartPm).not.toHaveBeenCalled();
     unmountActive();
 

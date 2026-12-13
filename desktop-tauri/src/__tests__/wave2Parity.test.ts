@@ -1689,6 +1689,14 @@ describe("Composer Link Picker default tab (引用社区帖子 default + recents
     );
     await flushPromises();
 
+    const share = el.querySelector<HTMLButtonElement>('button[title="插入功能链接"]')!;
+    expect(share).toBeTruthy();
+    act(() => share.click());
+    expect(el.querySelector('input[aria-label="搜索功能"]')).toBeTruthy();
+    act(() => findButtonByText(el, "Beta 版本")!.click());
+    expect(el.querySelector("textarea")!.value).toContain("[LinDo · 我的 → Beta 版本](https://");
+    expect(el.querySelector('input[aria-label="搜索功能"]')).toBeNull();
+
     const pmLinkBtn = el.querySelector<HTMLButtonElement>('button[title="引用社区帖子或插入链接"]')!;
     expect(pmLinkBtn).toBeTruthy();
     await act(async () => {

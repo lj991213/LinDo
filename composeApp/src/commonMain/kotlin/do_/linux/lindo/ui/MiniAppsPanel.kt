@@ -89,6 +89,7 @@ internal fun MiniAppsPanel(owner: String, back: () -> Unit, web: (String) -> Uni
     LaunchedEffect(tab, filter) { list.scrollToItem(0) }
     LinDoFullScreenPage(onBack = back) {
         LinDoPageTopBar("应用广场", back) {
+            CopyFeatureLink(NativeFeature.APPS)
             IconButton(onClick = { adding = true }) {
                 Icon(I.Plus, "通过链接添加", Modifier.size(22.dp), palette.activeChipText)
             }

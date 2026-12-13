@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const { listeners, invokeMock } = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
@@ -401,6 +401,56 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
     );
     expect(feedButtons).toContain("去验证");
     expect(feedButtons).toContain("重试");
+  });
+
+  it.each([true, false])("returns a guest to the requested floor after login only if the same post exists (%s)", async exists => {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    // jsdom does not implement scrolling. Only the targeted floor and editor are asserted here.
+    if (!HTMLElement.prototype.scrollIntoView) {
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {value: vi.fn(), configurable:true});
+      onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype,"scrollIntoView"); });
+    }
+    let authorized = false;
+    const topicId = exists ? 908126 : 908127;
+    const calls: string[] = [];
+    const topic = { id: topicId, title:"登录后回到本楼", posts_count:5 };
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "bootstrap_state") return {platform:"windows",isAuthorized:authorized,state:{currentUser:authorized ? CURRENT_USER : null}};
+      if (cmd === "site_verify") { authorized = true; return true; }
+      if (cmd !== "site_request") return {};
+      calls.push(args.method+" "+args.url);
+      const path = new URL(args.url).pathname;
+      const posts = [1,5].map(floor => ({
+        id: (authorized && !exists && floor===5 ? 300 : 100) + floor, post_number:floor, username:"author",
+        cooked:"<p>测试回复</p>",created_at:"2026-12-04T00:00:00Z",
+      }));
+      const data = path === "/latest.json" ? {topic_list:{topics:[topic]}} :
+        path.startsWith("/t/"+topicId) ? {...topic,post_stream:{stream:posts.map(p=>p.id),posts}} : {};
+      return {status:200,body:JSON.stringify(data)};
+    });
+    const node = mount(React.createElement(App));
+    await flushMicrotasks(6);
+    const button = (text:string) => Array.from(node.querySelectorAll("button")).find(b=>b.textContent?.trim()===text)!;
+    await act(async () => button("先逛逛").click());
+    await flushMicrotasks(6);
+    await act(async () => node.querySelector<HTMLElement>(`[data-topic-id="${topicId}"]`)!.click());
+    await flushMicrotasks(6);
+    const reply = () => node.querySelector<HTMLButtonElement>('button[title="回复 #5 楼"]')!;
+    await act(async () => reply().click());
+    expect(node.textContent).toContain("登录后回复 5 楼");
+    await act(async () => button("继续以游客浏览").click());
+    expect(reply()).toBeTruthy();
+    expect(calls.some(c=>c.includes("track_visit=true"))).toBe(false);
+    await act(async () => reply().click());
+    await act(async () => button("使用 Linuxdo 登录").click());
+    await flushMicrotasks(8);
+    const editor = node.querySelector("textarea");
+    expect(Boolean(editor)).toBe(exists);
+    if (!exists) expect(node.textContent).toContain("暂时无法回复原楼层");
+    await act(async () => listeners.get("lindo://state-updated")?.({payload:null}));
+    await flushMicrotasks(5);
+    expect(node.querySelector("textarea")).toBe(editor);
+    expect(calls.some(c=>/^POST .*\/posts/.test(c))).toBe(false);
   });
 
   it("keeps the open reply, its local slot and pending attachments when retargeting another floor", async () => {

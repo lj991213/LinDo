@@ -160,7 +160,8 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
     val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val clipboard = LocalClipboardManager.current
     var unavailableMailLink by remember { mutableStateOf<String?>(null) }
-    val baseAnnotated = remember(rich, palette, inQuote, onOpenLink, uriHandler, onOpenFootnote) {
+    val featureOpen = LocalFeatureOpen.current
+    val baseAnnotated = remember(rich, palette, inQuote, onOpenLink, uriHandler, onOpenFootnote, featureOpen) {
         buildAnnotatedString {
             for ((index, run) in rich.runs.withIndex()) {
                 val customFgColor = run.colorHex?.let { hex ->
@@ -194,7 +195,7 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
                             run.href.startsWith("mailto:", ignoreCase = true) -> {
                                 runCatching { uriHandler.openUri(run.href) }.onFailure { unavailableMailLink = run.href }
                             }
-                            else -> onOpenLink(run.href)
+                            else -> resolveFeature(run.href)?.let(featureOpen) ?: onOpenLink(run.href)
                         }
                     }))
                 if (run.imageUrl != null) appendInlineContent("emoji-$index", run.text) else append(run.text)

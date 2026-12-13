@@ -324,9 +324,7 @@ internal fun LinDoWelcomeScreen(
                     }
                 }
                 if (onGuestBrowse != null) {
-                    TextButton(onClick = onGuestBrowse, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Text(LinDoAuthCopy.BROWSE_AS_GUEST.text, color = palette.inkSecondary, fontSize = 14.sp)
-                    }
+                    GuestWelcomeChoice(onGuestBrowse)
                     NetworkRoutingSetting()
                 }
             }

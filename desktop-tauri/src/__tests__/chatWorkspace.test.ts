@@ -48,7 +48,7 @@ it("keeps the draft and insertion point across editor modes without fetching on 
     });
     field().setSelectionRange(2, 2);
     await view.click(".chat-plus");
-    expect(document.querySelector(".chat-tools")?.textContent).toContain("附加文件插入日期/时间插入模板富文本格式工具栏");
+    expect(document.querySelector(".chat-tools")?.textContent).toContain("附加文件插入日期/时间插入功能链接插入模板富文本格式工具栏");
     await view.click(".chat-tools input[type=checkbox]");
     expect(document.querySelector(".chat-rich")?.textContent).toBe("你好世界");
     await view.click(".chat-tools input[type=checkbox]");

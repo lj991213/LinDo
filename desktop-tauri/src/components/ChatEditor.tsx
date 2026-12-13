@@ -1,3 +1,5 @@
+import { FeaturePicker } from "./FeatureControls";
+import { pastedFeature } from "../lib/guestAndLinks";
 import { useRef, useState, useLayoutEffect, type RefObject, type KeyboardEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { fetchForumTemplates, uploadMediaToSite } from "../lib/api";
@@ -74,7 +76,7 @@ type EditorProps = {
 
 export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disabled, paused, file, attach,
   uploading, setUploading, panel, setPanel, keyDown }:EditorProps) {
-  const [tool, setTool] = useState<"tools"|"date"|"templates">("tools");
+  const [tool, setTool] = useState<"tools"|"date"|"templates"|"feature">("tools");
   const [rich, setRich] = useState(false);
   const [bar, setBar] = useState(false);
   const [date, setDate] = useState(() => new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0,10));
@@ -204,12 +206,13 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
     {panel && <div className="chat-tools" onKeyDown={e => { if(e.key === "Escape") {e.preventDefault(); setPanel(false);} }}>
       <header>{tool === "tools" ? "聊天工具" :
         <button className="icon" title="返回" onClick={() => setTool("tools")}><I.ArrowLeft size={17}/></button>}
-        {tool === "date" ? "插入日期/时间" : tool === "templates" ? "插入模板" : ""}
+        {tool === "date" ? "插入日期/时间" : tool === "templates" ? "插入模板" : tool === "feature" ? "插入功能链接" : ""}
         <button className="icon" aria-label="关闭聊天工具" onClick={() => setPanel(false)}><I.Close size={16}/></button>
       </header>
       {tool === "tools" ? <>
         <button disabled={paused || uploading || !!file} onClick={() => {setPanel(false); picker.current?.click();}}><I.Paperclip size={17}/>附加文件</button>
         <button onClick={() => setTool("date")}><I.Calendar size={17}/>插入日期/时间</button>
+        <button onClick={()=>setTool("feature")}><I.Link size={17}/>插入功能链接</button>
         <button disabled={paused && !templates} onClick={loadTemplates}><I.FileText size={17}/>插入模板</button>
         <label><input type="checkbox" checked={rich} onChange={e => {
           if (input.current) {
@@ -222,7 +225,9 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
           setRich(e.target.checked);
         }}/>富文本</label>
         <label><input type="checkbox" checked={bar} onChange={e => setBar(e.target.checked)}/>格式工具栏</label>
-      </> : tool === "date" ? <>
+      </> : tool === "feature" ? <FeaturePicker
+          selected={()=>input.current ? draft.slice(input.current.selectionStart,input.current.selectionEnd) : range.current?.toString() ?? ""}
+          select={text=>insert(text)} /> : tool === "date" ? <>
         <label>日期<input type="date" value={date} onChange={e => setDate(e.target.value)}/></label>
         <label>时间<input type="time" value={time} onChange={e => setTime(e.target.value)}/></label>
         <label>时区<input value={zone} onChange={e => setZone(e.target.value)}/></label>
@@ -240,7 +245,24 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
       {rich ? <div role="textbox" aria-label="输入消息" className="chat-rich" contentEditable={!disabled}
         suppressContentEditableWarning ref={box} onInput={e => edit(draftText(e.currentTarget))}
         onKeyDown={keyDown} onDrop={e => e.preventDefault()}
-        onPaste={e => {e.preventDefault(); document.execCommand("insertText",false,e.clipboardData.getData("text/plain"));}}
+        onPaste={e => {
+          e.preventDefault();
+          const raw = e.clipboardData.getData("text/plain");
+          const selection = window.getSelection();
+          const selected = selection?.toString() ?? "";
+          let text = raw;
+          if (selection?.rangeCount && e.currentTarget.contains(selection.anchorNode)) {
+            const range = selection.getRangeAt(0);
+            const before = range.cloneRange();
+            before.selectNodeContents(e.currentTarget);
+            before.setEnd(range.startContainer,range.startOffset);
+            const after = range.cloneRange();
+            after.selectNodeContents(e.currentTarget);
+            after.setStart(range.endContainer,range.endOffset);
+            text = pastedFeature(raw, before.toString(), after.toString(), selected) ?? raw;
+          }
+          document.execCommand("insertText",false,text);
+        }}
         onBlur={() => {
           const selected = window.getSelection();
           if (selected?.rangeCount && box.current?.contains(selected.anchorNode)) {
@@ -248,6 +270,11 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
           }
         }}>{formatted(richSeed.current)}</div> :
         <textarea ref={input} aria-label="输入消息" rows={1} placeholder="输入消息" value={draft} readOnly={disabled}
+          onPaste={e=>{
+            const field=e.currentTarget;
+            const text=pastedFeature(e.clipboardData.getData("text/plain"),draft.slice(0,field.selectionStart),draft.slice(field.selectionEnd),draft.slice(field.selectionStart,field.selectionEnd));
+            if (text) { e.preventDefault(); insert(text); }
+          }}
           onChange={e => edit(e.target.value)} onKeyDown={keyDown}/>}
     </div>
   </>;

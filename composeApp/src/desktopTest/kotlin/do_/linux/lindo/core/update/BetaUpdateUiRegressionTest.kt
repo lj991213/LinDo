@@ -38,6 +38,53 @@ class BetaUpdateUiRegressionTest {
     )
 
     @Test
+    fun featurePickerAndGuestBetaLinkStayLocalUntilExplicitCheck() =
+        runDesktopComposeUiTest(width = 380, height = 800) {
+            val checks = AtomicInteger()
+            val endpoint = AppUpdateManager.betaApiEndpointOverrideForTest
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.createContext("/beta") { ex ->
+                checks.incrementAndGet()
+                ex.sendResponseHeaders(503, -1)
+                ex.close()
+            }
+            server.start()
+            try {
+                AppUpdateManager.betaApiEndpointOverrideForTest = "http://127.0.0.1:${server.address.port}/beta"
+                val target = androidx.compose.runtime.mutableStateOf<NativeFeature?>(null)
+                val inserted = AtomicReference<String>()
+                setContent {
+                    val palette = buildLinDoPalette(true, BrandThemeOption.OFFICIAL_GOLD)
+                    CompositionLocalProvider(LocalPalette provides palette, LocalLinDoAnimations provides false) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            val handler = featureUriHandler { target.value = it }
+                            FeaturePicker("看看这里") { markdown ->
+                                inserted.set(markdown)
+                                handler.openUri(markdown.substringAfter("](").removeSuffix(")"))
+                            }
+                            FeatureOverlay(target.value, LinDoVisualStyle.entries.last(), { fail("Must not change theme") }) {
+                                target.value = null
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+                edt { onNodeWithText("Beta 版本").performClick() }
+                waitForIdle()
+                assertEquals(NativeFeature.BETA.markdown("看看这里"), inserted.get())
+                onNodeWithText("检查 Beta 版本").assertIsDisplayed()
+                edt { onNodeWithText("取消").performClick() }
+                waitForIdle()
+                assertNull(target.value)
+                assertEquals(0, checks.get())
+                assertFalse(AppUpdateManager.betaDialogVisible)
+            } finally {
+                AppUpdateManager.betaApiEndpointOverrideForTest = endpoint
+                server.stop(0)
+            }
+        }
+
+    @Test
     fun betaRowPlacedUnderCheckUpdateShowsWarningDialogAndCancelDoesNothing() =
         runDesktopComposeUiTest(width = 420, height = 900) {
             val prevOverride = AppUpdateManager.betaApiEndpointOverrideForTest
@@ -107,7 +154,7 @@ class BetaUpdateUiRegressionTest {
                 onNodeWithText("不会触发全局更新弹窗提醒", substring = true).assertIsDisplayed()
                 onNodeWithText("直接覆盖升级回正式版", substring = true).assertIsDisplayed()
                 onNodeWithText("取消").assertIsDisplayed()
-                onNodeWithText("确定").assertIsDisplayed()
+                onNodeWithText("检查 Beta 版本").assertIsDisplayed()
 
                 edt { onNodeWithText("取消").performClick() }
                 waitForIdle()
@@ -249,8 +296,12 @@ class BetaUpdateUiRegressionTest {
                     onNodeWithTag("profile_beta_update_row").performClick()
                 }
                 waitForIdle()
-                edt { onNodeWithText("确定").performClick() }
+                edt { onNodeWithText("检查 Beta 版本").performClick() }
 
+                waitUntil(timeoutMillis = 5_000L) { AppUpdateManager.betaDialogVisible }
+                waitForIdle()
+                assertEquals(0, downloads.get(), "Checking alone must never start a download")
+                edt { onNodeWithText("下载更新").performClick() }
                 waitUntil(timeoutMillis = 8_000L) { installedFile.get() != null }
                 waitForIdle()
 
@@ -267,7 +318,7 @@ class BetaUpdateUiRegressionTest {
                 releasesPayload = """[{"tag_name":"v0.0.1-beta.1","draft":false,"prerelease":true,"assets":[{"name":"lindo-0.0.1-beta.1-build1.apk","size":120000,"digest":"sha256:$validDigest","browser_download_url":"$base/beta10.apk"}]}]"""
                 edt { onNodeWithTag("profile_beta_update_row").performClick() }
                 waitForIdle()
-                edt { onNodeWithText("确定").performClick() }
+                edt { onNodeWithText("检查 Beta 版本").performClick() }
                 waitUntil(timeoutMillis = 5_000L) {
                     edt { onAllNodesWithTag("profile_beta_feedback").fetchSemanticsNodes().isNotEmpty() }
                 }
@@ -283,7 +334,7 @@ class BetaUpdateUiRegressionTest {
                 releasesPayload = "[]"
                 edt { onNodeWithTag("profile_beta_update_row").performClick() }
                 waitForIdle()
-                edt { onNodeWithText("确定").performClick() }
+                edt { onNodeWithText("检查 Beta 版本").performClick() }
                 waitUntil(timeoutMillis = 5_000L) {
                     edt { onAllNodesWithText("当前暂无可用的新版 Beta 测试版").fetchSemanticsNodes().isNotEmpty() }
                 }
@@ -295,7 +346,11 @@ class BetaUpdateUiRegressionTest {
                 releasesPayload = """[{"tag_name":"v9.9.9-beta.11","draft":false,"prerelease":true,"assets":[{"name":"lindo-9.9.9-beta.11-build${betaBuild + 1}.apk","size":${bytes.size},"digest":"sha256:$servedDigest","browser_download_url":"$base/beta10.apk"}]}]"""
                 edt { onNodeWithTag("profile_beta_update_row").performClick() }
                 waitForIdle()
-                edt { onNodeWithText("确定").performClick() }
+                edt { onNodeWithText("检查 Beta 版本").performClick() }
+                waitUntil(timeoutMillis = 5_000L) { AppUpdateManager.betaDialogVisible }
+                waitForIdle()
+                assertEquals(1, downloads.get(), "Checking alone must never start a download")
+                edt { onNodeWithText("下载更新").performClick() }
                 waitUntil(timeoutMillis = 8_000L) {
                     edt { onAllNodesWithText("安装包完整性校验不一致", substring = true).fetchSemanticsNodes().isNotEmpty() }
                 }
