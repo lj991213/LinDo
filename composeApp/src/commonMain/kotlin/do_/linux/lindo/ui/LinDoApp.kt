@@ -17892,8 +17892,11 @@ internal fun CommunityMessagesScreen(
                 )
             }
         } else if (subTab == MessagesSubTab.PRIVATE_MESSAGES) {
-            // 私信列表与写私信入口
-            if (isLoading && privateMessages.isEmpty()) {
+            // Freeze the rows and branch conditions before creating the lazy item provider.
+            // A refresh can start between composition and measure while the old list is still mounted.
+            val rows = privateMessages
+            val error = loadError
+            if (isLoading && rows.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(top = messagesTopClearance)) {
                     LinearShimmerTopicSkeletonList()
                 }
@@ -17905,7 +17908,7 @@ internal fun CommunityMessagesScreen(
                         .background(palette.cardSurface),
                     contentPadding = PaddingValues(top = messagesTopClearance + 2.dp, bottom = 128.dp)
                 ) {
-                    if (loadError != null && privateMessages.isEmpty()) {
+                    if (error != null && rows.isEmpty()) {
                         item(key = "pm_error") {
                             Box(
                                 modifier = Modifier
@@ -17915,7 +17918,7 @@ internal fun CommunityMessagesScreen(
                             ) {
                                 LinDoStatePanel(
                                     state = LinDoMascotState.NetworkError,
-                                    detail = loadError!!,
+                                    detail = error,
                                     onRetry = {
                                         manualRecoveryRequested = true
                                         reloadToken++
@@ -17923,7 +17926,7 @@ internal fun CommunityMessagesScreen(
                                 )
                             }
                         }
-                    } else if (privateMessages.isEmpty() && !isLoading) {
+                    } else if (rows.isEmpty()) {
                         item(key = "pm_empty") {
                             Box(
                                 modifier = Modifier
@@ -17934,10 +17937,10 @@ internal fun CommunityMessagesScreen(
                                 LinDoEmptyState(message = LinDoMessagesCopy.EMPTY_PRIVATE_MESSAGES.text, showMascot = true)
                             }
                         }
-                    } else if (privateMessages.isNotEmpty()) {
-                        itemsIndexed(privateMessages, key = { _, m -> m.id }, contentType = { _, _ -> "topic" }) { idx, msg ->
+                    } else {
+                        itemsIndexed(rows, key = { _, m -> m.id }, contentType = { _, _ -> "topic" }) { idx, msg ->
                             PrivateMessageRow(message = msg, owner = username, onOpen = { onSelectMessageTopic(msg) })
-                            if (idx < privateMessages.lastIndex) {
+                            if (idx < rows.lastIndex) {
                                 HorizontalDivider(
                                     modifier = Modifier.padding(horizontal = 14.dp),
                                     thickness = 0.5.dp,
@@ -17949,7 +17952,7 @@ internal fun CommunityMessagesScreen(
                             LinearPulseLoadingFooter(
                                 isLoadingMore = isLoadingMorePm,
                                 hasMore = hasMorePm,
-                                loadedCount = privateMessages.size,
+                                loadedCount = rows.size,
                                 isError = loadMorePmError,
                                 onLoadMore = { loadMorePrivateMessages(isManualRetry = loadMorePmError) }
                             )
@@ -17958,7 +17961,12 @@ internal fun CommunityMessagesScreen(
                 }
             }
         } else {
-            if (isLoading && notifications.isEmpty()) {
+            // Keep the skeleton outside LazyColumn. Its previous provider must not drop
+            // all intervals when the loading flag flips before the next composition.
+            val error = loadError
+            val total = notifications.size
+            val more = hasMoreNotifications
+            if (isLoading && filteredNotifications.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(top = messagesTopClearance)) {
                     LinearShimmerTopicSkeletonList()
                 }
@@ -17970,8 +17978,7 @@ internal fun CommunityMessagesScreen(
                         .background(palette.cardSurface),
                     contentPadding = PaddingValues(top = messagesTopClearance + 2.dp, bottom = 128.dp)
                 ) {
-                    val error = loadError
-                    if (error != null && notifications.isNotEmpty()) {
+                    if (error != null && total > 0) {
                         item(key = "notif_refresh_error") {
                             LinDoLoadFailure(error) {
                                 manualRecoveryRequested = true
@@ -17979,7 +17986,7 @@ internal fun CommunityMessagesScreen(
                             }
                         }
                     }
-                    if (error != null && notifications.isEmpty()) {
+                    if (error != null && total == 0) {
                         item(key = "notif_error") {
                             Box(
                                 modifier = Modifier
@@ -17997,8 +18004,8 @@ internal fun CommunityMessagesScreen(
                                 )
                             }
                         }
-                    } else if (filteredNotifications.isEmpty() && !isLoading) {
-                        if (categoryFilter != NotificationCategoryFilter.ALL && hasMoreNotifications) {
+                    } else if (filteredNotifications.isEmpty()) {
+                        if (categoryFilter != NotificationCategoryFilter.ALL && more) {
                             item(key = "notif_filter_load_more") {
                                 Column(
                                     modifier = Modifier
@@ -18038,7 +18045,7 @@ internal fun CommunityMessagesScreen(
                                 }
                             }
                         }
-                    } else if (filteredNotifications.isNotEmpty()) {
+                    } else {
                         itemsIndexed(filteredNotifications, key = { _, item -> item.id }, contentType = { _, _ -> "notification" }) { _, item ->
                             val actor = item.actorUsername
                             LinDoNotificationRow(
@@ -18090,7 +18097,7 @@ internal fun CommunityMessagesScreen(
                             )
                         }
                         item(key = "notifications_end_footer") {
-                            if (categoryFilter != NotificationCategoryFilter.ALL && hasMoreNotifications && filteredNotifications.size < 10) {
+                            if (categoryFilter != NotificationCategoryFilter.ALL && more && filteredNotifications.size < 10) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -18117,8 +18124,8 @@ internal fun CommunityMessagesScreen(
                             } else {
                                 LinearPulseLoadingFooter(
                                     isLoadingMore = isLoadingMoreNotifications,
-                                    hasMore = hasMoreNotifications,
-                                    loadedCount = notifications.size,
+                                    hasMore = more,
+                                    loadedCount = total,
                                     isError = loadMoreNotifError,
                                     onLoadMore = { loadMoreNotifications(isManualRetry = loadMoreNotifError) }
                                 )

@@ -1,11 +1,9 @@
 import { DiagnosticTimeRange } from "./DiagnosticTimeRange";
 import React from "react";
 import {
-  buildDiagReport,
   type DiagnosticHours,
   DESKTOP_APP_VERSION,
   exportDiagLogToFile,
-  fetchDiagRuntimeSnapshot,
   getEffectiveDesktopAppVersion,
   recordErrorBoundaryCrash,
   redactDiagText,
@@ -77,21 +75,6 @@ export class AppErrorBoundary extends React.Component<
         exportStatus: savedPath ? `已导出诊断日志：${savedPath}` : "已导出诊断日志",
       });
     } catch {
-      try {
-        const version = getEffectiveDesktopAppVersion(DESKTOP_APP_VERSION);
-        const snapshot = await fetchDiagRuntimeSnapshot();
-        const report = buildDiagReport(version, false, "ALL", snapshot, undefined, this.state.hours);
-        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(report);
-          this.setState({
-            exportBusy: false,
-            exportStatus: "导出文件失败，已将所选时间范围的诊断报告复制到剪贴板",
-          });
-          return;
-        }
-      } catch {
-        // ignore clipboard failure
-      }
       this.setState({
         exportBusy: false,
         exportStatus: "导出失败，请重新加载后在「设置 → 诊断日志」中导出",

@@ -145,7 +145,7 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
       activeContainer.querySelector('[data-testid="app-error-boundary-status"]')?.textContent
     ).toContain("/Downloads/lindo-diag.log");
 
-    // When file export fails, AppErrorBoundary copies the selected time-range report to clipboard
+    // A failed file save must not write potentially large reports to the system clipboard.
     const writeText = vi.fn(async () => {});
     Object.assign(navigator, { clipboard: { writeText } });
     onExportDiag.mockRejectedValueOnce(new Error("fs error"));
@@ -163,11 +163,11 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
     await act(async () => {
       activeContainer!.querySelector<HTMLButtonElement>('[data-testid="crash-export-confirm"]')!.click();
     });
-    expect(writeText).toHaveBeenCalledTimes(1);
-    expect((writeText.mock.calls[0] as unknown[])[0]).toContain("Time range   : last 1h");
+    expect(onExportDiag).toHaveBeenLastCalledWith(1);
+    expect(writeText).not.toHaveBeenCalled();
     expect(
       activeContainer.querySelector('[data-testid="app-error-boundary-status"]')?.textContent
-    ).toContain("复制到剪贴板");
+    ).toContain("导出失败");
 
     consoleErrSpy.mockRestore();
   });

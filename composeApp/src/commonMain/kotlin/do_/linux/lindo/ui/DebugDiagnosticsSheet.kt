@@ -22,10 +22,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -282,7 +280,7 @@ private fun ConfirmLogExport(
     canSend: Boolean, dismiss: () -> Unit, confirm: (Boolean, DiagnosticTimeRange) -> Unit
 ) {
     val palette = LocalPalette.current
-    var send by remember(canSend) { mutableStateOf(false) }
+    var send by remember(canSend) { mutableStateOf(canSend) }
     var range by remember { mutableStateOf(DiagnosticTimeRange.ALL) }
     SettingsConfirmation(
         title = "导出日志？",
@@ -323,7 +321,6 @@ internal fun DebugDiagnosticsSheet(
     onDismiss: () -> Unit
 ) {
     val palette = LocalPalette.current
-    val clipboard = LocalClipboardManager.current
     val logVer = LinDoDiagnosticLogger.logVersion
     var selectedTab by remember { mutableStateOf(DiagnosticFilterTab.ALL) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
@@ -355,13 +352,6 @@ internal fun DebugDiagnosticsSheet(
                     val name = LinDoDiagnosticLogger.defaultExportFileName()
                     val result = saveDiagnosticFile(name, report)
                     if (result == null) {
-                        if (!share) {
-                            runCatching { clipboard.setText(AnnotatedString(report)) }
-                                .onSuccess {
-                                    if (sheetActive) statusBanner = LinDoMessagesCopy.EXPORT_FALLBACK_CLIPBOARD.text
-                                    return@launch
-                                }
-                        }
                         if (sheetActive) statusBanner = if (share) "导出失败，未发送" else "导出失败"
                         return@launch
                     }

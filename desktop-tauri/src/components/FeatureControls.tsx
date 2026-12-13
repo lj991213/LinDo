@@ -165,7 +165,7 @@ export function DiagnosticExportButton({authorized, user, onChat, notify, label,
   return <>
     <button type="button" className={className} disabled={busy} onClick={() => {
       setHours(0);
-      setShare(false);
+      setShare(canSend);
       setShow(true);
     }}><I.Download size={16}/>{label}</button>
     {show && <FeatureFrame title="导出日志？" compact close={close}>

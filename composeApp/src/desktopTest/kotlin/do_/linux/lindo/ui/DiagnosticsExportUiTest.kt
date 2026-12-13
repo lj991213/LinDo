@@ -116,7 +116,7 @@ class DiagnosticsExportUiTest {
             waitUntil(timeoutMillis = 3000L) { "older-session" in report && "older-step" in report }
         }
 
-    @Test fun shareDefaultsToOffAndOnlySendsAfterOptInConfirmationAndSuccessfulSave() = runDesktopComposeUiTest(width = 390, height = 780) {
+    @Test fun shareIsPreselectedButOnlySentAfterConfirmationAndSuccessfulSave() = runDesktopComposeUiTest(width = 390, height = 780) {
         val auth = UserApiKeyAuthManager
         val fixture = do_.linux.lindo.Issue9SafetyTest()
         val previous = PlatformMediaPicker.webViewBinaryUploadExecutor
@@ -166,8 +166,8 @@ class DiagnosticsExportUiTest {
             }
             fun open() {
                 onNodeWithTag("debug_export_logs_btn").performClick()
-                onNodeWithText("导出并发给 @jedilus").assertIsOff()
-                onNodeWithText("导出").assertIsDisplayed()
+                onNodeWithText("导出并发给 @jedilus").assertIsOn()
+                onNodeWithText("导出并发送").assertIsDisplayed()
                 onNodeWithText("全部分类 · 已脱敏").assertDoesNotExist()
                 onNodeWithText("获得附件链接", substring = true).assertDoesNotExist()
             }
@@ -177,9 +177,6 @@ class DiagnosticsExportUiTest {
             onNodeWithText("取消").performClick()
             assertTrue(steps.isEmpty())
             open()
-            onNodeWithText("导出并发给 @jedilus").performClick()
-            onNodeWithText("导出并发给 @jedilus").assertIsOn()
-            onNodeWithText("导出并发送").assertIsDisplayed()
             onNodeWithTag("diagnostic_export_confirm").performClick()
             waitForIdle()
             assertEquals(listOf("save"), steps.toList())
@@ -187,12 +184,13 @@ class DiagnosticsExportUiTest {
             lite.value = true
             open()
             captureVerificationScreenshot("diagnostics-send-lightweight")
+            onNodeWithText("导出并发给 @jedilus").performClick()
+            onNodeWithText("导出并发给 @jedilus").assertIsOff()
+            onNodeWithText("导出").assertIsDisplayed()
             onNodeWithTag("diagnostic_export_confirm").performClick()
             waitForIdle()
             assertEquals(listOf("save", "save"), steps.toList())
             open()
-            onNodeWithText("导出并发给 @jedilus").performClick()
-            onNodeWithText("导出并发给 @jedilus").assertIsOn()
             onNodeWithTag("diagnostic_export_confirm").performClick()
             waitUntil(timeoutMillis = 6000L) { community.channel != null }
             assertEquals(listOf("save", "save", "save", "dm", "upload", "send"), steps.toList())

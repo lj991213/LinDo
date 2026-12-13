@@ -41,11 +41,11 @@ beforeEach(() => {
 });
 afterEach(() => act(() => root.unmount()));
 
-it("defaults sharing to off, honours opt-in and hides sharing for guests and self", async () => {
+it("preselects sharing, honours opt-out and hides sharing for guests and self", async () => {
   render();
   invoke.mockClear(); // clearDiagEntries also clears the native startup ring
   await click("导出日志");
-  expect(checkbox()?.checked).toBe(false);
+  expect(checkbox()?.checked).toBe(true);
   expect(document.body.textContent).not.toContain("全部分类");
   expect(document.body.textContent).not.toContain("获得附件链接");
   // Clicking inside the compact card body/padding must never dismiss the dialog
@@ -56,6 +56,8 @@ it("defaults sharing to off, honours opt-in and hides sharing for guests and sel
   await click("取消");
   expect(invoke).not.toHaveBeenCalled();
   await click("导出日志");
+  expect(checkbox()?.checked).toBe(true);
+  act(() => checkbox()!.click());
   expect(checkbox()?.checked).toBe(false);
   await click("导出");
   expect(args("export_diagnostic_log")).toHaveLength(1);
@@ -67,12 +69,10 @@ it("defaults sharing to off, honours opt-in and hides sharing for guests and sel
   }
   expect(args("site_request")).toHaveLength(0);
 });
-it("saves once, shares only the same redacted file when opted in and opens the verified chat", async () => {
+it("saves once, shares only the same redacted file on explicit confirmation and opens the verified chat", async () => {
   render();
   await click("导出日志");
   expect(document.body.textContent).toContain("导出并发给 @jedilus");
-  expect(checkbox()?.checked).toBe(false);
-  act(() => checkbox()!.click());
   expect(checkbox()?.checked).toBe(true);
   await click("导出并发送");
   const report = args("export_diagnostic_log")[0].content;
@@ -98,7 +98,6 @@ it.each([
 ])("does not upload to unverified chats or retry challenges and reports accurate status %#", async (response, expectedNotice) => {
   render();
   await click("导出日志");
-  act(() => checkbox()!.click());
   invoke.mockResolvedValueOnce({sessionGeneration:19}).mockResolvedValueOnce("file.log").mockResolvedValueOnce(response);
   await click("导出并发送");
   expect(args("site_request")).toHaveLength(1);
@@ -111,7 +110,6 @@ it.each([
 it("distinguishes account switch, missing snapshot and unconfirmed message delivery", async () => {
   render();
   await click("导出日志");
-  act(() => checkbox()!.click());
   invoke.mockResolvedValueOnce({}).mockResolvedValueOnce("file.log");
   await click("导出并发送");
   expect(document.body.textContent).toContain("已导出，未发送");
@@ -119,7 +117,6 @@ it("distinguishes account switch, missing snapshot and unconfirmed message deliv
   expect(document.body.textContent).not.toContain("请查看聊天");
 
   await click("导出日志");
-  act(() => checkbox()!.click());
   invoke.mockResolvedValueOnce({sessionGeneration:19}).mockResolvedValueOnce("file.log")
     .mockRejectedValueOnce("账号已切换，发送已取消");
   await click("导出并发送");
@@ -127,7 +124,6 @@ it("distinguishes account switch, missing snapshot and unconfirmed message deliv
   expect(document.body.textContent).not.toContain("请查看聊天");
 
   await click("导出日志");
-  act(() => checkbox()!.click());
   invoke.mockResolvedValueOnce({sessionGeneration:19}).mockResolvedValueOnce("file.log")
     .mockResolvedValueOnce(ok({channel:chat}))
     .mockResolvedValueOnce(ok({id:17, url:"https://linux.do/uploads/default/x.txt"}))
@@ -139,7 +135,6 @@ it("distinguishes account switch, missing snapshot and unconfirmed message deliv
 it("never starts chat after a failed save", async () => {
   render();
   await click("导出日志");
-  act(() => checkbox()!.click());
   invoke.mockResolvedValueOnce({sessionGeneration:19}).mockRejectedValueOnce(new Error("disk full"));
   await click("导出并发送");
   expect(args("site_request")).toHaveLength(0);
@@ -149,7 +144,6 @@ it("never starts chat after a failed save", async () => {
 it("never retries a challenged write, even on a double click", async () => {
   render();
   await click("导出日志");
-  act(() => checkbox()!.click());
   invoke.mockResolvedValueOnce({sessionGeneration:19}).mockResolvedValueOnce("file.log")
     .mockResolvedValueOnce(ok({channel:chat})).mockResolvedValueOnce(ok({id:17, url:"https://linux.do/uploads/default/x.txt"}))
     .mockResolvedValueOnce({status:429, isChallenge:true, body:"Just a moment..."});
@@ -177,7 +171,6 @@ it("applies the same rolling range to saved and shared events, native startup, r
     clock.mockReturnValue(end);
     render();
     await click("导出日志");
-    act(() => checkbox()!.click());
     const select = () => document.querySelector<HTMLSelectElement>('select[aria-label="时间范围"]')!;
     expect([...select().options].map(o => o.text)).toEqual(["全部时间", "近 1 小时", "近 6 小时", "近 24 小时", "近 7 天", "近 30 天"]);
     expect(select().value).toBe("0");
