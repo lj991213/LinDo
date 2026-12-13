@@ -219,17 +219,16 @@ function formatHttpDiagDetail(
   return lines.join("\n");
 }
 
-export async function testForumConnection(): Promise<string> {
+export async function testForumConnection() {
   const response = await siteRequest("https://linux.do/about.json", "GET", undefined, {
     "Cache-Control": "no-cache",
     "X-LinDo-Connection-Probe": "1",
   });
-  if (response.diag?.localCooldown) {
-    return "请求暂缓，请在冷却结束后再试";
-  }
-  if (!response.status) return "站点连接未完成，请检查当前网络";
-  const challenge = response.isChallenge ? " · 当前请求需要验证" : "";
-  return `站点已响应 · HTTP ${response.status}${challenge}`;
+  return {
+    status: response.status,
+    challenge: !!response.isChallenge,
+    deferred: !!response.diag?.localCooldown,
+  };
 }
 
 type ExpectedSession = { username: string; generation: number };

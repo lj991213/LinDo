@@ -669,6 +669,7 @@ export interface ComposerLaunchRequest {
   replyToAvatarTemplate?: string;
   replyToAnimatedAvatar?: string | null;
   replyToSnippet?: string;
+  replyToThumbnail?: string;
   initialCategoryId?: number;
   initialTitle?: string;
   initialRaw?: string;

@@ -72,6 +72,7 @@ import do_.linux.lindo.ui.components.LocalOpenInAppWebUrl
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.core.render.postPreviewText
+import do_.linux.lindo.core.render.inlineReplyPreview
 import do_.linux.lindo.core.site.LinuxDoEmojiCatalog
 import do_.linux.lindo.core.site.LinuxDoEmojiItem
 import do_.linux.lindo.ui.components.LinDoIcons
@@ -970,7 +971,7 @@ private fun PostInlineChildReplyRow(
     onReplyFloor: (PostItemModel) -> Unit
 ) {
     val palette = LocalPalette.current
-    val childCleanText = remember(child.cookedHtml) { postPreviewText(child.cookedHtml) }
+    val preview = remember(child.cookedHtml) { inlineReplyPreview(child.cookedHtml) }
     val childIsOp = child.isTopicOwner || child.username.equals(opUsername, ignoreCase = true)
     val childTime = child.postTimeLabel()
     val childFloorMeta = remember(child.postNumber, childTime) {
@@ -1052,10 +1053,10 @@ private fun PostInlineChildReplyRow(
                 floorMeta = childFloorMeta,
                 exactTime = childTime != child.createdAtText
             )
-            if (childCleanText.isNotBlank()) {
+            if (preview.text.isNotBlank()) {
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = childCleanText,
+                    text = preview.text,
                     fontSize = 13.8.sp,
                     lineHeight = 20.5.sp,
                     color = palette.inkPrimary.copy(alpha = 0.88f),
@@ -1063,6 +1064,7 @@ private fun PostInlineChildReplyRow(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (preview.media.isNotEmpty()) InlineReplyMedia(preview, child.id)
             PostInlineChildReplyActions(
                 child = child,
                 childLiked = childLiked,

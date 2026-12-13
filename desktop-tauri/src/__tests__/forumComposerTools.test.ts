@@ -140,3 +140,11 @@ it("labels quotes, details, and code in the editor preview without interpreting 
   expect(doc.querySelector("pre code")?.textContent).toBe("[details]literal[/details]");
   expect([...doc.querySelectorAll("summary")].some(el => el.textContent?.includes("AI 生成"))).toBe(true);
 });
+
+it("renders a reply thumbnail without copying the media placeholder into the editor", async () => {
+  await render({ action: "REPLY", topicId: 42, replyToPostNumber: 3, replyToSnippet: "[图片]",
+    replyToThumbnail: "https://cdn3.ldstatic.com/optimized/thumb.jpeg", initialRaw: "待发送" });
+  expect(host.querySelector('img[alt="原楼缩略图"]')).toBeTruthy();
+  expect(host.textContent).not.toContain("[图片]");
+  expect(host.querySelector("textarea")?.value).toBe("待发送");
+});

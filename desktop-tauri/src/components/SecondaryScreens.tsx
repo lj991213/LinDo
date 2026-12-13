@@ -2333,6 +2333,7 @@ export const MessagesView: React.FC<{
   const msgScrollRef = useRef<HTMLDivElement | null>(null);
   const pmTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pmPreviewRef = useRef<HTMLDivElement | null>(null);
+  const pmImageInputRef = useRef<HTMLInputElement | null>(null);
   const pmFileInputRef = useRef<HTMLInputElement | null>(null);
   const pmBodyRef = useRef(pmBody);
   pmBodyRef.current = pmBody;
@@ -2408,7 +2409,7 @@ export const MessagesView: React.FC<{
             pmBodyRef.current = next;
             return next;
           });
-          setPmFeedback(err?.message || "图片上传失败，请重试");
+          setPmFeedback(err?.message || "上传失败，请重试");
         } finally {
           if (file.localPreviewUrl) {
             try {
@@ -2420,6 +2421,26 @@ export const MessagesView: React.FC<{
         }
       }
     } finally {
+      setPmUploading(false);
+    }
+  };
+
+  const pickPmFiles = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (!files.length || pmUploading || pmSending) return;
+    if (input === pmImageInputRef.current && files.some(f => !isImageMimeOrName(f.type, f.name))) {
+      setPmFeedback("非图片文件请使用「上传附件」");
+      return;
+    }
+    setPmPreviewMode(false);
+    setPmUploading(true);
+    try {
+      const prepared = await Promise.all(files.map((file, idx) => fileToPreparedUpload(file, idx)));
+      await uploadPmFiles(prepared);
+    } catch {
+      setPmFeedback("无法读取文件，请重新选择");
       setPmUploading(false);
     }
   };
@@ -3117,43 +3138,32 @@ export const MessagesView: React.FC<{
               </div>
 
               {/* PM Markdown 工具栏 + 表情选择 + 编辑/预览切换 (`P1-7`) */}
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <div className="flex flex-wrap items-center gap-0.5">
-                  <button
-                    type="button"
-                    title="粗体"
-                    onClick={() => {
-                      setPmPreviewMode(false);
-                      wrapPmSelection("**", "**", "粗体文字");
-                    }}
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
-                    style={{ color: "var(--ink-secondary)" }}
-                  >
-                    <LinDoIcons.Bold size={14} />
+              <div className="flex min-w-0 flex-col">
+                <div role="group" aria-label="插入内容" className="lindo-composer-tools no-scrollbar">
+                  <input ref={pmImageInputRef} aria-label="选择图片文件" type="file" className="hidden"
+                    accept="image/*,.heic,.heif" multiple onChange={pickPmFiles} />
+                  <input ref={pmFileInputRef} aria-label="选择附件文件" type="file" className="hidden"
+                    multiple onChange={pickPmFiles} />
+                  <button type="button" title="上传图片" aria-label="上传图片" disabled={pmSending || pmUploading}
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-full"
+                    style={{ color: "var(--ink-secondary)" }} onClick={() => pmImageInputRef.current?.click()}>
+                    <LinDoIcons.Image size={17} />
+                  </button>
+                  <button type="button" title="上传附件" aria-label="上传附件" disabled={pmSending || pmUploading}
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-full"
+                    style={{ color: "var(--ink-secondary)" }} onClick={() => pmFileInputRef.current?.click()}>
+                    <LinDoIcons.FileUpload size={17} />
                   </button>
                   <button
                     type="button"
-                    title="斜体"
-                    onClick={() => {
-                      setPmPreviewMode(false);
-                      wrapPmSelection("*", "*", "斜体文字");
+                    title="插入表情"
+                    onClick={() => setPmEmojiOpen((v) => !v)}
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
+                    style={{
+                      color: pmEmojiOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
                     }}
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
-                    style={{ color: "var(--ink-secondary)" }}
                   >
-                    <LinDoIcons.Italic size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    title="代码"
-                    onClick={() => {
-                      setPmPreviewMode(false);
-                      wrapPmSelection("`", "`", "代码");
-                    }}
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
-                    style={{ color: "var(--ink-secondary)" }}
-                  >
-                    <LinDoIcons.Code size={14} />
+                    <LinDoIcons.Smile size={17} />
                   </button>
                   <button
                     type="button"
@@ -3168,13 +3178,13 @@ export const MessagesView: React.FC<{
                         setPmLinkOpen(true);
                       }
                     }}
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
                     style={{ color: pmLinkOpen && pmLinkMode !== "FEATURE" ? "var(--brand-gold)" : "var(--ink-secondary)" }}
                   >
-                    <LinDoIcons.Link size={14} />
+                    <LinDoIcons.Link size={17} />
                   </button>
                   <button type="button" title="插入功能链接" aria-label="插入功能链接"
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
                     style={{color:pmLinkOpen && pmLinkMode==="FEATURE"?"var(--brand-gold)":"var(--ink-secondary)"}}
                     onClick={() => {
                       setPmPreviewMode(false);
@@ -3182,7 +3192,33 @@ export const MessagesView: React.FC<{
                       setPmLinkOpen(!pmLinkOpen || pmLinkMode !== "FEATURE");
                       setPmLinkMode("FEATURE");
                     }}>
-                    <LinDoIcons.AppsGrid size={15}/>
+                    <LinDoIcons.AppsGrid size={17}/>
+                  </button>
+                </div>
+                <div role="group" aria-label="设置格式" className="lindo-composer-tools no-scrollbar">
+                  <button
+                    type="button"
+                    title="粗体"
+                    onClick={() => {
+                      setPmPreviewMode(false);
+                      wrapPmSelection("**", "**", "粗体文字");
+                    }}
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    <LinDoIcons.Bold size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    title="斜体"
+                    onClick={() => {
+                      setPmPreviewMode(false);
+                      wrapPmSelection("*", "*", "斜体文字");
+                    }}
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    <LinDoIcons.Italic size={17} />
                   </button>
                   <button
                     type="button"
@@ -3191,53 +3227,54 @@ export const MessagesView: React.FC<{
                       setPmPreviewMode(false);
                       wrapPmSelection("\n> ", "", "引用内容");
                     }}
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
                     style={{ color: "var(--ink-secondary)" }}
                   >
-                    <LinDoIcons.Quote size={14} />
+                    <LinDoIcons.Quote size={17} />
                   </button>
                   <button
                     type="button"
-                    title="插入表情"
-                    onClick={() => setPmEmojiOpen((v) => !v)}
-                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-md"
-                    style={{
-                      color: pmEmojiOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
+                    title="代码"
+                    onClick={() => {
+                      setPmPreviewMode(false);
+                      wrapPmSelection("`", "`", "代码");
                     }}
+                    className="lindo-interactive flex h-9 w-9 items-center justify-center rounded-md"
+                    style={{ color: "var(--ink-secondary)" }}
                   >
-                    <LinDoIcons.Smile size={14} />
+                    <LinDoIcons.Code size={17} />
                   </button>
-                </div>
 
-                <div
-                  className="flex items-center rounded-md p-0.5 text-[11.5px]"
-                  style={{
-                    backgroundColor: "var(--subtle-surface)",
-                    border: "0.5px solid var(--hairline)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setPmPreviewMode(false)}
-                    className="rounded px-2 py-0.5 font-medium cursor-pointer"
+                  <div
+                    className="flex shrink-0 items-center rounded-md p-0.5 text-[11.5px]"
                     style={{
-                      backgroundColor: !pmPreviewMode ? "var(--card-surface)" : "transparent",
-                      color: !pmPreviewMode ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                      backgroundColor: "var(--subtle-surface)",
+                      border: "0.5px solid var(--hairline)",
                     }}
                   >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPmPreviewMode(true)}
-                    className="rounded px-2 py-0.5 font-medium cursor-pointer"
-                    style={{
-                      backgroundColor: pmPreviewMode ? "var(--card-surface)" : "transparent",
-                      color: pmPreviewMode ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                    }}
-                  >
-                    预览
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setPmPreviewMode(false)}
+                      className="rounded px-2 py-0.5 font-medium cursor-pointer"
+                      style={{
+                        backgroundColor: !pmPreviewMode ? "var(--card-surface)" : "transparent",
+                        color: !pmPreviewMode ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                      }}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPmPreviewMode(true)}
+                      className="rounded px-2 py-0.5 font-medium cursor-pointer"
+                      style={{
+                        backgroundColor: pmPreviewMode ? "var(--card-surface)" : "transparent",
+                        color: pmPreviewMode ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                      }}
+                    >
+                      预览
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -3505,22 +3542,6 @@ export const MessagesView: React.FC<{
                     }}
                   />
                 )}
-                <input
-                  ref={pmFileInputRef}
-                  type="file"
-                  accept="image/*,*/*"
-                  multiple
-                  className="hidden"
-                  onChange={async (e) => {
-                    const list = e.target.files ? Array.from(e.target.files) : [];
-                    e.target.value = "";
-                    if (list.length === 0) return;
-                    const prepared = await Promise.all(
-                      list.map((f, idx) => fileToPreparedUpload(f, idx))
-                    );
-                    void uploadPmFiles(prepared);
-                  }}
-                />
               </div>
 
               {pmFeedback && (
@@ -3568,20 +3589,9 @@ export const MessagesView: React.FC<{
                   <LinDoIcons.Send size={15} />
                   <span>{pmSending ? "发送中..." : "发送私信"}</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={pmUploading}
-                  title="上传图片或附件"
-                  onClick={() => pmFileInputRef.current?.click()}
-                  className="lindo-interactive inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium"
-                  style={{
-                    color: pmUploading ? "var(--brand-gold)" : "var(--ink-secondary)",
-                    border: "0.5px solid var(--hairline)",
-                  }}
-                >
-                  <LinDoIcons.Image size={14.5} />
-                  <span>{pmUploading ? "上传中..." : "图片"}</span>
-                </button>
+                {pmUploading && <span role="status" className="text-[12.5px]" style={{ color: "var(--brand-gold)" }}>
+                  上传中…
+                </span>}
               </div>
             </div>
           ) : loading ? (
@@ -5482,7 +5492,7 @@ export const ProfileSettingsView: React.FC<{
                 />
                 <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--ink-tertiary)" }}>
                   {normalizeThemeStyle(preferences.themeStyle) === "lightweight"
-                    ? "轻量主题：直角纯平、零动效、统一单色按钮，并自动隐藏全部零度娘元素"
+                    ? "保留主题色，关闭装饰动效并隐藏零度娘"
                     : "标准主题（默认）：保留完整毛玻璃质感、品牌主题色与社区视觉特效"}
                 </p>
               </div>
@@ -5491,19 +5501,12 @@ export const ProfileSettingsView: React.FC<{
             <ExpandableSetting
               icon={<LinDoIcons.Palette size={19} />}
               title="主题色"
-              value={
-                normalizeThemeStyle(preferences.themeStyle) === "lightweight"
-                  ? "中性墨色（轻量）"
-                  : currentThemeSpec.label
-              }
+              value={currentThemeSpec.label}
               valueVisual={
                 <span
                   className="h-[18px] w-[18px] rounded-full"
                   style={{
-                    backgroundColor:
-                      normalizeThemeStyle(preferences.themeStyle) === "lightweight"
-                        ? "var(--ink-primary)"
-                        : currentThemeSpec.swatchColor,
+                    backgroundColor: currentThemeSpec.swatchColor,
                     border: "0.5px solid var(--hairline)",
                   }}
                 />
@@ -5519,11 +5522,6 @@ export const ProfileSettingsView: React.FC<{
                     onUpdatePreferences({ ...preferences, themeOption: nextKey })
                   }
                 />
-                {normalizeThemeStyle(preferences.themeStyle) === "lightweight" && (
-                  <p className="text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
-                    轻量主题下自动收敛为中性墨色；切回标准主题后立即恢复所选主题色
-                  </p>
-                )}
               </div>
             </ExpandableSetting>
           </div>
@@ -8432,14 +8430,16 @@ const ExpandableSetting: React.FC<{
   icon: React.ReactNode;
   title: string;
   value: string;
+  extra?: React.ReactNode;
   valueVisual?: React.ReactNode;
   expanded: boolean;
   hideDivider?: boolean;
   fullWidth?: boolean;
   onToggle: () => void;
   children: React.ReactNode;
-}> = ({ icon, title, value, valueVisual, expanded, hideDivider, fullWidth, onToggle, children }) => (
-  <div>
+}> = ({ icon, title, value, valueVisual, extra, expanded, hideDivider, fullWidth, onToggle, children }) => (
+  <div className="relative">
+    {extra && <div className="absolute right-11 top-0 z-10 flex h-12 items-center">{extra}</div>}
     <button
       type="button"
       aria-expanded={expanded}
@@ -8484,74 +8484,100 @@ export function NetworkRoutingSetting({ mode, onSelect, initiallyOpen = false }:
   mode: UserPreferences["echRoutingMode"];
   onSelect: (mode: "smart_auto" | "system_default") => void;
 }) {
+  const { enableAnimations } = useUiVisualMode();
   const [expanded, setExpanded] = useState(initiallyOpen);
   const [status, setStatus] = useState<EchDesktopSnapshot>();
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<{ mode: string; text: string }>();
+  const [action, setAction] = useState<"idle" | "testing" | "ok" | "verify" | "limited" | "failed" | "confirm" | "clearing" | "cleared" | "clearFailed">("idle");
+  const generation = useRef(0);
+  const busy = useRef(false);
+  const [pending, setPending] = useState(false);
+  const selected = mode === "system_default" ? mode : "smart_auto";
+  useLayoutEffect(() => {
+    generation.current++;
+    setAction("idle");
+    return () => { generation.current++; };
+  }, [selected, expanded]);
+  useEffect(() => {
+    if (action === "idle" || action === "testing" || action === "clearing") return;
+    const timer = window.setTimeout(() => setAction("idle"), action === "confirm" ? 6000 : 3200);
+    return () => window.clearTimeout(timer);
+  }, [action]);
   useEffect(() => {
     if (!expanded) return;
     let active = true;
+    let updated = false;
     const unlisten = listen<EchDesktopSnapshot>("lindo://ech-updated", ({ payload }) => {
+      updated = true;
       if (active) setStatus(payload);
     }).catch(() => undefined);
-    void getEchStatus().then((next) => { if (active) setStatus(next); }).catch(() => {});
+    void getEchStatus().then((next) => { if (active && !updated) setStatus(next); }).catch(() => {});
     return () => {
       active = false;
       void unlisten.then((remove) => remove?.());
     };
   }, [expanded]);
-  const selected = mode === "system_default" ? mode : "smart_auto";
-  async function probeSelectedRoute() {
-    setProbing(true);
+  async function runAction(clear: boolean) {
+    if (busy.current || (!clear && status?.mode !== selected)) return;
+    const request = ++generation.current;
+    busy.current = true;
+    setPending(true);
+    setAction(clear ? "clearing" : "testing");
     try {
-      setProbeResult({ mode: selected, text: await testForumConnection() });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error || "");
-      setProbeResult({ mode: selected, text: message || "站点连接未完成，请检查当前网络" });
+      if (clear) {
+        await clearNetworkMemory();
+        if (generation.current === request) setAction("cleared");
+      } else {
+        const result = await testForumConnection();
+        if (generation.current !== request) return;
+        setAction(result.challenge ? "verify" : result.deferred || result.status === 429 ? "limited" :
+          result.status >= 200 && result.status < 300 ? "ok" : "failed");
+      }
+    } catch {
+      if (generation.current === request) setAction(clear ? "clearFailed" : "failed");
     } finally {
-      setProbing(false);
+      busy.current = false;
+      setPending(false);
     }
   }
   const options = [
     { key: "smart_auto", label: "智能推荐" },
     { key: "system_default", label: "跟随系统网络" },
   ] as const satisfies ReadonlyArray<{ key: EchRoutingModePref; label: string }>;
+  const labels = { idle:"测试连接", testing:"测试中", ok:"连接正常", verify:"需要验证", limited:"请求受限",
+    failed:"未能连接", confirm:"取消", clearing:"清除中", cleared:"已清除记忆", clearFailed:"清除失败" };
+  const success = action === "ok" || action === "cleared";
+  const failure = action === "failed" || action === "clearFailed";
+  const confirm = action === "confirm";
+  const working = action === "testing" || action === "clearing";
+  const Icon = success ? LinDoIcons.Check : confirm ? LinDoIcons.Close
+    : failure || action === "verify" || action === "limited" ? LinDoIcons.AlertTriangle : LinDoIcons.WifiSpeed;
   return (
     <ExpandableSetting
-      icon={<LinDoIcons.Globe size={19} />}
-      title="网络设置"
+      icon={<LinDoIcons.Globe size={19} />} title="网络设置"
       value={options.find(({ key }) => key === selected)?.label ?? ""}
-      expanded={expanded}
-      onToggle={() => setExpanded((open) => !open)}
+      expanded={expanded} onToggle={() => setExpanded(open => !open)}
+      extra={!initiallyOpen && expanded && <CopyFeature id="network"/>}
     >
-      {!initiallyOpen && <div className="flex justify-end"><CopyFeature id="network"/></div>}
-      <SettingsSegmentedChoices options={[...options]} selected={selected} onSelect={onSelect} />
-      {status?.statusSubtitle && (
-        <p role="status" className="mt-2 text-[13px]" style={{ color: "var(--ink-secondary)" }}>
-          {status.statusSubtitle}
-        </p>
-      )}
-      <button type="button" onClick={() => void probeSelectedRoute()}
-        disabled={probing || status?.mode !== selected}
-        className="lindo-interactive mt-2 min-h-8 rounded-lg px-2 text-[13px] disabled:opacity-50">
-        {probing ? "正在测试连接…" : "测试连接"}
-      </button>
-      <p className="mt-2 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-        智能模式仅在本机记住最近 24 小时的网络判定，最多 16 条。当前检测结果优先。
-      </p>
-      <button type="button" disabled={probing}
-        className="lindo-interactive min-h-8 text-[13px]"
-        onClick={async () => {
-          try {
-            await clearNetworkMemory();
-            setProbeResult({ mode: selected, text: "已清除网络记忆，保留当前模式" });
-          } catch {
-            setProbeResult({ mode: selected, text: "网络记忆清除失败，请重试" });
-          }
-        }}>清除网络记忆</button>
-      {probeResult?.mode === selected && (
-        <p role="status" className="mt-1 text-[13px]" style={{ color: "var(--ink-secondary)" }}>{probeResult.text}</p>
-      )}
+      <div className="lindo-route-controls">
+        <SettingsSegmentedChoices options={[...options]} selected={selected} onSelect={key => { if (selected !== key) onSelect(key); }} />
+        <div className="mt-2 flex gap-2">
+          <button type="button" onClick={() => confirm ? setAction("idle") : void runAction(false)}
+            disabled={!confirm && (pending || status?.mode !== selected)}
+            className="lindo-interactive lindo-route-test flex-1"
+            style={{background: success ? "var(--solved-bg)" : "var(--subtle-surface)",
+              color: success ? "var(--solved-fg)" : failure ? "var(--error-fg)" : confirm ? "var(--ink-secondary)" : "var(--accent)"}}>
+            <span key={action} aria-hidden="true" className={!enableAnimations ? "inline-flex" : working ? "lindo-route-spin" : "lindo-route-icon"}>
+              {(!working || !enableAnimations) && <Icon size={16}/>}
+            </span>
+            <span aria-live="polite">{labels[action]}</span>
+          </button>
+          <button type="button" disabled={pending} title="清除网络记忆" aria-label={confirm ? "确认清除网络记忆" : "清除网络记忆"}
+            className="lindo-interactive lindo-route-clear" onClick={() => confirm ? void runAction(true) : setAction("confirm")}
+            style={{color: confirm ? "var(--error-fg)" : "var(--ink-secondary)"}}>
+            <LinDoIcons.Trash size={16}/>{confirm && "清除记忆"}
+          </button>
+        </div>
+      </div>
     </ExpandableSetting>
   );
 }

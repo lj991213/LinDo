@@ -228,22 +228,9 @@ export function applyPaletteToDocument(
       root.style.setProperty("--ink-tertiary", "#7D8492");
       root.style.setProperty("--hairline", "#23262E");
       root.style.setProperty("--hairline-soft", "#1C1F26");
-      root.style.setProperty("--accent", "#ECEEF2");
-      root.style.setProperty("--brand-gold", "#ECEEF2");
-      root.style.setProperty("--logo-do", "#9CA3AF");
-      root.style.setProperty("--tab-indicator", "#ECEEF2");
-      root.style.setProperty("--active-chip-bg", "#22252C");
-      root.style.setProperty("--active-chip-text", "#ECEEF2");
-      root.style.setProperty("--publish-btn-bg", "#ECEEF2");
       root.style.setProperty("--publish-btn-fg", "#111214");
       root.style.setProperty("--hover-overlay", "rgba(236, 238, 242, 0.05)");
       root.style.setProperty("--press-overlay", "rgba(236, 238, 242, 0.085)");
-      root.style.setProperty("--solved-fg", "#D1D5DB");
-      root.style.setProperty("--solved-bg", "rgba(236, 238, 242, 0.08)");
-      root.style.setProperty("--solved-rail", "rgba(236, 238, 242, 0.36)");
-      root.style.setProperty("--error-fg", "#D4D7DD");
-      root.style.setProperty("--error-bg", "rgba(236, 238, 242, 0.06)");
-      root.style.setProperty("--error-border", "rgba(236, 238, 242, 0.28)");
     } else {
       root.style.setProperty("--canvas", "#FFFFFF");
       root.style.setProperty("--grouped-canvas", "#FFFFFF");
@@ -261,23 +248,22 @@ export function applyPaletteToDocument(
       root.style.setProperty("--ink-tertiary", "#687080");
       root.style.setProperty("--hairline", "#E9ECF0");
       root.style.setProperty("--hairline-soft", "#F0F2F5");
-      root.style.setProperty("--accent", "#111827");
-      root.style.setProperty("--brand-gold", "#111827");
-      root.style.setProperty("--logo-do", "#525866");
-      root.style.setProperty("--tab-indicator", "#111827");
-      root.style.setProperty("--active-chip-bg", "#EEF0F4");
-      root.style.setProperty("--active-chip-text", "#111827");
-      root.style.setProperty("--publish-btn-bg", "#111827");
       root.style.setProperty("--publish-btn-fg", "#FFFFFF");
       root.style.setProperty("--hover-overlay", "rgba(17, 24, 39, 0.04)");
       root.style.setProperty("--press-overlay", "rgba(17, 24, 39, 0.07)");
-      root.style.setProperty("--solved-fg", "#374151");
-      root.style.setProperty("--solved-bg", "rgba(17, 24, 39, 0.06)");
-      root.style.setProperty("--solved-rail", "rgba(17, 24, 39, 0.32)");
-      root.style.setProperty("--error-fg", "#374151");
-      root.style.setProperty("--error-bg", "rgba(17, 24, 39, 0.05)");
-      root.style.setProperty("--error-border", "rgba(17, 24, 39, 0.28)");
     }
+    const accent = isDark ? opt.darkChipText : opt.lightChipText;
+    for (const name of ["accent", "brand-gold", "tab-indicator", "active-chip-text", "publish-btn-bg"]) {
+      root.style.setProperty("--" + name, accent);
+    }
+    root.style.setProperty("--logo-do", opt.swatchColor);
+    root.style.setProperty("--active-chip-bg", `color-mix(in srgb, ${accent} ${isDark ? 13 : 8}%, var(--canvas))`);
+    root.style.setProperty("--solved-fg", isDark ? "#77DAB1" : "#166343");
+    root.style.setProperty("--solved-bg", isDark ? "#15352D" : "#E6F5ED");
+    root.style.setProperty("--solved-rail", "color-mix(in srgb, var(--solved-fg) 52%, transparent)");
+    root.style.setProperty("--error-fg", isDark ? "#FF9090" : "#B33838");
+    root.style.setProperty("--error-bg", "color-mix(in srgb, var(--error-fg) 9%, var(--canvas))");
+    root.style.setProperty("--error-border", "color-mix(in srgb, var(--error-fg) 30%, transparent)");
     return;
   }
 

@@ -525,6 +525,13 @@ describe("Draft sync reconciliation & 3/4-screen bottom sheet composer", () => {
 
     // Attachment button sits directly adjacent to Image button
     expect(imgBtn.nextElementSibling).toBe(attBtn);
+    const insert = el.querySelector('[role="group"][aria-label="插入内容"]');
+    const format = el.querySelector('[role="group"][aria-label="设置格式"]');
+    expect(insert?.contains(attBtn)).toBe(true);
+    expect(insert?.contains(linkBtn)).toBe(true);
+    expect(format?.querySelector('button[title^="粗体"]')).toBeTruthy();
+    expect(format?.querySelector('button[title="引用块"]')).toBeTruthy();
+    expect(format?.querySelector('button[aria-label="更多创作工具"]')).toBeTruthy();
 
     // Image, Attachment (FileUpload), and Link icons must have strictly distinct SVG paths
     const imgSvg = imgBtn.querySelector("path")?.getAttribute("d");

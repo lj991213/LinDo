@@ -268,6 +268,8 @@ import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.badge.UniversalBadgeEngine
 import do_.linux.lindo.core.render.postPreviewText
+import do_.linux.lindo.core.render.InlineReplyPreview
+import do_.linux.lindo.core.render.inlineReplyPreview
 import do_.linux.lindo.core.render.postQuoteMarkup
 import do_.linux.lindo.core.render.DiscourseAstParser
 import do_.linux.lindo.core.render.PostBlockNode
@@ -469,16 +471,16 @@ internal fun buildLinDoPalette(
                 inkSecondary = Color(0xFF525866),
                 inkTertiary = Color(0xFF687080),
                 hairline = Color(0xFFE9ECF0),
-                accent = Color(0xFF111827),
-                brandGold = Color(0xFF111827),
-                logoDoColor = Color(0xFF525866),
-                tabIndicatorColor = Color(0xFF111827),
-                activeChipBg = Color(0xFFEEF0F4),
-                activeChipText = Color(0xFF111827),
-                publishBtnBg = Color(0xFF111827),
+                accent = option.lightChipText,
+                brandGold = option.lightChipText,
+                logoDoColor = option.swatchColor,
+                tabIndicatorColor = option.lightChipText,
+                activeChipBg = androidx.compose.ui.graphics.lerp(Color.White, option.lightChipText, 0.08f),
+                activeChipText = option.lightChipText,
+                publishBtnBg = option.lightChipText,
                 publishBtnContent = Color(0xFFFFFFFF),
-                successContainer = Color(0xFFF3F4F6),
-                onSuccessContainer = Color(0xFF111827),
+                successContainer = Color(0xFFE6F5ED),
+                onSuccessContainer = Color(0xFF166343),
                 visualStyle = LinDoVisualStyle.LIGHTWEIGHT
             )
         } else {
@@ -499,16 +501,16 @@ internal fun buildLinDoPalette(
                 inkSecondary = Color(0xFF949BA8),
                 inkTertiary = Color(0xFF7D8492),
                 hairline = Color(0xFF23262E),
-                accent = Color(0xFFECEEF2),
-                brandGold = Color(0xFFECEEF2),
-                logoDoColor = Color(0xFF9CA3AF),
-                tabIndicatorColor = Color(0xFFECEEF2),
-                activeChipBg = Color(0xFF22252C),
-                activeChipText = Color(0xFFECEEF2),
-                publishBtnBg = Color(0xFFECEEF2),
+                accent = option.darkChipText,
+                brandGold = option.darkChipText,
+                logoDoColor = option.swatchColor,
+                tabIndicatorColor = option.darkChipText,
+                activeChipBg = androidx.compose.ui.graphics.lerp(Color(0xFF111214), option.darkChipText, 0.13f),
+                activeChipText = option.darkChipText,
+                publishBtnBg = option.darkChipText,
                 publishBtnContent = Color(0xFF111214),
-                successContainer = Color(0xFF1A1D22),
-                onSuccessContainer = Color(0xFFECEEF2),
+                successContainer = Color(0xFF15352D),
+                onSuccessContainer = Color(0xFF77DAB1),
                 visualStyle = LinDoVisualStyle.LIGHTWEIGHT
             )
         }
@@ -1570,7 +1572,7 @@ internal fun LinDoCategoryLabel(
             imageVector = categoryIcon,
             contentDescription = null,
             modifier = Modifier.size(iconSize),
-            tint = if (palette.isLightweight) palette.inkTertiary else officialColor
+            tint = officialColor
         )
         if (isRestricted) {
             Icon(
@@ -1618,7 +1620,7 @@ internal fun LinDoTopicTagBadge(
                 imageVector = tagVisual.first,
                 contentDescription = null,
                 modifier = Modifier.size(11.dp),
-                tint = if (palette.isLightweight) palette.inkTertiary else tagVisual.second
+                tint = tagVisual.second
             )
         } else {
             Icon(
@@ -13999,9 +14001,8 @@ internal fun CommunityTopicReaderPane(
             }
         }
         val effectiveTopicTitle = detail?.title ?: summary.title
-        val replyPreviewSnippet = remember(targetPost, targetFloorNum, effectiveTopicTitle, summary.excerpt) {
-            val postBodyText = targetPost?.let { postPreviewText(it.cookedHtml) }.orEmpty()
-            postBodyText.ifBlank { if (targetFloorNum == null) effectiveTopicTitle else "" }
+        val replyPreview = remember(targetPost?.cookedHtml, targetFloorNum) {
+            if (targetFloorNum == null) null else targetPost?.cookedHtml?.let(::inlineReplyPreview)
         }
         val summaryHasRealOp = op.username.isNotBlank() && (op.username != "linuxdo" || op.avatarTemplate.isNotBlank())
         val replyAvatarUrl = if (targetFloorNum != null && targetFloorNum > 1) {
@@ -14042,7 +14043,7 @@ internal fun CommunityTopicReaderPane(
             replyToDisplayName = replyDisplayName,
             replyToAvatarUrl = replyAvatarUrl,
             replyToAnimatedAvatar = replyAnimatedAvatar,
-            replyToContentSnippet = replyPreviewSnippet,
+            replyToPreview = replyPreview,
             initialRaw = if (replyCloudDraft != null) "" else replyInitialQuote,
             initialDraft = replyCloudDraft,
             exitInterceptor = composerExitInterceptor,
@@ -16512,17 +16513,8 @@ internal fun CommunityPostContent(
                 ?: fetchedParentPost?.displayName?.takeIf { it.isNotBlank() }
                 ?: effectiveParentUsername
             val effectiveParentAvatar = targetReplyAvatarTemplate.ifBlank { fetchedParentPost?.avatarTemplate.orEmpty() }
-            val repliedSnippet = remember(effectiveParentHtml) {
-                effectiveParentHtml?.let(::postPreviewText)?.take(200).orEmpty()
-            }
-            val parentThumbnailUrl = remember(effectiveParentHtml) {
-                effectiveParentHtml?.let { html ->
-                    Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                        .find(html)?.groupValues?.getOrNull(1)
-                        ?.takeIf { !it.contains("/images/emoji/") && !it.contains("user_avatar") }
-                        ?.let { LinuxDoSiteRules.resolveUrl(it) }
-                }
-            }
+            val reference = remember(effectiveParentHtml) { effectiveParentHtml?.let(::inlineReplyPreview) }
+            val repliedSnippet = reference?.referenceText.orEmpty().take(200)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -16588,17 +16580,7 @@ internal fun CommunityPostContent(
                             )
                         }
                     }
-                    if (!parentThumbnailUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = parentThumbnailUrl,
-                            contentDescription = "原楼缩略图",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.subtleSurface)
-                        )
-                    }
+                    reference?.media?.firstOrNull()?.let { ReplyPreviewMark(it) }
                     Icon(LinDoIcons.ChevronRight, null, Modifier.size(13.dp), tint = palette.inkTertiary)
                 }
             }
@@ -18708,7 +18690,7 @@ internal fun CommunityProfileScreen(
                             )
                             Text(
                                 text = if (themeStyle == LinDoVisualStyle.LIGHTWEIGHT) {
-                                    "轻量主题：直角纯平、零动效、统一单色按钮，并自动隐藏全部零度娘元素"
+                                    "保留主题色，关闭装饰动效并隐藏零度娘"
                                 } else {
                                     "标准主题（默认）：保留毛玻璃质感、品牌主题色与完整社区视觉特效"
                                 },
@@ -18721,30 +18703,10 @@ internal fun CommunityProfileScreen(
                     ExpandableSetting(
                         LinDoIcons.Palette,
                         LinDoMessagesCopy.ROW_THEME_COLOR.text,
-                        if (themeStyle == LinDoVisualStyle.LIGHTWEIGHT) "中性墨色（轻量）" else themeOption.label,
-                        valueVisual = {
-                            if (themeStyle == LinDoVisualStyle.LIGHTWEIGHT) {
-                                Box(
-                                    Modifier.size(18.dp)
-                                        .background(palette.inkPrimary, RectangleShape)
-                                        .border(0.5.dp, palette.hairline, RectangleShape)
-                                )
-                            } else {
-                                SettingsThemeSwatch(themeOption)
-                            }
-                        }
+                        themeOption.label,
+                        valueVisual = { SettingsThemeSwatch(themeOption) }
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SettingsThemeChoices(themeOption, onSelectThemeOption)
-                            if (themeStyle == LinDoVisualStyle.LIGHTWEIGHT) {
-                                Text(
-                                    text = "轻量主题下自动收敛为中性墨色；切回标准主题后恢复所选主题色",
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp,
-                                    color = palette.inkTertiary
-                                )
-                            }
-                        }
+                        SettingsThemeChoices(themeOption, onSelectThemeOption)
                     }
                     if (onOpenAppIcon != null) {
                         val icon = LocalLinDoAppIcon.current ?: LinDoAppIcon.Classic
@@ -20160,7 +20122,7 @@ private fun TopicReplyComposerSheet(
     replyToDisplayName: String? = null,
     replyToAvatarUrl: String? = null,
     replyToAnimatedAvatar: String? = null,
-    replyToContentSnippet: String? = null,
+    replyToPreview: InlineReplyPreview? = null,
     initialRaw: String = "",
     initialDraft: CloudDraftItem? = null,
     exitInterceptor: ComposerExitInterceptor? = null,
@@ -20178,7 +20140,7 @@ private fun TopicReplyComposerSheet(
         replyToDisplayName = replyToDisplayName,
         replyToAvatarUrl = replyToAvatarUrl,
         replyToAnimatedAvatar = replyToAnimatedAvatar,
-        replyToContentSnippet = replyToContentSnippet,
+        replyToPreview = replyToPreview,
         initialRaw = initialRaw,
         initialDraft = initialDraft,
         exitInterceptor = exitInterceptor,
@@ -20624,7 +20586,7 @@ internal fun LinDoMarkdownWorkbench(
     }
 
     fun pickMedia(mimeFilter: String) {
-        if (!currentEnabled) return
+        if (!currentEnabled || activeUploadCount > 0) return
         val multiPicker = if (mimeFilter.startsWith("image")) PlatformRichMediaBridge.pickMultipleMedia else null
         if (multiPicker != null) {
             multiPicker(mimeFilter) { pickedList ->
@@ -20649,128 +20611,44 @@ internal fun LinDoMarkdownWorkbench(
     @Composable
     fun renderToolbarRow() {
         if (activeViewMode == WorkbenchViewMode.SOURCE) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("composer_toolbar_dock")
-                    .heightIn(min = if (dockAtBottom) 50.dp else 46.dp)
-                    .background(if (dockAtBottom) palette.cardSurface else Color.Transparent)
-                    .padding(horizontal = if (dockAtBottom) 6.dp else if (fillAvailableHeight) 8.dp else 0.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    WorkbenchDockIconButton(LinDoIcons.Image, LinDoComposerCopy.TOOLBAR_IMAGE.text, isUploadingMedia, enabled && !isUploadingMedia, compact = dockAtBottom) {
-                        pickMedia("image/*")
+            WorkbenchToolbar(
+                dockAtBottom = dockAtBottom,
+                enabled = enabled,
+                uploading = isUploadingMedia,
+                activePanel = activeSubPanel,
+                canUndo = canUndo,
+                canRedo = canRedo,
+                onPickImage = { pickMedia("image/*") },
+                onPickAttachment = { pickMedia("*/*") },
+                onOpenPanel = { openDrawerPanel(it) },
+                onUndo = {
+                    if (undoStack.isNotEmpty()) {
+                        val previous = undoStack.removeLast()
+                        redoStack.addLast(tfvState.value)
+                        syncHistoryFlags()
+                        updateTfv(previous, false)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Smile, LinDoComposerCopy.TOOLBAR_EMOJI.text, activeSubPanel == WorkbenchSubPanel.EMOJI, enabled, compact = dockAtBottom) {
-                        openDrawerPanel(WorkbenchSubPanel.EMOJI)
+                },
+                onRedo = {
+                    if (redoStack.isNotEmpty()) {
+                        val next = redoStack.removeLast()
+                        undoStack.addLast(tfvState.value)
+                        syncHistoryFlags()
+                        updateTfv(next, false)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.AtSign, LinDoComposerCopy.TOOLBAR_MENTION.text, activeSubPanel == WorkbenchSubPanel.MENTION, enabled, compact = dockAtBottom) {
-                        openDrawerPanel(WorkbenchSubPanel.MENTION)
-                    }
-                    WorkbenchDockIconButton(LinDoIcons.Link, LinDoComposerCopy.TOOLBAR_LINK.text, activeSubPanel == WorkbenchSubPanel.LINK, enabled, compact = dockAtBottom) {
-                        openDrawerPanel(WorkbenchSubPanel.LINK)
-                    }
-                    WorkbenchDockIconButton(LinDoIcons.Bold, LinDoComposerCopy.TOOLBAR_BOLD.text, false, enabled, compact = dockAtBottom) {
-                        wrapSelection("**", "**")
-                    }
-                    WorkbenchDockIconButton(LinDoIcons.Code, LinDoComposerCopy.TOOLBAR_CODE_BLOCK.text, activeSubPanel == WorkbenchSubPanel.CODE_LANG, enabled, compact = dockAtBottom) {
-                        openDrawerPanel(WorkbenchSubPanel.CODE_LANG)
-                    }
-                    WorkbenchDockIconButton(LinDoIcons.Undo, LinDoComposerCopy.TOOLBAR_UNDO.text, enabled = enabled && canUndo, compact = dockAtBottom) {
-                        if (undoStack.isNotEmpty()) {
-                            val previous = undoStack.removeLast()
-                            redoStack.addLast(tfvState.value)
-                            syncHistoryFlags()
-                            updateTfv(previous, false)
-                        }
-                    }
-                    WorkbenchDockIconButton(LinDoIcons.Redo, LinDoComposerCopy.TOOLBAR_REDO.text, enabled = enabled && canRedo, compact = dockAtBottom) {
-                        if (redoStack.isNotEmpty()) {
-                            val next = redoStack.removeLast()
-                            undoStack.addLast(tfvState.value)
-                            syncHistoryFlags()
-                            updateTfv(next, false)
-                        }
-                    }
-                }
-                if (!dockAtBottom && visibleHint != null) {
-                    Text(
-                        visibleHint,
-                        fontSize = 11.5.sp,
-                        fontWeight = if (validationError) FontWeight.Medium else FontWeight.Normal,
-                        color = if (validationError) MaterialTheme.colorScheme.error else palette.inkSecondary,
-                        maxLines = 1,
-                        modifier = Modifier.widthIn(max = 128.dp).padding(end = 6.dp)
-                    )
-                }
-                val moreToolsActive = activeSubPanel != WorkbenchSubPanel.NONE &&
-                    activeSubPanel != WorkbenchSubPanel.EMOJI &&
-                    activeSubPanel != WorkbenchSubPanel.MENTION &&
-                    activeSubPanel != WorkbenchSubPanel.LINK
-                val moreToolsFg = when {
-                    !enabled -> palette.inkTertiary.copy(alpha = 0.4f)
-                    moreToolsActive -> palette.brandGold
-                    else -> palette.inkSecondary
-                }
-                if (dockAtBottom) {
-                    WorkbenchDockIconButton(
-                        icon = LinDoIcons.AppsGrid,
-                        label = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
-                        active = moreToolsActive,
-                        enabled = enabled,
-                        compact = true
-                    ) {
-                        openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 2.dp)
-                            .height(42.dp)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .clickable(enabled = enabled) {
-                                openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
-                            }
-                            .padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.AppsGrid,
-                            contentDescription = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
-                            modifier = Modifier.size(16.dp),
-                            tint = moreToolsFg
-                        )
-                        Text(
-                            text = LinDoComposerCopy.TOOLBAR_TOOLS_SHORT.text,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = moreToolsFg,
-                            maxLines = 1
-                        )
-                    }
-                }
-                if (bottomDockTrailingActions != null) {
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 4.dp)
-                            .width(0.6.dp)
-                            .height(20.dp)
-                            .background(palette.hairline)
-                    )
-                    bottomDockTrailingActions()
-                } else if (externalViewMode == null) {
-                    WorkbenchDockIconButton(LinDoIcons.Eye, LinDoCommonCopy.PREVIEW.text, enabled = enabled, compact = dockAtBottom) {
-                        keyboardBeforePreview = imeVisible
-                        internalViewMode = WorkbenchViewMode.PREVIEW
-                        keyboard?.hide()
-                    }
-                }
-            }
+                },
+                onBold = { wrapSelection("**", "**") },
+                onItalic = { wrapSelection("*", "*") },
+                onQuote = { toggleLinePrefix("> ") },
+                onList = { toggleLinePrefix("- ") },
+                onPreview = if (externalViewMode == null) ({
+                    keyboardBeforePreview = imeVisible
+                    internalViewMode = WorkbenchViewMode.PREVIEW
+                    keyboard?.hide()
+                    Unit
+                }) else null,
+                trailingActions = bottomDockTrailingActions
+            )
         } else if (previewBottomDockBar != null) {
             previewBottomDockBar()
         } else if (externalViewMode == null) {
@@ -20778,8 +20656,9 @@ internal fun LinDoMarkdownWorkbench(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.End
             ) {
-                WorkbenchDockIconButton(LinDoIcons.Edit, LinDoCommonCopy.CONTINUE_EDIT.text) {
-                    internalViewMode = WorkbenchViewMode.SOURCE
+                IconButton(onClick = { internalViewMode = WorkbenchViewMode.SOURCE }) {
+                    Icon(LinDoIcons.Edit, LinDoCommonCopy.CONTINUE_EDIT.text,
+                        modifier = Modifier.size(18.dp), tint = palette.inkSecondary)
                 }
             }
         }
@@ -20787,8 +20666,8 @@ internal fun LinDoMarkdownWorkbench(
 
     @Composable
     fun renderAuxiliaryBars() {
-        // 校验 / 字数提示条（底部 Dock 模式时置于底栏上方，避免窄屏截断或挤占工具按钮）
-        if (dockAtBottom && activeViewMode == WorkbenchViewMode.SOURCE && visibleHint != null) {
+        // 提示独占一行，避免窄屏私信和底栏工具被挤出屏幕。
+        if (activeViewMode == WorkbenchViewMode.SOURCE && visibleHint != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -21184,37 +21063,6 @@ internal fun LinDoMarkdownWorkbench(
                 uploadStatusText = if (changed) LinDoComposerCopy.PANGU_OPTIMIZED.text else LinDoComposerCopy.PANGU_ALREADY_CLEAN.text
             },
             onDismiss = { closeTools() }
-        )
-    }
-}
-
-@Composable
-private fun WorkbenchDockIconButton(
-    icon: ImageVector,
-    label: String,
-    active: Boolean = false,
-    enabled: Boolean = true,
-    compact: Boolean = false,
-    onClick: () -> Unit
-) {
-    val palette = LocalPalette.current
-    val fg = when {
-        !enabled -> palette.inkTertiary.copy(alpha = 0.4f)
-        active -> palette.brandGold
-        else -> palette.inkSecondary
-    }
-    Box(
-        modifier = Modifier
-            .then(if (compact) Modifier.width(38.dp).height(40.dp) else Modifier.size(42.dp))
-            .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            modifier = Modifier.size(17.5.dp),
-            tint = fg
         )
     }
 }

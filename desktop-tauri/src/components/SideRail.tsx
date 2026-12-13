@@ -212,7 +212,7 @@ export const SideRail: React.FC<SideRailProps> = ({
                 role="img"
                 aria-label="有未读聊天"
                 className={`absolute -top-1 ${badgeText ? "-left-1" : "-right-1"} h-2 w-2 rounded-full ${lightweight ? "" : "bg-red-500"}`}
-                style={lightweight ? { backgroundColor: "var(--ink-primary)" } : undefined}
+                style={lightweight ? { backgroundColor: "var(--error-fg)" } : undefined}
               />
             )}
             {badgeText ? (

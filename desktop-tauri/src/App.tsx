@@ -96,7 +96,7 @@ import {
   resolveAccountManagementTarget,
   resolveRestrictedCategorySelection,
 } from "./lib/guestLoginFlow";
-import { isCompactForumPanelUrl, parseInternalTopicLink } from "./lib/cooked";
+import { extractPostReplyPreview, isCompactForumPanelUrl, parseInternalTopicLink } from "./lib/cooked";
 import { applyTopicFilterResult } from "./lib/topicTransition";
 import {
   type InlineReplyJumpTarget,
@@ -1018,6 +1018,8 @@ export const App: React.FC = () => {
         ...req,
         topicTitle:
           req.topicTitle || matchDetail?.title || matchSummary?.title || req.initialTitle,
+        replyToThumbnail: req.replyToThumbnail || (req.action === "REPLY" && req.replyToPostNumber && target && !req.replyQuote
+          ? extractPostReplyPreview(target.id, target.cookedHtml).firstImageUrl ?? undefined : undefined),
         replyToUsername: req.replyToUsername || fallbackUsername || undefined,
         replyToDisplayName: req.replyToDisplayName || fallbackDisplayName || undefined,
         replyToAvatarTemplate: req.replyToAvatarTemplate || fallbackAvatar || undefined,
@@ -1044,6 +1046,7 @@ export const App: React.FC = () => {
         replyToAvatarTemplate: enriched.replyToAvatarTemplate,
         replyToAnimatedAvatar: enriched.replyToAnimatedAvatar,
         replyToSnippet: enriched.replyToSnippet,
+        replyToThumbnail: enriched.replyToThumbnail,
       });
       return;
     }

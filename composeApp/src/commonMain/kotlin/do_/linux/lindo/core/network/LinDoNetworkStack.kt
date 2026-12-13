@@ -4116,7 +4116,9 @@ object LinuxDoRepository {
     internal fun localRateLimitResponse(): Pair<Int, String> =
         429 to """{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}"""
 
-    internal suspend fun testForumConnection(): String {
+    internal data class ForumProbeResult(val status: Int, val challenge: Boolean = false, val deferred: Boolean = false)
+
+    internal suspend fun testForumConnection(): ForumProbeResult {
         val response = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
             AccountSessionGate.read {
                 executeHttpUncoalesced(
@@ -4126,12 +4128,10 @@ object LinuxDoRepository {
                     connectionProbe = true
                 )
             }
-        } ?: return "站点连接未完成，请检查当前网络"
+        } ?: return ForumProbeResult(0)
         val (status, body) = response
-        if (status <= 0) return "站点连接未完成，请检查当前网络"
-        if (status == 429 && body.contains("\"localCooldown\":true")) return "请求暂缓，请在冷却结束后再试"
-        val challenge = if (looksLikeCloudflareChallenge(body)) " · 当前请求需要验证" else ""
-        return "站点已响应 · HTTP $status$challenge"
+        val deferred = status == 429 && body.contains("\"localCooldown\":true")
+        return ForumProbeResult(status, status > 0 && !deferred && looksLikeCloudflareChallenge(body), deferred)
     }
 
     /**

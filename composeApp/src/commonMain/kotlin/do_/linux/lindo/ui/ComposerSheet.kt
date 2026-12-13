@@ -1,5 +1,7 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.render.InlineReplyPreview
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -210,7 +212,7 @@ private data class ComposerSheetLaunchConfig(
     val replyToDisplayName: String?,
     val replyToAvatarUrl: String?,
     val replyToAnimatedAvatar: String?,
-    val replyToContentSnippet: String?,
+    val replyToPreview: InlineReplyPreview?,
     val post: PostItemModel?,
     val accountUsername: String?,
     val initialRaw: String,
@@ -639,7 +641,7 @@ internal fun ComposerSheet(
     replyToDisplayName: String? = null,
     replyToAvatarUrl: String? = null,
     replyToAnimatedAvatar: String? = null,
-    replyToContentSnippet: String? = null,
+    replyToPreview: InlineReplyPreview? = null,
     post: PostItemModel? = null,
     accountUsername: String? = null,
     initialRaw: String = "",
@@ -662,7 +664,7 @@ internal fun ComposerSheet(
         replyToDisplayName = replyToDisplayName,
         replyToAvatarUrl = replyToAvatarUrl,
         replyToAnimatedAvatar = replyToAnimatedAvatar,
-        replyToContentSnippet = replyToContentSnippet,
+        replyToPreview = replyToPreview,
         post = post,
         accountUsername = accountUsername,
         initialRaw = initialRaw,
@@ -1417,7 +1419,8 @@ private fun ComposerReplyContextCard(state: ComposerSheetState) {
     }
     val name = config.replyToDisplayName?.takeIf { sameFloor && it.isNotBlank() }
         ?: state.draftMeta.replyToUsername?.takeIf { it.isNotBlank() }
-    val snippet = if (floor == null) config.topicTitle else config.replyToContentSnippet.takeIf { sameFloor }.orEmpty()
+    val preview = config.replyToPreview.takeIf { floor != null && sameFloor }
+    val snippet = if (floor == null) config.topicTitle else preview?.referenceText.orEmpty()
     if (floor != null || snippet.isNotBlank()) {
         Box(
             modifier = Modifier
@@ -1482,6 +1485,7 @@ private fun ComposerReplyContextCard(state: ComposerSheetState) {
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        preview?.media?.firstOrNull()?.let { ReplyPreviewMark(it) }
                         if (snippet.isNotBlank()) {
                             Icon(
                                 imageVector = if (state.replyContextExpanded) LinDoIcons.ChevronUp else LinDoIcons.ChevronDown,
@@ -1915,8 +1919,8 @@ private fun ComposerWorkbenchSection(
             bottomDockTrailingActions = {
                 Box(
                     modifier = Modifier
-                        .width(38.dp)
-                        .height(40.dp)
+                        .weight(1f)
+                        .height(44.dp)
                         .then(if (!state.busy) Modifier.pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand) else Modifier)
                         .clickable(enabled = !state.busy) {
                             state.keyboardBeforePreview = imeVisible
@@ -1932,15 +1936,16 @@ private fun ComposerWorkbenchSection(
                         modifier = Modifier.size(18.5.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
-                ComposerSubmitPillButton(
-                    action = config.action,
-                    actionLabel = actionLabel,
-                    canClickSubmit = canClickSubmit,
-                    submitting = state.submitting,
-                    prominent = false,
-                    onClick = onSubmitClick
-                )
+                Box(Modifier.weight(2f), contentAlignment = Alignment.Center) {
+                    ComposerSubmitPillButton(
+                        action = config.action,
+                        actionLabel = actionLabel,
+                        canClickSubmit = canClickSubmit,
+                        submitting = state.submitting,
+                        prominent = false,
+                        onClick = onSubmitClick
+                    )
+                }
             },
             previewBottomDockBar = {
                 Row(

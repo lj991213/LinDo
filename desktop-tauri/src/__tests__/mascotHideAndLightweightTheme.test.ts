@@ -4,7 +4,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { applyPaletteToDocument, resolveAvatarUrl } from "../lib/palette";
+import { applyPaletteToDocument, BRAND_THEMES, resolveAvatarUrl } from "../lib/palette";
 import {
   normalizeThemeStyle,
   resolveUiVisualMode,
@@ -127,14 +127,14 @@ describe("Hide Mascot (隐藏零度娘元素) & Lightweight Theme (轻量主题)
     expect(document.documentElement.dataset.themeStyle).toBe("lightweight");
     expect(read("--canvas")).toBe("#FFFFFF");
     expect(read("--feed-surface")).toBe("#FAFAFB");
-    expect(read("--accent")).toBe("#111827");
+    expect(read("--accent")).toBe("#9A3412");
     expect(contrastRatio(read("--ink-primary"), read("--canvas"))).toBeGreaterThanOrEqual(15.0);
     expect(contrastRatio(read("--ink-secondary"), read("--canvas"))).toBeGreaterThanOrEqual(6.0);
     expect(contrastRatio(read("--ink-tertiary"), read("--feed-surface"))).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(read("--publish-btn-fg"), read("--publish-btn-bg"))).toBeGreaterThanOrEqual(15.0);
-    // Monochrome status & error tokens (no neon green/red pop in lightweight)
-    expect(read("--solved-fg")).toBe("#374151");
-    expect(read("--error-fg")).toBe("#374151");
+    expect(contrastRatio(read("--publish-btn-fg"), read("--publish-btn-bg"))).toBeGreaterThanOrEqual(4.5);
+    // Success and error remain distinguishable without motion.
+    expect(read("--solved-fg")).toBe("#166343");
+    expect(read("--error-fg")).toBe("#B33838");
 
     // Lightweight dark mode: pure neutral graphite + crisp light inks
     applyPaletteToDocument(true, "WARM_ORANGE", 1.0, "lightweight");
@@ -142,14 +142,20 @@ describe("Hide Mascot (隐藏零度娘元素) & Lightweight Theme (轻量主题)
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     expect(read("--canvas")).toBe("#111214");
     expect(read("--feed-surface")).toBe("#141619");
-    expect(read("--accent")).toBe("#ECEEF2");
-    expect(read("--solved-fg")).toBe("#D1D5DB");
-    expect(read("--error-fg")).toBe("#D4D7DD");
+    expect(read("--accent")).toBe("#FDBA74");
+    expect(read("--solved-fg")).toBe("#77DAB1");
+    expect(read("--error-fg")).toBe("#FF9090");
     expect(contrastRatio(read("--ink-primary"), read("--canvas"))).toBeGreaterThanOrEqual(15.0);
     expect(contrastRatio(read("--ink-secondary"), read("--feed-surface"))).toBeGreaterThanOrEqual(6.0);
     expect(contrastRatio(read("--ink-tertiary"), read("--feed-surface"))).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(read("--publish-btn-fg"), read("--publish-btn-bg"))).toBeGreaterThanOrEqual(15.0);
+    expect(contrastRatio(read("--publish-btn-fg"), read("--publish-btn-bg"))).toBeGreaterThanOrEqual(4.5);
 
+    for (const theme of BRAND_THEMES) for (const dark of [false,true]) {
+      applyPaletteToDocument(dark,theme.key,1,"lightweight");
+      expect(read("--accent")).toBe(dark ? theme.darkChipText : theme.lightChipText);
+      expect(read("--tab-indicator")).toBe(read("--accent"));
+      expect(contrastRatio(read("--publish-btn-fg"),read("--publish-btn-bg"))).toBeGreaterThanOrEqual(4.5);
+    }
     // Lightweight CSS enforces thorough 0px sharp geometry & 0ms zero motion
     const css = fs.readFileSync(path.resolve(__dirname, "../styles/app.css"), "utf8");
     expect(css).toContain("html.lindo-theme-lightweight *");

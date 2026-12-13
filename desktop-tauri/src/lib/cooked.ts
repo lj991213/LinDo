@@ -1005,7 +1005,7 @@ export function sanitizeForumExcerpt(html: string): string {
 
 export function prepareCookedHtml(
   rawHtml: string,
-  opts?: { stripPolls?: boolean; currentTopicId?: number; localPreviewUrls?: string[] }
+  opts?: { stripPolls?: boolean; currentTopicId?: number; localPreviewUrls?: string[]; inlineReply?: boolean }
 ): string {
   if (!rawHtml) return "";
   const parser = new DOMParser();
@@ -1169,7 +1169,8 @@ export function prepareCookedHtml(
     // Normalize uploaded `<video>`, `<audio>`, and `<source>` elements so native playback works with auth cookies
     if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {
       el.setAttribute("controls", "");
-      el.setAttribute("preload", "metadata");
+      el.setAttribute("preload", opts?.inlineReply ? "none" : "metadata");
+      if (opts?.inlineReply) el.removeAttribute("autoplay");
       if (el.tagName === "VIDEO") {
         el.setAttribute("playsinline", "");
         const rawPoster = (el.getAttribute("poster") || "").trim();
@@ -1546,15 +1547,27 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
   const clone = doc.body.cloneNode(true) as HTMLElement;
   clone.querySelectorAll("script, style, .meta, .quote-controls").forEach((el) => el.remove());
 
+  clone.querySelectorAll("[hidden], .spoiler, .spoilered, [data-spoiler], details").forEach(el => {
+    el.replaceWith(doc.createTextNode(el.hasAttribute("hidden") ? "" : "［折叠内容］"));
+  });
   const cloneWithoutQuotes = clone.cloneNode(true) as HTMLElement;
   cloneWithoutQuotes.querySelectorAll("aside.quote").forEach((q) => q.remove());
 
   const targetRoot =
     (cloneWithoutQuotes.textContent || "").trim().length > 0 ||
-    cloneWithoutQuotes.querySelectorAll("img:not(.emoji):not(.avatar), pre, .poll, table").length > 0
+    cloneWithoutQuotes.querySelectorAll("img:not(.emoji):not(.avatar), pre, .poll, table, video, audio, [data-video-src], iframe, embed, object").length > 0
       ? cloneWithoutQuotes
       : clone;
 
+  const mediaTags = new Set<string>();
+  targetRoot.querySelectorAll("video, audio, iframe, object, embed, [data-video-src]").forEach(el => {
+    if (!targetRoot.contains(el)) return;
+    mediaTags.add(el.matches("video, [data-video-src]") ? "视频" : el.matches("audio") ? "音频" : "嵌入内容");
+    el.remove();
+  });
+  targetRoot.querySelectorAll("a.attachment, a[download]").forEach(el => {
+    if (!el.textContent?.trim()) mediaTags.add("附件");
+  });
   let imageCount = 0;
   let firstImageUrl: string | null = null;
   let firstImageFullUrl: string | null = null;
@@ -1599,7 +1612,7 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
   });
 
   const cleanText = (targetRoot.textContent || "").replace(/\s+/g, " ").trim();
-  const tags: string[] = [];
+  const tags = [...mediaTags].map(label => "[" + label + "]");
   if (hasPoll) tags.push("[投票]");
   if (hasCode) tags.push("[代码块]");
   if (hasTable) tags.push("[表格]");
@@ -1610,7 +1623,7 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
   const combined = `${prefix}${cleanText}`.trim();
   const snippet = combined.slice(0, 240);
   const isLongOrRich =
-    cleanText.length > 108 || imageCount > 0 || hasCode || hasPoll || hasTable;
+    cleanText.length > 108 || mediaTags.size > 0 || imageCount > 0 || hasCode || hasPoll || hasTable;
 
   const meta: PostReplyPreviewMeta = {
     snippet,

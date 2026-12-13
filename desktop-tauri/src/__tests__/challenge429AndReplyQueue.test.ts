@@ -26,7 +26,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 
 import { App } from "../App";
 import { HomeFeedPane } from "../components/HomeFeedPane";
-import { MessagesView } from "../components/SecondaryScreens";
+import { MessagesView, NetworkRoutingSetting } from "../components/SecondaryScreens";
 import { TopicReaderPane } from "../components/TopicReaderPane";
 import { clearTopicDetailCache, fetchPostReplies, fetchTopicDetail, fetchTopicFeed, markManualRetryIntent, SiteError, testForumConnection } from "../lib/api";
 import { shouldOfferManualVerifyEscape } from "../lib/verificationStatus";
@@ -35,7 +35,7 @@ import type { PostItemModel, TopicDetailModel, TopicSummary, UserProfile } from 
 it("tests the selected route with one foreground read and reports the HTTP result without opening verification", async () => {
   invokeMock.mockReset();
   invokeMock.mockResolvedValue({ status: 403, isChallenge: true, body: "challenge" });
-  await expect(testForumConnection()).resolves.toBe("站点已响应 · HTTP 403 · 当前请求需要验证");
+  await expect(testForumConnection()).resolves.toEqual({status:403,challenge:true,deferred:false});
   expect(invokeMock).toHaveBeenCalledTimes(1);
   expect(invokeMock).toHaveBeenCalledWith("site_request", expect.objectContaining({
     url: "https://linux.do/about.json",
@@ -172,6 +172,36 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
     }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("keeps route feedback local and never clears memory without confirmation", async () => {
+    let finish!: (v: unknown) => void;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_ech_status") return { mode: "smart_auto", statusSubtitle: "旧的状态说明" };
+      if (cmd === "site_request") return new Promise(resolve => { finish = resolve; });
+    });
+    const host = mount(React.createElement(NetworkRoutingSetting, { mode:"smart_auto", onSelect:vi.fn(), initiallyOpen:true }));
+    await flushMicrotasks();
+    expect(host.textContent).not.toContain("旧的状态说明");
+    expect(host.textContent).not.toContain("24 小时");
+    expect(host.querySelectorAll("[role=radio]")).toHaveLength(2);
+    const probe = host.querySelector<HTMLButtonElement>(".lindo-route-test")!;
+    const clear = host.querySelector<HTMLButtonElement>(".lindo-route-clear")!;
+    act(() => {probe.click(); probe.click();});
+    await flushMicrotasks();
+    expect(probe.textContent).toBe("测试中");
+    expect(clear.disabled).toBe(true);
+    expect(invokeMock.mock.calls.filter(([s])=>s==="site_request")).toHaveLength(1);
+    await act(async () => finish({status:429,body:"{}",isChallenge:true}));
+    expect(probe.textContent).toBe("需要验证");
+    act(()=>clear.click());
+    expect(invokeMock).not.toHaveBeenCalledWith("clear_network_memory");
+    act(()=>probe.click());
+    expect(probe.textContent).toBe("测试连接");
+    act(()=>clear.click());
+    await act(async()=>clear.click());
+    expect(probe.textContent).toBe("已清除记忆");
+    expect(invokeMock.mock.calls.filter(([s])=>s==="clear_network_memory")).toHaveLength(1);
   });
 
   it("classifies HTML challenge-429 without Retry-After as verifiable escape while keeping Discourse JSON 429 pure rate-limit", async () => {

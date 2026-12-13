@@ -750,6 +750,7 @@ function replaceQuote(quote: HTMLElement, html: string) {
  */
 const MemoizedCookedBody = React.memo<{
   rawHtml: string;
+  inlineReply?: boolean;
   stripPolls: boolean;
   currentTopicId?: number;
   onCookedClick: (e: React.MouseEvent<HTMLDivElement>) => void;
@@ -759,6 +760,7 @@ const MemoizedCookedBody = React.memo<{
 }>(
   ({
     rawHtml,
+    inlineReply,
     stripPolls,
     currentTopicId,
     onCookedClick,
@@ -768,8 +770,8 @@ const MemoizedCookedBody = React.memo<{
   }) => {
     const bodyRef = useRef<HTMLDivElement | null>(null);
     const sanitized = useMemo(
-      () => prepareCookedHtml(rawHtml, { stripPolls, currentTopicId }),
-      [rawHtml, stripPolls, currentTopicId]
+      () => prepareCookedHtml(rawHtml, { stripPolls, currentTopicId, inlineReply }),
+      [rawHtml, stripPolls, currentTopicId, inlineReply]
     );
     useEffect(() => {
       const body = bodyRef.current;
@@ -794,6 +796,7 @@ const MemoizedCookedBody = React.memo<{
   },
   (prev, next) =>
     prev.rawHtml === next.rawHtml &&
+    prev.inlineReply === next.inlineReply &&
     prev.stripPolls === next.stripPolls &&
     prev.currentTopicId === next.currentTopicId &&
     prev.onCookedClick === next.onCookedClick &&
@@ -4274,6 +4277,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               const parentPreviewMeta = repliedPost
                 ? extractPostReplyPreview(repliedPost.id, repliedPost.cookedHtml)
                 : null;
+              const parentText = parentPreviewMeta?.firstImageUrl && parentPreviewMeta.snippet === "[图片]"
+                ? "" : parentPreviewMeta?.snippet;
               const isParentPreviewLoading = Boolean(
                 targetReplyFloor && !repliedPost && loadingParentFloors.has(targetReplyFloor)
               );
@@ -4650,14 +4655,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         parentPreviewMeta?.firstImageUrl ||
                         isParentPreviewLoading) && (
                         <div className="mt-0.5 flex items-center justify-between gap-2 pl-[24px]">
-                          <p
+                          {(isParentPreviewLoading || parentText) && <p
                             className="min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.48]"
                             style={{ color: "var(--ink-secondary)" }}
                           >
                             {isParentPreviewLoading
                               ? "正在加载原楼内容…"
-                              : parentPreviewMeta?.snippet || "[图片]"}
-                          </p>
+                              : parentText}
+                          </p>}
                           {parentPreviewMeta?.firstImageUrl && (
                             <ReplyThumbPreview
                               url={parentPreviewMeta.firstImageUrl}
@@ -5630,12 +5635,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
                                 <MemoizedCookedBody
                                   rawHtml={rep.cookedHtml}
+                                  inlineReply
                                   stripPolls={false}
                                   currentTopicId={summary.id}
                                   onCookedClick={handleCookedClick}
                                   quotePostId={rep.id}
                                   quoteFloor={rep.postNumber}
-                                  className="lindo-cooked lindo-cooked-reply mt-1 text-[13.5px]"
+                                  className="lindo-cooked lindo-cooked-reply lindo-cooked-inline mt-1 text-[13.5px]"
                                 />
 
                                 <div className="mt-1.5 flex items-center justify-end gap-2">
@@ -5765,6 +5771,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                         replyToAvatarTemplate: rep.avatarTemplate,
                                         replyToAnimatedAvatar: rep.animatedAvatar,
                                         replyToSnippet: repMeta.snippet.slice(0, 180),
+                                        replyToThumbnail: repMeta.firstImageUrl || undefined,
                                       });
                                     }}
                                     className="lindo-interactive inline-flex h-6 w-6 items-center justify-center rounded-full cursor-pointer"

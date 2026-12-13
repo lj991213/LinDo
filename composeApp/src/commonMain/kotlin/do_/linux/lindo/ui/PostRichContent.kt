@@ -1350,7 +1350,7 @@ private fun PostRichContentBody(
                     }
                 }
                 val calloutShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(10.dp)
-                val effectiveCalloutAccent = if (palette.isLightweight) palette.inkPrimary else accentColor
+                val effectiveCalloutAccent = accentColor
                 val effectiveCalloutBg = if (palette.isLightweight) palette.feedSurface else accentColor.copy(alpha = if (palette.isDark) 0.08f else 0.06f)
                 val effectiveCalloutBorder = if (palette.isLightweight) palette.hairline else accentColor.copy(alpha = 0.35f)
                 Column(

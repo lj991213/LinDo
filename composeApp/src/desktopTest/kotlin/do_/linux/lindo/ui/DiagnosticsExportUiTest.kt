@@ -37,8 +37,7 @@ class DiagnosticsExportUiTest {
                         LinDoMarkdownWorkbench(text.value, { text.value = it }, "正文")
                     }
                 }
-                onNodeWithContentDescription("更多工具").performClick()
-                onNodeWithText("上传附件").performScrollTo().performClick()
+                onNodeWithContentDescription("上传附件").performClick()
                 waitUntil(timeoutMillis = 5000L) { onAllNodesWithText("需要完成站点验证").fetchSemanticsNodes().isNotEmpty() }
                 captureVerificationScreenshot("forum-upload-verification")
                 assertEquals(1, attempts.get())

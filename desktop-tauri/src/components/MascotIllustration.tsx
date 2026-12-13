@@ -17,7 +17,7 @@ export function BrandMarkIcon({
   alt?: string;
   className?: string;
 }) {
-  const { hideMascot, lightweight } = useUiVisualMode();
+  const { hideMascot } = useUiVisualMode();
   return (
     <img
       src={hideMascot ? "/brand/linuxdo-mark.svg" : "/brand/lindo-mark.svg"}
@@ -26,12 +26,10 @@ export function BrandMarkIcon({
       alt={alt}
       draggable={false}
       data-brand-mark={hideMascot ? "standard" : "mascot"}
-      data-monochrome-brand={lightweight ? "1" : undefined}
       className={`inline-block shrink-0 select-none object-contain pointer-events-none ${className}`}
       style={{
         width: sizePx,
         height: sizePx,
-        filter: lightweight ? "grayscale(1)" : undefined,
       }}
     />
   );
@@ -48,7 +46,7 @@ export function MascotIllustration({
   alt?: string;
   className?: string;
 }) {
-  const { hideMascot, lightweight } = useUiVisualMode();
+  const { hideMascot } = useUiVisualMode();
 
   if (hideMascot) {
     const cleanAlt = alt.replace(/零度娘/g, "").trim();
@@ -69,7 +67,6 @@ export function MascotIllustration({
             height={emblemPx}
             alt=""
             draggable={false}
-            style={{ filter: lightweight ? "grayscale(1)" : undefined }}
             className="h-full w-full object-contain pointer-events-none"
           />
         </span>

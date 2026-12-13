@@ -2349,8 +2349,7 @@ html.lindo-theme-lightweight .lindo-reader-empty::before {
   display: none;
 }
 
-/* ==================== Lightweight Theme (Thorough Sharp, Zero-Motion, Monochrome Mode) ==================== */
-/* Complete cohesive system: 0px sharp geometry, 0ms instant transitions, zero blur/shadow/gradients, pure monochrome hierarchy. */
+/* Lightweight surfaces retain accent and status colours, without decorative motion. */
 html.lindo-theme-lightweight,
 html.lindo-theme-lightweight *,
 html.lindo-theme-lightweight *::before,
@@ -2364,7 +2363,7 @@ html.lindo-theme-lightweight *::after {
 html.lindo-theme-lightweight input,
 html.lindo-theme-lightweight select,
 html.lindo-theme-lightweight textarea {
-  accent-color: var(--ink-primary) !important;
+  accent-color: var(--accent) !important;
 }
 
 html.lindo-theme-lightweight .lindo-glass-rail,
@@ -2426,38 +2425,15 @@ html.lindo-theme-lightweight .lindo-shimmer::after {
   display: none !important;
 }
 
-/* Monochrome official mark */
-html.lindo-theme-lightweight img[src="/brand/linuxdo-mark.svg"] {
-  filter: grayscale(1);
-}
-
-/* Neutralize colorful category icons & filled tag chips for quiet editorial readability */
-html.lindo-theme-lightweight .lindo-category-badge {
-  color: var(--ink-tertiary) !important;
-}
-html.lindo-theme-lightweight .lindo-category-icon {
-  color: var(--ink-tertiary) !important;
-  opacity: 0.72;
-}
 html.lindo-theme-lightweight .lindo-tag-chip {
   background-color: transparent !important;
   border: 1px solid var(--hairline);
-  color: var(--ink-tertiary) !important;
 }
-html.lindo-theme-lightweight .lindo-tag-icon {
-  color: var(--ink-tertiary) !important;
-  opacity: 0.65;
-}
-
-/* Unify cooked callouts to restrained monochrome editorial rails */
 html.lindo-theme-lightweight .lindo-cooked .callout {
-  --callout-accent: var(--ink-primary) !important;
   background: var(--feed-surface) !important;
-  border-color: var(--hairline) !important;
-  border-left: 2px solid var(--ink-primary) !important;
+  border-left: 2px solid var(--callout-accent, var(--accent)) !important;
 }
 
-/* Unify red-envelope, CDK, mini-app cards & cover link badges to pure monochrome hairline controls (100% functional) */
 html.lindo-theme-lightweight .lindo-cooked .lindo-special-card,
 html.lindo-theme-lightweight .lindo-cooked .lindo-special-card:hover {
   background: var(--feed-surface) !important;
@@ -2547,6 +2523,60 @@ html.lindo-theme-lightweight .lindo-floating-refresh-btn[data-dragging="true"] {
 @media (pointer: coarse) {
   .lindo-tab-title, .lindo-tab-close, .lindo-tab-arrows button { min-height: 44px; }
   .lindo-tab-close, .lindo-tab-arrows button { min-width: 44px; }
+}
+
+.lindo-route-controls { max-width: 360px; }
+.lindo-route-controls [role=radio] { min-height: 39px; }
+.lindo-route-controls [role=radiogroup] { max-width: none !important; }
+.lindo-route-test, .lindo-route-clear {
+  min-height: 40px; min-width: 44px; border-radius: 9px; display: inline-flex;
+  gap: 7px; justify-content: center; align-items: center; font-size: 13px;
+  font-weight: 500; white-space: nowrap; padding: 0 12px;
+}
+.lindo-route-clear { border: 1px solid var(--hairline); }
+.lindo-route-icon, .lindo-route-spin { display: flex; width: 16px; height: 16px; }
+.lindo-route-spin { border: 1.7px solid currentColor; border-right-color: transparent; border-radius: 50%; }
+.lindo-route-controls button:disabled { cursor: default; }
+.lindo-route-clear:disabled { opacity: 0.48; }
+@media (prefers-reduced-motion: no-preference) {
+  html:not(.lindo-theme-lightweight) .lindo-route-icon { animation: lindo-result-enter 160ms ease-out; }
+  html:not(.lindo-theme-lightweight) .lindo-route-spin { animation: lindo-route-progress .75s linear infinite; }
+}
+@keyframes lindo-route-progress { to { transform: rotate(1turn); } }
+@keyframes lindo-result-enter { from { opacity: 0; transform: scale(.82); } }
+
+/* Keep reply media compact while preserving the reader's original image viewer and media controls. */
+.lindo-cooked.lindo-cooked-inline img:not(.emoji):not(.avatar):not(.site-icon):not(.lindo-excerpt-img) {
+  max-width: min(100%, 148px);
+  max-height: 104px;
+  object-fit: contain;
+  margin: 4px 0;
+  border-radius: 8px;
+}
+.lindo-cooked.lindo-cooked-inline video { max-height: 160px; width: min(100%, 284px); }
+.lindo-cooked.lindo-cooked-inline audio { max-width: 300px; }
+
+/* Separate insert and formatting rows. Keep shrinkable controls aligned in narrow panes. */
+.lindo-composer-tools {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow-x: auto;
+}
+.lindo-composer-tools > button {
+  flex: 0 1 38px;
+  min-width: 26px;
+  padding-inline: 0;
+  justify-content: center;
+  white-space: nowrap;
+}
+.lindo-composer-tools > button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.lindo-composer-tools > [aria-label="更多创作工具"],
+.lindo-composer-tools > div:last-child {
+  margin-left: auto;
 }
 
 /* Settings dialogs stay in the native top layer even over a split pane. */

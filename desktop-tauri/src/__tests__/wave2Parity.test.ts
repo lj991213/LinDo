@@ -824,6 +824,9 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     const notifUrls: string[] = [];
     const mailboxReads: string[] = [];
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "site_upload") {
+        return jsonResponse({ original_filename: args.filename, short_url: "upload://logfile", url: "https://linux.do/uploads/logs.zip" });
+      }
       if (cmd !== "site_request") return {};
       const url = String(args?.url || "");
       if (url.includes("/notifications.json")) {
@@ -948,6 +951,28 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
       el.querySelector<HTMLButtonElement>('button[aria-label="写私信"]')!.click();
     });
     expect(el.querySelector('button[title="粗体"]')).toBeTruthy();
+    const insert = el.querySelector('[role="group"][aria-label="插入内容"]')!;
+    const format = el.querySelector('[role="group"][aria-label="设置格式"]')!;
+    expect(format.querySelector('button[title="粗体"]')).toBeTruthy();
+    for (const kind of ["图片", "附件"]) {
+      const input = el.querySelector<HTMLInputElement>(`input[aria-label="选择${kind}文件"]`)!;
+      expect(input.multiple).toBe(true);
+      expect(input.getAttribute("accept")).toBe(kind === "附件" ? null : "image/*,.heic,.heif");
+      const pick = vi.spyOn(input, "click").mockImplementation(() => {});
+      act(() => { insert.querySelector<HTMLButtonElement>(`button[aria-label="上传${kind}"]`)!.click(); });
+      expect(pick).toHaveBeenCalledTimes(1);
+      pick.mockRestore();
+    }
+    const zip = new File(["diagnostic"], "logs.zip", { type: "application/zip" });
+    for (const kind of ["图片", "附件"]) {
+      const input = el.querySelector<HTMLInputElement>(`input[aria-label="选择${kind}文件"]`)!;
+      Object.defineProperty(input, "files", { value: [zip], configurable: true });
+      act(() => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+      await flushPromises(8);
+      const uploads = invokeMock.mock.calls.filter(([cmd]) => cmd === "site_upload");
+      expect(uploads).toHaveLength(kind === "附件" ? 1 : 0);
+    }
+    expect(el.querySelector("textarea")!.value).toContain("[logs.zip|attachment](upload://logfile)");
     act(() => {
       el.querySelector<HTMLButtonElement>('button[title="粗体"]')!.click();
     });

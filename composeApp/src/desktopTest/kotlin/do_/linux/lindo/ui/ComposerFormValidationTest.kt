@@ -1,5 +1,7 @@
 package do_.linux.lindo.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -7,6 +9,7 @@ import androidx.compose.ui.test.*
 import do_.linux.lindo.core.compose.ComposerAction
 import do_.linux.lindo.core.compose.LocalComposerDrafts
 import do_.linux.lindo.core.network.*
+import do_.linux.lindo.core.model.PostItemModel
 import javax.swing.SwingUtilities
 import kotlin.test.*
 
@@ -237,6 +240,120 @@ class ComposerFormValidationTest {
     }
 
     @Test
+    fun attachmentButtonPreservesDraftAndUploadsOnce() = runDesktopComposeUiTest(width = 390, height = 680) {
+        val oldPicker = PlatformMediaPicker.launchPicker
+        val oldUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
+        val uploads = java.util.concurrent.atomic.AtomicInteger()
+        val response = kotlinx.coroutines.CompletableDeferred<Pair<Int, String>>()
+        try {
+            PlatformMediaPicker.launchPicker = { filter, picked ->
+                assertEquals("*/*", filter)
+                picked("log.zip", "application/zip", byteArrayOf(1, 2))
+            }
+            PlatformMediaPicker.webViewBinaryUploadExecutor = { name, mime, bytes ->
+                assertEquals("log.zip", name)
+                assertEquals("application/zip", mime)
+                assertContentEquals(byteArrayOf(1, 2), bytes)
+                uploads.incrementAndGet()
+                response.await()
+            }
+            setContent {
+                MaterialTheme {
+                    ComposerSheet(action = ComposerAction.REPLY, topicId = 77383, topicTitle = "附件测试",
+                        onDismiss = {}, onPublished = { error("Attachment selection must not publish") })
+                }
+            }
+            waitUntil(timeoutMillis = 5000L) { onEdt { onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() } }
+            onEdt {
+                onNode(hasSetTextAction()).performTextReplacement("保留正文")
+                onNodeWithContentDescription("上传附件").performClick()
+            }
+            waitUntil(timeoutMillis = 5000L) { uploads.get() > 0 }
+            onEdt {
+                onNodeWithContentDescription("上传附件").assertIsNotEnabled()
+                onNodeWithContentDescription("图片").assertIsNotEnabled()
+                onNodeWithContentDescription("发送").assertIsNotEnabled()
+            }
+            response.complete(200 to """{"original_filename":"log.zip","short_url":"upload://test.zip","url":"/uploads/test.zip"}""")
+            waitUntil(timeoutMillis = 5000L) { onEdt {
+                onAllNodes(hasSetTextAction() and hasText("[log.zip|attachment](upload://test.zip)", substring = true))
+                    .fetchSemanticsNodes().isNotEmpty()
+            } }
+            onEdt {
+                onNode(hasSetTextAction()).assert(hasText("保留正文", substring = true))
+                onNodeWithContentDescription("上传附件").assertIsEnabled()
+                onNodeWithContentDescription("发送").assertIsEnabled()
+            }
+            assertEquals(1, uploads.get())
+        } finally {
+            response.cancel()
+            PlatformMediaPicker.launchPicker = oldPicker
+            PlatformMediaPicker.webViewBinaryUploadExecutor = oldUpload
+        }
+    }
+
+    @Test fun replyToolsOnNarrowScreen() = checkToolbar(ComposerAction.REPLY, 320, 472)
+    @Test fun editToolsOnPhone() = checkToolbar(ComposerAction.EDIT, 390, 720)
+    @Test fun directMessageTools() = checkToolbar(null, 320, 420)
+
+    private fun checkToolbar(action: ComposerAction?, width: Int, height: Int) =
+        runDesktopComposeUiTest(width = width, height = height) {
+            val dark = action != ComposerAction.EDIT
+            val palette = buildLinDoPalette(dark, BrandThemeOption.OFFICIAL_GOLD,
+                if (dark) LinDoVisualStyle.STANDARD else LinDoVisualStyle.LIGHTWEIGHT)
+            val filters = mutableListOf<String>()
+            val oldPicker = PlatformMediaPicker.launchPicker
+            val oldMultiPicker = PlatformRichMediaBridge.pickMultipleMedia
+            try {
+                PlatformMediaPicker.launchPicker = { mime, _ -> filters += mime }
+                PlatformRichMediaBridge.pickMultipleMedia = { mime, _ -> filters += "multi:$mime" }
+                setContent {
+                    CompositionLocalProvider(LocalPalette provides palette, LocalLinDoDarkTheme provides dark,
+                        LocalLinDoAnimations provides false) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            if (action == null) {
+                                LinDoMarkdownWorkbench("私信草稿", {}, "正文", modifier = Modifier.background(palette.canvas))
+                            } else {
+                                ComposerSheet(action = action, topicId = 77384, topicTitle = "反馈与建议",
+                                    post = if (action == ComposerAction.EDIT)
+                                        PostItemModel(43, 2, 1001, "tester", topicId = 77384, raw = "编辑这条回复。")
+                                    else null,
+                                    initialRaw = "附件里是刚才的诊断日志。", onDismiss = {},
+                                    onPublished = { error("Selecting a file must never submit the draft") })
+                            }
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 5000L) { onEdt {
+                    onAllNodesWithTag("composer_toolbar_dock").fetchSemanticsNodes().isNotEmpty()
+                } }
+                waitForIdle()
+                savePreview("composer-${action?.name ?: "PM"}-$width")
+                onEdt {
+                    val top = listOf("图片", "上传附件", "表情", "提及", "链接", "撤销", "重做")
+                    val bottom = listOf("粗体", "引用块", "代码块", "更多工具", "预览") + when (action) {
+                        ComposerAction.REPLY -> listOf("发送")
+                        ComposerAction.EDIT -> listOf("保存")
+                        else -> emptyList()
+                    }
+                    fun row(labels: List<String>) = labels.map {
+                        onNodeWithContentDescription(it).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    }.also { boxes ->
+                        assertTrue(boxes.zipWithNext().all { (left, right) -> left.right <= right.left &&
+                            kotlin.math.abs(left.center.y - right.center.y) < 2f }, "Overlapping or wrapped row: $boxes")
+                    }
+                    assertTrue(row(top).last().bottom <= row(bottom).first().top)
+                    onNodeWithContentDescription("上传附件").performClick()
+                    onNodeWithContentDescription("图片").performClick()
+                    assertEquals(listOf("*/*", "multi:image/*"), filters)
+                }
+            } finally {
+                PlatformMediaPicker.launchPicker = oldPicker
+                PlatformRichMediaBridge.pickMultipleMedia = oldMultiPicker
+            }
+        }
+
+    @Test
     fun bottomComposerDockKeepsAllToolbarCapabilitiesAndAnchorsActionsInThumbZone() = runDesktopComposeUiTest(
         width = 430,
         height = 760
@@ -264,15 +381,18 @@ class ComposerFormValidationTest {
         }
         waitForIdle()
 
+        savePreview("composer-NEW_TOPIC-430")
         onEdt {
             // Every original Markdown tool must still exist (zero capabilities dropped)
-            for (toolDesc in listOf("图片", "表情", "提及", "链接", "粗体", "代码块", "撤销", "重做", "更多工具")) {
+            for (toolDesc in listOf("图片", "上传附件", "表情", "提及", "链接", "粗体", "代码块", "撤销", "重做", "更多工具")) {
                 assertTrue(
                     onAllNodesWithContentDescription(toolDesc).fetchSemanticsNodes().isNotEmpty(),
                     "Expected toolbar capability '$toolDesc' to remain present in bottom dock"
                 )
             }
 
+            assertTrue(onNodeWithContentDescription("上传附件").fetchSemanticsNode().boundsInRoot.bottom <=
+                onNodeWithContentDescription("粗体").fetchSemanticsNode().boundsInRoot.top)
             val backY = onNodeWithContentDescription("返回").fetchSemanticsNode().positionInRoot.y
             val bodyTopY = onAllNodes(hasSetTextAction()).onLast().fetchSemanticsNode().positionInRoot.y
             val moreToolsY = onNodeWithContentDescription("更多工具").fetchSemanticsNode().positionInRoot.y

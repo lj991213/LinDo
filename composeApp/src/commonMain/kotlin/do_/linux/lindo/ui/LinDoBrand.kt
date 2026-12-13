@@ -188,7 +188,8 @@ internal fun LinDoWelcomeScreen(
             if (maxHeight < 680.dp) 112.dp else 140.dp
         }
         val actionShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(16.dp)
-        Column(Modifier.align(Alignment.Center).widthIn(max = 440.dp).fillMaxSize()
+        Column(Modifier.align(Alignment.Center).widthIn(max = 440.dp).fillMaxWidth()
+            .verticalScroll(rememberScrollState()).heightIn(min = maxHeight)
             .padding(horizontal = 24.dp).padding(top = 8.dp, bottom = 16.dp)) {
             if (showHeader) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                 LinDoBrandWordmark(isDark = isDark, modifier = Modifier.weight(1f))
@@ -208,8 +209,9 @@ internal fun LinDoWelcomeScreen(
                         tint = brandSecondary(isDark), modifier = Modifier.size(21.dp))
                 }
             }
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+            Spacer(Modifier.weight(1f))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(Modifier.fillMaxWidth().padding(vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     if (artwork != null) {
                         LinDoIconArtworkImage(artwork, Modifier.size(heroSize))
@@ -225,6 +227,7 @@ internal fun LinDoWelcomeScreen(
                         modifier = Modifier.padding(top = 12.dp))
                 }
             }
+            Spacer(Modifier.weight(1f))
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
