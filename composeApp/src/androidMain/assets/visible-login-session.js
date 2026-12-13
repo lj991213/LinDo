@@ -1,4 +1,4 @@
-(function(owner, inspectForumDocument, localOnly) {
+(function(owner, inspectForumDocument, localOnly, settleLogin) {
     if (location.origin !== 'https://linux.do') return JSON.stringify({state:'idle'});
     var path = location.pathname || '';
     if (/^\/(login|user-api-key|session\/otp|session\/sso|auth)(\/|$)/.test(path))
@@ -8,7 +8,28 @@
     if (document.readyState === 'loading') return JSON.stringify({state:'idle'});
     var csrf = page.csrf;
     function valid(u) { return u && Number(u.id) > 0 && typeof u.username === 'string' && u.username.trim() && u.username !== 'linuxdo_user'; }
-    function ready(u) { return JSON.stringify({state:'ready', user:u, csrf:csrf}); }
+    function splashVisible() {
+        var splash = document.getElementById('d-splash');
+        if (!splash) return false;
+        try {
+            var sc = getComputedStyle(splash);
+            return sc.display !== 'none' && sc.visibility !== 'hidden' && sc.opacity !== '0';
+        } catch (_) { return false; }
+    }
+    function ready(u) {
+        // On Android, returning ready destroys this WebView. Let the forum finish its
+        // own bootstrap first. Never poll the server or require an optional cookie.
+        if (settleLogin && (document.readyState !== 'complete' || splashVisible())) {
+            var seen = window.__lindoLoginHandoff;
+            if (!seen || seen.owner !== owner || seen.id !== u.id || seen.username !== u.username) {
+                seen = {owner:owner, id:u.id, username:u.username, since:Date.now()};
+                window.__lindoLoginHandoff = seen;
+            }
+            // A slow image must not prevent sign-in. Every poll still requires a live identity.
+            if (Date.now() - seen.since < 2000) return JSON.stringify({state:'settling'});
+        }
+        return JSON.stringify({state:'ready', user:u, csrf:csrf});
+    }
     if (valid(page.current_user)) return ready(page.current_user);
     if (document.querySelector('form#login-form, .login-modal form, input[autocomplete="one-time-code"]'))
         return JSON.stringify({state:'login'});
@@ -36,15 +57,7 @@
         return JSON.stringify({state:'idle'});
     // Give Discourse's initial #d-splash boot screen a short grace window before concluding guest
     // (common right after passing multi-round Cloudflare Turnstile on Linux WebKitGTK).
-    var splash = document.getElementById('d-splash');
-    var splashVisible = false;
-    if (splash) {
-        try {
-            var sc = getComputedStyle(splash);
-            splashVisible = sc.display !== 'none' && sc.visibility !== 'hidden' && sc.opacity !== '0';
-        } catch (_) {}
-    }
-    if (splashVisible && probe.attempts === 0) {
+    if (splashVisible() && probe.attempts === 0) {
         if (!probe.splashSince) probe.splashSince = Date.now();
         if (Date.now() - probe.splashSince < 2500) {
             return JSON.stringify({state:'idle'});

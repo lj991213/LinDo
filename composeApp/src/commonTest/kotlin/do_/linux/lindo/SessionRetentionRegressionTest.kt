@@ -31,6 +31,55 @@ class SessionRetentionRegressionTest {
         UserApiKeyAuthManager.onSessionAuthenticated(user, "_t=saved-token")
     }
 
+    @Test fun explicitLoginInvalidatesChecksEvenIfWebViewAlreadySyncedTheSameAccountToken() {
+        login()
+        CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=rotated")
+        val before = UserApiKeyAuthManager.sessionGeneration
+        UserApiKeyAuthManager.onSessionAuthenticated(user, "_t=rotated")
+        assertTrue(UserApiKeyAuthManager.sessionGeneration > before)
+        assertEquals("reader", UserApiKeyAuthManager.currentUser?.username)
+        assertFalse(SavedAccounts.accounts.single().needsLogin)
+    }
+
+    @Test fun partialOrContradictoryForumPreloadsCannotProveLogout() {
+        val partial = """<script id="data-preloaded">{"siteSettings":{}}</script>"""
+        assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, partial))
+        assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, """<html class="logged-in">$guestPage</html>"""))
+        assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, """$guestPage<div id="current-user"></div>"""))
+    }
+
+    @Test fun newerPrivateReadStopsAnOlderGuestCheck() = runTest {
+        login()
+        val requests = mutableListOf<String>()
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            requests += url.substringAfter("linux.do").substringBefore('?')
+            when {
+                url.contains("/notifications.json") -> 200 to """{"notifications":[]}"""
+                url.endsWith("/session/current.json") -> 404 to ""
+                else -> 200 to guestPage
+            }
+        }
+        UserApiKeyAuthManager.onPrepareManualRecovery = { LinuxDoRepository.fetchUserNotifications() }
+        LinuxDoRepository.fetchCurrentUserProfile()
+        assertTrue(UserApiKeyAuthManager.isAuthorized())
+        assertEquals(listOf("/session/current.json", "/notifications.json"), requests)
+        assertTrue(LinuxDoRepository.sessionReseedGuard.canRestore("saved-token", UserApiKeyAuthManager.sessionGeneration))
+    }
+
+    @Test fun reauthDuringGuestConfirmationKeepsNewSessionEvenWhenCookieIsUnchanged() = runTest {
+        login()
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            if (url == "https://linux.do/") {
+                UserApiKeyAuthManager.onSessionAuthenticated(user, "_t=saved-token")
+                200 to guestPage
+            } else 404 to ""
+        }
+        // AccountSessionGate cancels reads that crossed an explicit sign-in.
+        assertFailsWith<kotlinx.coroutines.CancellationException> { LinuxDoRepository.fetchCurrentUserProfile() }
+        assertTrue(UserApiKeyAuthManager.isAuthorized())
+        assertNull(UserApiKeyAuthManager.expiredSessionUsername)
+    }
+
     @Test fun partialBrowserSnapshotRestoresAccountButNeverOldCloudflareTickets() {
         val cookies = sessionCookiesForRestore("theme=dark; cf_clearance=live", "_t=saved; _forum_session=session; cf_clearance=old; __cf_bm=old")
         assertTrue(cookies.contains("_t=saved"))

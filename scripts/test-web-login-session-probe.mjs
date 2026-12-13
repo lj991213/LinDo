@@ -15,7 +15,7 @@ function page({path='/',challenge=false,preload=null,response,legacyThrows=false
   fetch:async()=>{calls++;return response?response(calls):{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})};}});
  context.window=context;
  if(legacyThrows) context.Discourse={__container__:{lookup(){throw Error('legacy removed');}}};
- return {poll(owner='unchanged-cookie',localOnly=false){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+','+localOnly+')',context));},
+ return {poll(owner='unchanged-cookie',localOnly=false,settle=false){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+','+localOnly+','+settle+')',context));},
   tick(ms){now+=ms;},get calls(){return calls;},context};
 }
 test('string and object preloads both complete immediately without requests',()=>{
@@ -96,5 +96,42 @@ test('early login navigation signals read the document only and never start or r
  await flush();
  p.poll('early',true);
  assert.equal(p.poll('normal').state,'ready');
+ assert.equal(p.calls,1);
+});
+
+test('Android login keeps the live document through boot without another HTTP lookup',()=>{
+ const p=page({preload:user,readyState:'interactive'});
+ assert.equal(p.poll('a',true,true).state,'settling');
+ p.tick(250);p.context.document.readyState='complete';
+ p.context.getComputedStyle=()=>({display:'block'});
+ assert.equal(p.poll('a',false,true).state,'settling');
+ p.context.getComputedStyle=()=>({display:'none'});
+ assert.equal(p.poll('a',true,true).user.id,user.id);
+ assert.equal(p.calls,0);
+});
+test('a stuck subresource cannot trap Android login or turn a later challenge into success',()=>{
+ const p=page({preload:user,readyState:'interactive'});
+ assert.equal(p.poll('a',false,true).state,'settling');
+ p.tick(2000);
+ assert.equal(p.poll('b',false,true).state,'settling');
+ p.tick(2000);
+ assert.equal(p.poll('b',false,true).state,'ready');
+ p.context.document.title='Just a moment...';
+ assert.equal(p.poll('b',false,true).state,'challenge');
+ p.context.location.pathname='/login';
+ assert.equal(p.poll('b',false,true).state,'login');
+ assert.equal(p.calls,0);
+});
+
+test('Android reuses a successful session lookup while the page completes',async()=>{
+ const p=page({readyState:'interactive'});
+ assert.equal(p.poll('a',false,true).state,'waiting');
+ await flush();
+ for(let i=0;i<4;i++){
+  p.tick(250);
+  assert.equal(p.poll('a',false,true).state,'settling');
+ }
+ p.context.document.readyState='complete';
+ assert.equal(p.poll('a',false,true).user.id,user.id);
  assert.equal(p.calls,1);
 });

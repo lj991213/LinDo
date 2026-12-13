@@ -41,11 +41,12 @@ internal fun readDiscourseSessionPage(status: Int, body: String): DiscourseSessi
             !name.isNullOrBlank() && name != "linuxdo_user") {
             DiscourseSessionPage.Authenticated(user)
         } else if ((raw == null || raw is JsonNull || (raw is JsonPrimitive && raw.content == "null")) &&
-            data.isNotEmpty() && (
-                data.containsKey("site") ||
-                    data.containsKey("siteSettings") ||
-                    doc.selectFirst("meta[name=csrf-token], meta[name=discourse_current_homepage], html.anon") != null
-            )) {
+            // A settings fragment, challenge shell or contradictory signed-in page
+            // cannot independently confirm that the browser session expired.
+            data.isNotEmpty() && doc.selectFirst("html.logged-in, #current-user, #toggle-current-user, .d-header .header-dropdown-toggle.current-user") == null &&
+            (doc.selectFirst("html.anon") != null ||
+                (parsePreloadedJsonObject(data["site"]) != null &&
+                    doc.selectFirst("meta[name=csrf-token][content], meta[name=discourse_current_homepage][content]") != null))) {
             DiscourseSessionPage.Guest
         } else DiscourseSessionPage.Unknown
     }.getOrDefault(DiscourseSessionPage.Unknown)

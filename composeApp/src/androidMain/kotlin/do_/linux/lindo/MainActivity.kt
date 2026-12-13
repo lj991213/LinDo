@@ -778,7 +778,8 @@ class MainActivity : ComponentActivity() {
         val isBackground: Boolean,
         val isRead: Boolean,
         val createdAtWallMs: Long,
-        val docEpoch: Long = 0L
+        val docEpoch: Long = 0L,
+        @Volatile var loggedOut: Boolean = false
     )
     private data class PendingHttpEdgeMeta(
         val challengeHeader: Boolean,
@@ -1528,8 +1529,10 @@ class MainActivity : ComponentActivity() {
                     // Only the repository can validate the expected API payload and dispatch
                     // epoch together. Clearing here would invalidate that same successful read.
                 }
-                if (loggedOutHeader.equals("true", ignoreCase = true) && UserApiKeyAuthManager.isAuthorized()) {
-                    LinuxDoRepository.scheduleAuthVerificationIfNeeded()
+                // A timed-out callback may belong to an earlier account. Only the
+                // awaiting request can validate the session and its browser cookie.
+                if (isPendingActive && !isTiming && loggedOutHeader.equals("true", ignoreCase = true)) {
+                    reqMeta?.loggedOut = true
                 }
             }
 
@@ -3414,6 +3417,7 @@ class MainActivity : ComponentActivity() {
         allow429BurstRetry: Boolean = true
     ): Pair<Int, String>? {
         val requestAccount = UserApiKeyAuthManager.sessionGeneration
+        if (NetworkRecoveryPolicy.androidSigningIn) return null
         val routeTicket = do_.linux.lindo.ech.EchGatewayManager.routeTicket()
         val isRead = method.equals("GET", true) || method.equals("HEAD", true)
         val isBackground = headers.entries.any {
@@ -3623,13 +3627,17 @@ class MainActivity : ComponentActivity() {
                 val cookieStr = ensureAuthCookiesInWebKit(preCm)
                 dispatchedT = getCookieValue(cookieStr, "_t")
                 dispatchedClearances = getAllCookieValues(cookieStr, "cf_clearance")
-                if (cookieStr.isNotBlank()) {
+                if (cookieStr.isNotBlank() && requestAccount == UserApiKeyAuthManager.sessionGeneration &&
+                    !SavedAccounts.busy && !NetworkRecoveryPolicy.androidSigningIn) {
                     CookieSentinel.syncFromAuthoritativeBrowserCookieString(cookieStr)
                 }
                 replyBrowser?.let(replySessionTrace::readCookies)
             }
             val dispatchFailure = withContext(Dispatchers.Main) {
                 if (NetworkRecoveryPolicy.androidVerifying) return@withContext "silent_blocked_during_verify"
+                if (NetworkRecoveryPolicy.androidSigningIn || requestAccount != UserApiKeyAuthManager.sessionGeneration) {
+                    return@withContext "session_changed"
+                }
                 val liveWv = apiWebView ?: return@withContext "webview_null"
                 verificationWindowAtDispatch = lastCompletedVerificationWindow
                 dispatchedWv = liveWv
@@ -3683,6 +3691,8 @@ class MainActivity : ComponentActivity() {
             }
             // 认证/写请求回包后的 Cookie 同步必须在返回前完成（避免上层立即读 CookieSentinel 时出现竞态空读）；
             // 普通读 GET 继续走异步 CookieIoThread 投递，保持列表滑动零阻塞。
+            val loggedOutHint = response != null && pendingHttpMeta[reqId]?.loggedOut == true &&
+                url.substringBefore('?') != "https://linux.do/session/current.json"
             val mustAwaitCookieSync = !isRead || url.contains("/session/", ignoreCase = true)
             val syncResponseCookies = {
                 // 若在途请求返回后发生了登出或切号，严禁把旧会话的 CookieManager 快照回灌进 CookieSentinel 或 SavedAccounts。
@@ -3695,11 +3705,16 @@ class MainActivity : ComponentActivity() {
                         .getOrNull().orEmpty()
                     if (requestAccount == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
                         val isAuthNow = UserApiKeyAuthManager.isAuthorized()
-                        if (latestCookies.isNotBlank()) {
+                        if (latestCookies.isNotBlank() && !NetworkRecoveryPolicy.androidSigningIn) {
                             CookieSentinel.syncFromAuthoritativeBrowserCookieString(
                                 latestCookies,
                                 allowAuthCookies = isAuthNow
                             )
+                            if (loggedOutHint && isAuthNow && !dispatchedT.isNullOrBlank() &&
+                                dispatchedT == getCookieValue(latestCookies, "_t") &&
+                                requestAccount == UserApiKeyAuthManager.sessionGeneration) {
+                                LinuxDoRepository.scheduleAuthVerificationIfNeeded(passive = true)
+                            }
                             val now = System.currentTimeMillis()
                             val sessionRotated = isAuthNow && hasCookieNamed(latestCookies, "_t") &&
                                 getCookieValue(latestCookies, "_t") != getCookieValue(lastObservedCookieSnapshot, "_t")
@@ -4305,7 +4320,8 @@ class MainActivity : ComponentActivity() {
                 cookieStr
             }
             val launched = withContext(Dispatchers.Main) {
-                if (NetworkRecoveryPolicy.androidVerifying) return@withContext false
+                if (NetworkRecoveryPolicy.androidVerifying || NetworkRecoveryPolicy.androidSigningIn ||
+                    requestAccount != UserApiKeyAuthManager.sessionGeneration) return@withContext false
                 val liveWv = apiWebView ?: return@withContext false
                 verificationWindowAtDispatch = lastCompletedVerificationWindow
                 dispatchedWv = liveWv
@@ -4841,6 +4857,8 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun ensureAuthCookiesInWebKit(cookieManager: CookieManager, stage: String = "session_read"): String =
         withContext(cookieIoDispatcher) {
+            // Do not sweep or restore credentials while the login document owns them.
+            if (NetworkRecoveryPolicy.androidSigningIn) return@withContext ""
             // 始终在专用 LindoCookieIo HandlerThread 上操作 CookieManager（零主线程 Binder/SQLite 竞争），
             // 并保持 Chromium CookieManager 原生管理 cf_clearance / __cf_bm / _cfuvid（保留真实 Partitioned / Expires 属性），严禁手动删改或合成重插。
             suspend fun setCanonicalHostCookie(value: String) {
@@ -5774,6 +5792,8 @@ internal fun AndroidWebLoginModal(
     var fitLoginPage by remember(initialUrl) { mutableStateOf(false) }
     var loginPageSlow by remember(initialUrl) { mutableStateOf(false) }
     // Monotonic durations only. Never include the login URL, account, OTP or cookie.
+    val loginOwner = remember(initialUrl) { Any() }
+    val loginNavigation = remember(initialUrl) { java.util.concurrent.atomic.AtomicLong() }
     val loginPageReadyMs = remember(initialUrl) { java.util.concurrent.atomic.AtomicLong(-1L) }
     var loginRetry by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
     var canRetryLookup by remember(initialUrl) { mutableStateOf(false) }
@@ -5903,6 +5923,7 @@ internal fun AndroidWebLoginModal(
             ),
             rawCookies = rawCookies
         )
+        NetworkRecoveryPolicy.endAndroidLogin(loginOwner)
         onSuccess(webViewRef)
     }
 
@@ -6056,6 +6077,7 @@ internal fun AndroidWebLoginModal(
                 "Visible verification page opened (webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, profile=${MainActivity.currentProfileName()}, suffix=${BrowserEnvironmentReset.activeDataDirectorySuffix}, target=${LinDoDiagnosticLogger.sanitizeUrl(startUrl)})"
             )
         } else if (login) {
+            NetworkRecoveryPolicy.beginAndroidLogin(loginOwner)
             val webViewPkg = runCatching { androidx.webkit.WebViewCompat.getCurrentWebViewPackage(context) }.getOrNull()
             LinDoDiagnosticLogger.info(
                 DiagnosticCategory.AUTH,
@@ -6065,6 +6087,7 @@ internal fun AndroidWebLoginModal(
         }
         onDispose {
             probeEvents.close()
+            if (login) NetworkRecoveryPolicy.endAndroidLogin(loginOwner)
             if (verifying) {
                 NetworkRecoveryPolicy.androidVerifying = false
                 LinDoDiagnosticLogger.info(
@@ -6523,6 +6546,7 @@ internal fun AndroidWebLoginModal(
                                         reportPageState("challenge", v)
                                     }
                                 } else if (login) {
+                                    loginNavigation.incrementAndGet()
                                     // Dismiss lingering IME across login/OAuth page transitions so any
                                     // newly loaded modal/verification page lays out against full viewport height.
                                     dismissSoftKeyboard(v)
@@ -7043,11 +7067,10 @@ internal fun AndroidWebLoginModal(
             }
 
             val loginProbe = asset("visible-login-session.js")
-            fun probeScript() = "($loginProbe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ", $forumDocument)"
+            var owner = JSONObject.quote(UUID.randomUUID().toString())
+            fun probeScript(localOnly: Boolean) = "($loginProbe)($owner, $forumDocument, $localOnly, true)"
             // Navigation may expose a preloaded user before the next regular session poll.
             // Read that document immediately without advancing the network lookup schedule.
-            val documentOnly = "($loginProbe)(null, $forumDocument, true)"
-            var script = probeScript()
             var nextRegularCheck = 0L
             var handledRetry = loginRetry
             var identityReadySince = 0L
@@ -7055,17 +7078,22 @@ internal fun AndroidWebLoginModal(
                 val result = CompletableDeferred<String?>()
                 if (handledRetry != loginRetry) {
                     handledRetry = loginRetry
-                    script = probeScript()
+                    owner = JSONObject.quote(UUID.randomUUID().toString())
                     nextRegularCheck = 0L
                 }
+                val navigation = loginNavigation.get()
                 val localOnly = android.os.SystemClock.elapsedRealtime() < nextRegularCheck
                 withContext(Dispatchers.Main.immediate) {
                     if (webViewRef === view && !NativeWebViewReleaseGuard.isReleased(view)) {
-                        view.evaluateJavascript(if (localOnly) documentOnly else script) { result.complete(it) }
+                        view.evaluateJavascript(probeScript(localOnly)) { result.complete(it) }
                     }
                 }
                 val raw = withTimeoutOrNull(1_500L) { result.await() }
                 if (dismissed || view !== webViewRef) return@LaunchedEffect
+                if (navigation != loginNavigation.get() || handledRetry != loginRetry) {
+                    identityReadySince = 0L
+                    continue
+                }
                 val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
                 if (obj != null && (!localOnly || obj.optString("state") == "ready")) {
                     val state = obj.optString("state")
