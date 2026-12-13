@@ -1,6 +1,6 @@
 // Only compiled into the test binary in the runner's temporary source tree.
 use super::*;
-use lindo_ech::lab::{CUT, LIMIT, OTP, PROBES, SHIELD};
+use lindo_ech::lab::{CUT, LIMIT, OTP, OTP_ABORTS, OTP_NAVIGATIONS, PROBES, SHIELD};
 use std::sync::atomic::Ordering::SeqCst;
 
 fn set_proxy(on: bool) {
@@ -19,12 +19,12 @@ fn set_proxy(on: bool) {
 
 // The local test issuer replaces the external browser. Everything after the
 // encrypted redirect (nonce verification, OTP, WebView2, save/restore) is real.
-fn callback(engine: &BridgeEngine) -> String {
+fn callback(engine: &BridgeEngine, token: &str) -> String {
     use base64::Engine as _;
     use rsa::{pkcs8::DecodePublicKey, Pkcs1v15Encrypt, RsaPublicKey};
     let (pem, private_base64) = crate::crypto_rsa::generate_rsa_keypair().unwrap();
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let payload = json!({"nonce": nonce, "one_time_password":"fixture"}).to_string();
+    let payload = json!({"nonce": nonce, "one_time_password":token}).to_string();
     let public = RsaPublicKey::from_public_key_pem(&pem).unwrap();
     let bytes = public.encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, payload.as_bytes()).unwrap();
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -120,20 +120,26 @@ async fn check(app: AppHandle, engine: Arc<BridgeEngine>) {
     let old = lindo_ech::current_gateway_route_mode();
     assert!(port > 0 && old.is_some() && old != Some(EchDirect));
     let cb = if case == "otp" {
-        let initial = callback(&engine);
+        let initial = callback(&engine, "first");
         let result = engine.handle_auth_redirect(&app, &initial).await;
         eprintln!("LAB first callback via broken upstream={result:?}");
         assert!(result.is_err() && engine.state.lock().unwrap().current_user.is_none());
         assert!(!engine.state.lock().unwrap().account_change_pending);
         assert_eq!(OTP.load(SeqCst), 0);
-        Some(callback(&engine))
+        assert_eq!(OTP_NAVIGATIONS.load(SeqCst), 1);
+        assert!(OTP_ABORTS.load(SeqCst) > 0);
+        eprintln!("LAB first grant app_navigations=1 failed_network_gets={} accepted=0", OTP_ABORTS.load(SeqCst));
+        Some(callback(&engine, "second"))
     } else { None };
+    let failed_gets = OTP_ABORTS.load(SeqCst);
     let cuts = CUT.load(SeqCst);
     set_proxy(false);
     let switched = Instant::now();
     let recovered = if let Some(cb) = cb {
         let result = engine.handle_auth_redirect(&app, &cb).await;
-        eprintln!("LAB second encrypted callback={result:?}");
+        eprintln!("LAB second encrypted callback={result:?} app_navigations={} failed_network_gets={} accepted={}",
+            OTP_NAVIGATIONS.load(SeqCst) - 1, OTP_ABORTS.load(SeqCst) - failed_gets, OTP.load(SeqCst));
+        assert_eq!(OTP_NAVIGATIONS.load(SeqCst), 2);
         matches!(result, Ok(true))
     } else {
         let result = get(&engine, &app, "about.json", probe).await;

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 pub static CUT: AtomicUsize = AtomicUsize::new(0);
+pub static OTP_ABORTS: AtomicUsize = AtomicUsize::new(0);
+pub static OTP_NAVIGATIONS: AtomicUsize = AtomicUsize::new(0);
 pub static OTP: AtomicUsize = AtomicUsize::new(0);
 pub static LIMIT: AtomicUsize = AtomicUsize::new(0);
 pub static SHIELD: AtomicUsize = AtomicUsize::new(0);
@@ -47,17 +49,25 @@ pub fn pool(doh: Arc<DohResolver>, ca: Arc<CaAuthority>) -> Arc<UpstreamPool> {
                             line.contains("_t=fixture_session") { signed_in = true; }
                     }
                     let path = first.split_whitespace().nth(1).unwrap_or("").split('?').next().unwrap();
+                    // The runtime may also send its own startup traffic to Xray.
+                    // Only count forum navigations. Never log arbitrary browser URLs.
+                    if !matches!(path, "/about" | "/about.json" | "/confirmed" | "/session/current.json" |
+                        "/lab-limit.json" | "/lab-shield.json") && !path.starts_with("/session/otp/") {
+                        let _ = tls.shutdown();
+                        return;
+                    }
                     let safe_path = if path.starts_with("/session/otp/") { "/session/otp/[fixture]" } else { path };
                     eprintln!("LAB origin proxy={via_proxy} ech={ech} path={safe_path} authenticated={signed_in}");
                     if via_proxy {
                         // Xray and TLS both worked. Simulate a broken outbound before any HTTP response.
                         CUT.fetch_add(1, SeqCst);
+                        if path.starts_with("/session/otp/") { OTP_ABORTS.fetch_add(1, SeqCst); }
                         std::thread::sleep(Duration::from_millis(350));
                         let _ = tls.shutdown();
                         return;
                     }
                     let (status, headers, body) = match path {
-                        "/session/otp/fixture" if OTP.fetch_add(1, SeqCst) == 0 => (
+                        "/session/otp/second" if OTP.fetch_add(1, SeqCst) == 0 => (
                             "302 Found",
                             "Location: /confirmed\r\nSet-Cookie: _t=fixture_session; Secure; HttpOnly; Path=/\r\n", ""),
                         "/confirmed" if signed_in => (

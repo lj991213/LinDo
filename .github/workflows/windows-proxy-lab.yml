@@ -84,6 +84,7 @@ jobs:
             desktop-tauri/src-tauri -> target
             native-ech -> target
           key: regression-windows-latest
+          shared-key: windows
           save-if: false
       - name: Install NASM
         run: |

@@ -55,6 +55,9 @@ def stage(path, version):
     replace(doh, signature, signature + '\n        if cfg!(windows) { return Err("offline lab".into()); }')
     replace(desktop / 'src/legacy.rs', 'let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));\n    let dir = base.join(".lindo");',
             'let dir = std::path::PathBuf::from(std::env::var_os("LINDO_LAB_HOME").unwrap());')
+    # A transport-level retry of a GET is distinct from a second app navigation.
+    replace(desktop / 'src/win_webview_bridge.rs', 'wv.navigate(parsed)',
+            'if parsed.path().starts_with("/session/otp/") { lindo_ech::lab::OTP_NAVIGATIONS.fetch_add(1, Ordering::SeqCst); }\n            wv.navigate(parsed)')
     with (desktop / 'src/bridge.rs').open('a', encoding='utf-8') as f:
         f.write('\n#[cfg(all(test, windows))]\n#[path = "lab.rs"] mod lab;\n')
     (desktop / 'src/lab.rs').write_bytes((LAB / 'journey.rs').read_bytes())
