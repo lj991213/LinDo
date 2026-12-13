@@ -39,18 +39,83 @@ async fn get(engine: &BridgeEngine, app: &AppHandle, path: &str, header: &str) -
     engine.request(app, &format!("https://linux.do/{path}"), "GET", None, headers).await
 }
 
+// Fault injection in the isolated WebView2 only, before any HTTP response.
+// Chromium generates the navigation event. No LinDo status or error is stubbed.
+async fn cdp(window: &tauri::WebviewWindow, method: &'static str, args: Value) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::HSTRING;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window.with_webview(move |webview| unsafe {
+        let Ok(core) = webview.controller().CoreWebView2() else { return };
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, _| {
+            let _ = tx.send(hr.is_ok());
+            Ok(())
+        }));
+        let _ = core.CallDevToolsProtocolMethod(&HSTRING::from(method),
+            &HSTRING::from(args.to_string().as_str()), &handler);
+    }).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(4), rx).await.unwrap().unwrap(), "{method}");
+}
+
+async fn abort_document(app: &AppHandle) -> tokio::task::JoinHandle<()> {
+    use webview2_com::{take_pwstr, DevToolsProtocolEventReceivedEventHandler};
+    use windows_core::{HSTRING, PWSTR};
+    native_call("init", json!({}), 10).await.unwrap();
+    let view = app.get_webview_window("lindo-bridge-host").unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    view.with_webview(move |webview| unsafe {
+        let Ok(core) = webview.controller().CoreWebView2() else { return };
+        let Ok(events) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Fetch.requestPaused")) else { return };
+        let mut sender = Some(tx);
+        let paused = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, event| {
+            if let Some(event) = event {
+                let mut raw = PWSTR::null();
+                event.ParameterObjectAsJson(&mut raw)?;
+                if let Ok(data) = serde_json::from_str::<Value>(&take_pwstr(raw)) {
+                    if data["request"]["url"] == "https://linux.do/about" {
+                        if let Some(sender) = sender.take() {
+                            let _ = sender.send(data["requestId"].clone());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        let _ = events.add_DevToolsProtocolEventReceived(&paused, &mut token);
+    }).unwrap();
+    cdp(&view, "Fetch.enable", json!({"patterns":[{"urlPattern":"https://linux.do/about","resourceType":"Document"}]})).await;
+    tokio::spawn(async move {
+        let request = tokio::time::timeout(Duration::from_secs(4), rx).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        cdp(&view, "Fetch.failRequest", json!({"requestId":request,"errorReason":"ConnectionAborted"})).await;
+        cdp(&view, "Fetch.disable", json!({})).await;
+    })
+}
+
 async fn check(app: AppHandle, engine: Arc<BridgeEngine>) {
     use lindo_ech::proxy::GatewayRouteMode::EchDirect;
     let baseline = std::env::var("LINDO_LAB_VERSION").unwrap() == "old";
     let case = std::env::var("LINDO_LAB_CASE").unwrap();
     let probe = "X-LinDo-Connection-Probe";
     set_proxy(true);
+    let abort = if case == "aborted" { Some(abort_document(&app).await) } else { None };
     let start = Instant::now();
     let first = get(&engine, &app, "about.json", probe).await;
     let st = native_call("status", json!({}), 5).await.unwrap();
     eprintln!("LAB initial test={}ms err={:?} http={} code={} upstream_cuts={}",
         start.elapsed().as_millis(), first.as_ref().err(), st["mainFrameStatus"], st["navigationErrorCode"], CUT.load(SeqCst));
-    assert!(first.is_err() && CUT.load(SeqCst) > 0 && PROBES.load(SeqCst) == 0);
+    assert!(first.is_err() && PROBES.load(SeqCst) == 0 && st["mainFrameStatus"] == 0);
+    if let Some(task) = abort {
+        task.await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(11));
+        assert!(st["navigationErrorCode"] == 9 || st["error"].as_str().is_some_and(|s| s.contains("(9)")));
+        assert_eq!(CUT.load(SeqCst), 0);
+        assert!(!engine.inner.lock().unwrap().verifying);
+        eprintln!("LAB CDP ConnectionAborted injected -> real WebView2 code 9, HTTP 0");
+    } else {
+        assert!(CUT.load(SeqCst) > 0);
+    }
     let port = lindo_ech::current_gateway_port();
     let old = lindo_ech::current_gateway_route_mode();
     assert!(port > 0 && old.is_some() && old != Some(EchDirect));
@@ -88,7 +153,7 @@ async fn check(app: AppHandle, engine: Arc<BridgeEngine>) {
         return;
     }
     assert!(recovered && active == Some(EchDirect) && ech > 0 && CUT.load(SeqCst) == cuts);
-    if case == "probe" {
+    if case != "otp" {
         assert_eq!(PROBES.load(SeqCst), 1);
         return;
     }

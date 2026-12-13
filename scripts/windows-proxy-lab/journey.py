@@ -121,7 +121,7 @@ def main():
         cargo = ['cargo', 'test', '--offline', '--lib', 'virtual_windows_login_journey']
         subprocess.run([*cargo, '--no-run'], cwd=desktop, env=env, check=True)
         with windows_fixture(path):
-            for case in ('probe', 'otp'):
+            for case in ('probe', 'otp', 'aborted'):
                 print(f'Windows virtual journey {version} {case}', flush=True)
                 env.update(LINDO_LAB_HOME=str(path / case), LINDO_LAB_CASE=case, LINDO_LAB_VERSION=version)
                 result = subprocess.run([*cargo, '--', '--ignored', '--nocapture', '--test-threads=1'],
