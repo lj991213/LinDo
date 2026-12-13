@@ -1146,15 +1146,18 @@ impl BootstrapFlights {
     }
 }
 
-/// Only include the native error number and a coarse tunnel observation in the
-/// report. Site windows can contain an OTP, so never log the URL or document.
+// WebView2's Unknown is a real failure with value zero when IsSuccess is false.
+// Reserve a distinct value for a new navigation or a received HTTP response.
+#[cfg(any(windows, test))]
+pub(crate) const NO_NAVIGATION_ERROR: i32 = -1;
+
 #[cfg(any(windows, test))]
 pub(crate) fn windows_navigation_notice(code: i32, stage: Option<&str>) -> String {
-    if code == 9 {
-        if stage.is_some() {
-            return "连接中断，当前使用系统代理，请检查代理后重试（WebView2 9）".into();
-        }
-        return "连接中断，请检查网络后重试（WebView2 9）".into();
+    if code == NO_NAVIGATION_ERROR { return String::new(); }
+    if matches!(code, 0 | 9) {
+        let reason = if code == 9 { "连接中断" } else { "连接未完成" };
+        let action = if stage.is_some() { "请检查系统代理后重试" } else { "请检查网络后重试" };
+        return format!("{reason}，{action}（WebView2 {code}）");
     }
     format!("WebView2 导航失败 ({code})")
 }
@@ -5805,8 +5808,8 @@ impl BridgeEngine {
             if !loading && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
                 if closed { return Ok(SiteWindowResult::Closed); }
                 #[cfg(windows)]
-                if status["navigationErrorCode"].as_i64() == Some(9) {
-                    return Err(windows_navigation_notice(9, lindo_ech::proxy::recent_forum_proxy_stage()));
+                if let Some(code @ (0 | 9)) = status["navigationErrorCode"].as_i64() {
+                    return Err(windows_navigation_notice(code as i32, lindo_ech::proxy::recent_forum_proxy_stage()));
                 }
                 return Err("站点页面未能加载，请检查连接后重试".into());
             }
@@ -7706,6 +7709,24 @@ mod tests {
         }}).await;
         drop(round);
         assert!(next.join(key, false, now + super::BOOTSTRAP_FAILURE_COALESCE).result.get().is_none());
+    }
+
+    #[test]
+    fn windows_unknown_failure_is_distinct_from_idle_and_from_a_real_response() {
+        assert!(super::windows_navigation_notice(-1, None).is_empty());
+        for code in [0, 9] {
+            let message = super::windows_navigation_notice(code, Some("closed_before_reply"));
+            assert!(message.contains("系统代理"));
+            assert!(super::bootstrap_navigation_error(&json!({
+                "mainFrameStatus":0, "error":message,
+            })).is_some());
+        }
+        let idle = super::windows_navigation_notice(-1, Some("established"));
+        for code in [200, 403, 429] {
+            assert!(super::bootstrap_navigation_error(&json!({
+                "mainFrameStatus":code, "error":idle,
+            })).is_none());
+        }
     }
 
     #[test]

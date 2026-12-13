@@ -68,7 +68,10 @@ static class Lab {
             Require(nativeError <= 0 && gatewayError <= 0);
             abort = false;
             Require(await Navigate(window, gateway, "gateway-recovered") == 200);
-            Require(await Navigate(window, gateway, "limited") == 429 && count429 == 1);
+            Require(await Navigate(window, Proxy, "native-after-tls") <= 0);
+            Require(await Navigate(window, gateway, "gateway-after-tls") <= 0);
+            Require(await Navigate(window, gateway, "gateway-session") == 200);
+            Require(count429 == 1);
         } finally {
             if (!core.HasExited) core.Kill(true);
             await core.WaitForExitAsync();
@@ -95,14 +98,30 @@ static class Lab {
         };
         var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(root, name), options);
         await view.EnsureCoreWebView2Async(env);
+        if (name == "gateway-session") {
+            // Keep the same profile and WebView2 instance across a local synthetic
+            // login, a server limit and a user-initiated follow-up.
+            Require(await Load(view, "fixture-login", "login") == 200);
+            Require(await Load(view, "limited", "limited") == 429);
+            await Task.Delay(1050);
+            return await Load(view, "session-intact", "session");
+        }
+        return await Load(view, name, name.EndsWith("-after-tls") ? "abort" : "about");
+    }
+
+    static async Task<int> Load(WebView2 view, string name, string path) {
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var watch = Stopwatch.StartNew();
-        view.CoreWebView2.NavigationCompleted += (_, e) => {
+        void Completed(object sender, CoreWebView2NavigationCompletedEventArgs e) {
             Console.WriteLine($"{name} success={e.IsSuccess} HTTP={e.HttpStatusCode} error={e.WebErrorStatus} ({(int)e.WebErrorStatus}) ms={watch.ElapsedMilliseconds}");
+            if (e.IsSuccess && e.HttpStatusCode == 0) return;
             done.TrySetResult(e.HttpStatusCode > 0 ? e.HttpStatusCode : -(int)e.WebErrorStatus);
-        };
-        view.CoreWebView2.Navigate("https://forum.test/" + (name == "limited" ? "limited" : "about"));
-        return await done.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        view.CoreWebView2.NavigationCompleted += Completed;
+        try {
+            view.CoreWebView2.Navigate("https://forum.test/" + path);
+            return await done.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        } finally { view.CoreWebView2.NavigationCompleted -= Completed; }
     }
 
     static async Task Serve(TcpListener listener, X509Certificate2 cert, bool slow) {
@@ -133,10 +152,25 @@ static class Lab {
             using var request = new StreamReader(tls, Encoding.ASCII, false, 1024, true);
             var line = await request.ReadLineAsync();
             Console.WriteLine($"origin path={line?.Split(' ').ElementAtOrDefault(1)?.Split('?')[0]}");
-            while (!string.IsNullOrEmpty(await request.ReadLineAsync())) {}
-            bool limited = line?.StartsWith("GET /limited ") == true;
-            if (limited) Interlocked.Increment(ref count429);
-            var status = limited ? "429 Too Many Requests\r\nRetry-After: 5" : "200 OK";
+            bool signedIn = false;
+            string header;
+            while (!string.IsNullOrEmpty(header = await request.ReadLineAsync())) {
+                if (header.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)
+                    && header.Contains("lab_session=present")) signedIn = true;
+            }
+            if (line?.StartsWith("GET /abort ") == true) {
+                await tls.ShutdownAsync();
+                return;
+            }
+            var status = "200 OK";
+            if (line?.StartsWith("GET /login ") == true) {
+                status += "\r\nSet-Cookie: lab_session=present; Secure; HttpOnly; Path=/";
+            } else if (line?.StartsWith("GET /limited ") == true) {
+                Interlocked.Increment(ref count429);
+                status = "429 Too Many Requests\r\nRetry-After: 1";
+            } else if (line?.StartsWith("GET /session ") == true && !signedIn) {
+                status = "401 Unauthorized";
+            }
             await tls.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"));
         } catch (Exception e) { Console.WriteLine($"origin: {e.GetType().Name} {e.GetBaseException().Message}"); }
     }
