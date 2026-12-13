@@ -1318,6 +1318,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_proxy_records_connect_stage_without_reply_or_credentials() {
+        let _serial = global_test_lock().lock().await;
+        let (cert, key) = ca::generate_root_ca_pem().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let mode = proxy::GatewayRouteMode::SystemPassThroughSpec {
+            spec: proxy::SystemProxySpec::Proxy {
+                proxy: proxy::UpstreamProxy::from_socket_addr(proxy_addr),
+                bypass: vec![],
+            },
+        };
+        let port = start_gateway_with_mode(&cert, &key, 0, false, mode).unwrap();
+        let upstream = tokio::spawn(async move {
+            for accepted in [false, true] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(sock.read_u8().await.unwrap());
+                }
+                assert!(req.starts_with(b"CONNECT linux.do:443 HTTP/1.1"));
+                if accepted {
+                    sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                    let mut buf = [0; 5];
+                    sock.read_exact(&mut buf).await.unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 407 private-proxy-message\r\n\r\n").await.unwrap();
+                }
+            }
+        });
+        for (stage, code) in [("connect_rejected", 502), ("closed_before_reply", 200)] {
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            client.write_all(b"CONNECT linux.do:443 HTTP/1.1\r\nHost: linux.do:443\r\n\r\n").await.unwrap();
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"\r\n\r\n") {
+                reply.push(client.read_u8().await.unwrap());
+            }
+            assert!(reply.starts_with(format!("HTTP/1.1 {code}").as_bytes()));
+            if code == 200 { client.write_all(b"hello").await.unwrap(); }
+            client.shutdown().await.unwrap();
+            client.read_to_end(&mut reply).await.unwrap();
+            let status = get_status_json();
+            assert!(!status.contains("private-proxy-message"));
+            let data: serde_json::Value = serde_json::from_str(&status).unwrap();
+            assert_eq!(data["forumProxyStage"], stage);
+            assert_eq!(data["routeMode"], "system_passthrough");
+        }
+        upstream.await.unwrap();
+        notify_network_changed();
+        let status: serde_json::Value = serde_json::from_str(&get_status_json()).unwrap();
+        assert!(status["forumProxyStage"].is_null());
+        stop_gateway();
+    }
+
+    #[tokio::test]
     async fn test_system_passthrough_mode_bypasses_mitm_and_chains_http_proxy() {
         let _serial = global_test_lock().lock().await;
         let (gw_ca_pem, gw_ca_key) = ca::generate_root_ca_pem().unwrap();

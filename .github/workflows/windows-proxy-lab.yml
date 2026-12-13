@@ -46,9 +46,9 @@ jobs:
       - name: Desktop Rust
         working-directory: desktop-tauri/src-tauri
         run: cargo test --locked --lib
-      - name: Gateway, proxy and ECH regressions
-        working-directory: native-ech
-        run: cargo test --locked --lib
+      - name: Re-check the effective route on a new navigation
+        working-directory: desktop-tauri/src-tauri
+        run: cargo test --locked --lib windows_loopback_webview_retry -- --ignored --nocapture --test-threads=1
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -63,4 +63,8 @@ jobs:
         working-directory: desktop-tauri/src-tauri
         run: |
           $env:LINDO_WIN_LAB = Resolve-Path ..\..\scripts\windows-proxy-lab
-          cargo test --locked --lib windows_loopback_webview -- --ignored --nocapture --test-threads=1
+          cargo test --locked --lib ech_desktop::windows_loopback_webview -- --ignored --nocapture --test-threads=1
+      - name: Gateway, proxy and ECH regressions
+        if: always()
+        working-directory: native-ech
+        run: cargo test --locked --lib

@@ -7564,6 +7564,39 @@ pub(crate) fn resolve_proactive_cf_presentation(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "Run only in the disposable Windows proxy lab"]
+    async fn windows_loopback_webview_retry_rechecks_a_removed_proxy_before_navigation() {
+        use crate::ech_desktop::{build_system_route_for_env, detect_net_env};
+        let mut initial = PersistedState::default();
+        initial.preferences.ech_routing_mode = "system_default".to_string();
+        let engine = BridgeEngine::new(initial);
+        {
+            // Failed bootstrap, then the user disabled the proxy before the watcher tick.
+            let mut rt = engine.inner.lock().unwrap();
+            rt.initialized = true;
+            rt.last_seeded_token.clear();
+        }
+        let current = detect_net_env();
+        let mut stale = current.clone();
+        stale.sys_proxy = true;
+        stale.http_proxy = Some("127.0.0.1:10808".parse().unwrap());
+        stale.upstream_proxy = None;
+        stale.pac_url = None;
+        let (cert, key) = lindo_ech::ca::generate_root_ca_pem().unwrap();
+        let old = build_system_route_for_env(&stale);
+        let expected = build_system_route_for_env(&current);
+        assert_ne!(old, expected);
+        lindo_ech::start_gateway_with_mode(&cert, &key, 0, false, old).unwrap();
+        // No AppHandle here. Exercise the real production path up to the WebView boundary.
+        let err = engine.ensure_ready(false).await.unwrap_err();
+        assert!(err.contains("AppHandle"), "{err}");
+        let selected = lindo_ech::current_gateway_route_mode();
+        lindo_ech::stop_gateway();
+        assert_eq!(selected, Some(expected), "manual retry retained the previous proxy");
+    }
+
     #[tokio::test]
     async fn startup_failure_is_available_to_late_automatic_callers_and_manual_retry_starts_a_new_flight() {
         let flights = super::BootstrapFlights::default();
