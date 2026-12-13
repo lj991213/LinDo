@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 32
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -68,3 +69,7 @@ jobs:
         if: always()
         working-directory: native-ech
         run: cargo test --locked --lib
+      - name: Windows Tauri login after a real system proxy change (beta.2 and candidate)
+        env:
+          LINDO_RUNNER_ENV: ${{ runner.environment }}
+        run: python scripts/windows-proxy-lab/journey.py
