@@ -644,6 +644,7 @@ jobs:
               exit 1
             fi
           fi
+          python3 scripts/verify_android_bytecode.py --apk "$APK_SRC" --require-apk
           cp "$APK_SRC" "dist-android/lindo-${VER_NAME}-build${VER_CODE}.apk"
           ls -lh dist-android/
 

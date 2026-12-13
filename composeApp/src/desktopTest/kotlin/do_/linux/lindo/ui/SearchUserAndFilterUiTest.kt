@@ -9,12 +9,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.runDesktopComposeUiTest
+import androidx.compose.ui.test.InternalTestApi
+import androidx.compose.ui.test.runInternalSkikoComposeUiTest
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import java.util.concurrent.CopyOnWriteArrayList
-import javax.swing.SwingUtilities
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -45,16 +46,14 @@ class SearchUserAndFilterUiTest {
         RecentSearches.restore(null)
     }
 
-    private fun <T> edt(block: () -> T): T {
-        if (SwingUtilities.isEventDispatchThread()) return block()
-        var result: Result<T>? = null
-        SwingUtilities.invokeAndWait { result = runCatching(block) }
-        return result!!.getOrThrow()
-    }
-
     @Test
+    @OptIn(InternalTestApi::class, androidx.compose.ui.InternalComposeUiApi::class)
     fun searchSupportsUserScopeAutoRefreshOnSortAndFilterAndAuthorAutocomplete() =
-        runDesktopComposeUiTest(width = 520, height = 820) {
+        // The default unconfined dispatcher can resume a search result on the IO
+        // thread during LazyColumn measurement. Schedule UI updates on test frames.
+        runInternalSkikoComposeUiTest(
+            width = 520, height = 820, coroutineDispatcher = StandardTestDispatcher()
+        ) {
             val searchUrls = CopyOnWriteArrayList<String>()
             val userUrls = CopyOnWriteArrayList<String>()
             UserApiKeyAuthManager.requireBrowserTransportOnly = true
@@ -93,50 +92,54 @@ class SearchUserAndFilterUiTest {
             }
 
             // 1. Search "@wpd" in All scope -> inline user chip appears from /u/search/users.json
-            edt {
-                onNode(hasSetTextAction()).performTextInput("@wpd")
-                onNode(hasSetTextAction()).performImeAction()
+            onNode(hasSetTextAction()).performTextInput("@wpd")
+            onNode(hasSetTextAction()).performImeAction()
+            // Query from the test thread so Compose can hand frames back to the EDT
+            // while async search results are pending. Do not wrap idle waits in invokeAndWait.
+            fun waitForVisible(tag: String) {
+                waitUntil(timeoutMillis = 5000) {
+                    try {
+                        onNodeWithTag(tag).assertIsDisplayed()
+                        true
+                    } catch (_: AssertionError) {
+                        false // The result may not have arrived yet.
+                    }
+                }
             }
-            waitUntil(timeoutMillis = 5000) {
-                edt { runCatching { onNodeWithTag("search_user_hit_wpd").assertIsDisplayed(); true }.getOrDefault(false) }
-            }
+            waitForVisible("search_user_hit_wpd")
 
             // 2. Click sort tab "最多浏览" -> auto-refreshes without clearing to prompt text
             val beforeSortCount = searchUrls.size
-            edt { onNodeWithText("最多浏览").performClick() }
+            onNodeWithText("最多浏览").performClick()
             waitUntil(timeoutMillis = 5000) { searchUrls.size > beforeSortCount }
             assertTrue(searchUrls.last().contains("order%3Aviews"))
-            edt { onNodeWithText("点击搜索或按回车查看结果").assertDoesNotExist() }
+            onNodeWithText("点击搜索或按回车查看结果").assertDoesNotExist()
 
             // 3. Click discrete filter "仅搜标题" -> auto-refreshes immediately
             val beforeFilterCount = searchUrls.size
-            edt { onNodeWithText("仅搜标题").performClick() }
+            onNodeWithText("仅搜标题").performClick()
             waitUntil(timeoutMillis = 5000) { searchUrls.size > beforeFilterCount }
             assertTrue(searchUrls.last().contains("in%3Atitle"))
-            edt { onNodeWithText("点击搜索或按回车查看结果").assertDoesNotExist() }
+            onNodeWithText("点击搜索或按回车查看结果").assertDoesNotExist()
 
             // 4. Switch to Users scope -> displays user cards with "看主页" & "看他的帖子"
-            edt { onNodeWithTag("search_scope_users").performClick() }
-            waitUntil(timeoutMillis = 5000) {
-                edt { runCatching { onNodeWithTag("search_user_card_wpd").assertIsDisplayed(); true }.getOrDefault(false) }
-            }
-            edt { onNodeWithTag("search_user_profile_wpd").performClick() }
+            onNodeWithTag("search_scope_users").performClick()
+            waitForVisible("search_user_card_wpd")
+            onNodeWithTag("search_user_profile_wpd").performClick()
             assertEquals(listOf("wpd"), inspectedUsers.toList())
 
             // 5. Tap "看他的帖子" -> switches back to All scope and searches @wpd posts
             val beforeAuthorPosts = searchUrls.size
-            edt { onNodeWithTag("search_user_posts_wpd").performClick() }
+            onNodeWithTag("search_user_posts_wpd").performClick()
             waitUntil(timeoutMillis = 5000) { searchUrls.size > beforeAuthorPosts }
             assertTrue(searchUrls.last().contains("%40wpd"))
 
             // 6. Author filter autocomplete inside expanded advanced panel
-            edt { onNodeWithTag("search_filter_author").performTextInput("_d") }
+            onNodeWithTag("search_filter_author").performTextInput("_d")
             mainClock.advanceTimeBy(350L)
-            waitUntil(timeoutMillis = 5000) {
-                edt { runCatching { onNodeWithTag("search_author_suggestion_wpd_dev").assertIsDisplayed(); true }.getOrDefault(false) }
-            }
+            waitForVisible("search_author_suggestion_wpd_dev")
             val beforePickAuthor = searchUrls.size
-            edt { onNodeWithTag("search_author_suggestion_wpd_dev").performClick() }
+            onNodeWithTag("search_author_suggestion_wpd_dev").performClick()
             waitUntil(timeoutMillis = 5000) { searchUrls.size > beforePickAuthor }
             assertTrue(searchUrls.last().contains("%40wpd_dev"))
             assertTrue(userUrls.isNotEmpty())
