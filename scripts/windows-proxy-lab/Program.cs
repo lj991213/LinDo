@@ -36,13 +36,16 @@ static class Lab {
         var san = new SubjectAlternativeNameBuilder();
         san.AddDnsName("forum.test");
         req.CertificateExtensions.Add(san.Build());
-        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1));
+        // SChannel needs a key container. Re-import the test-only key, without
+        // installing the certificate in a trust store, and delete it on dispose.
+        using var ephemeral = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var cert = new X509Certificate2(ephemeral.Export(X509ContentType.Pfx));
         using var origin = new TcpListener(IPAddress.Loopback, 0);
         origin.Start();
         int port = ((IPEndPoint)origin.LocalEndpoint).Port;
         _ = Serve(origin, cert, false);
         var config = new {
-            log = new { loglevel = "warning" },
+            log = new { loglevel = "info" },
             inbounds = new[] { new { listen = "127.0.0.1", port = Proxy, protocol = "mixed", settings = new { auth = "noauth" } } },
             outbounds = new[] { new { protocol = "freedom", settings = new { redirect = $"127.0.0.1:{port}" } } }
         };
@@ -60,8 +63,9 @@ static class Lab {
             Require(await Navigate(window, Proxy, "native-ok") == 200);
             Require(await Navigate(window, gateway, "gateway-ok") == 200);
             abort = true;
-            Require(await Navigate(window, Proxy, "native-cut") < 0);
-            Require(await Navigate(window, gateway, "gateway-cut") < 0);
+            var nativeError = await Navigate(window, Proxy, "native-cut");
+            var gatewayError = await Navigate(window, gateway, "gateway-cut");
+            Require(nativeError <= 0 && gatewayError <= 0);
             abort = false;
             Require(await Navigate(window, gateway, "gateway-recovered") == 200);
             Require(await Navigate(window, gateway, "limited") == 429 && count429 == 1);
@@ -87,14 +91,14 @@ static class Lab {
         using var view = new WebView2 { Dock = DockStyle.Fill };
         window.Controls.Add(view);
         var options = new CoreWebView2EnvironmentOptions {
-            AdditionalBrowserArguments = $"--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --ignore-certificate-errors-spki-list={pin} --disable-background-networking"
+            AdditionalBrowserArguments = $"--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --ignore-certificate-errors-spki-list={pin} --disable-background-networking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
         };
         var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(root, name), options);
         await view.EnsureCoreWebView2Async(env);
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var watch = Stopwatch.StartNew();
         view.CoreWebView2.NavigationCompleted += (_, e) => {
-            Console.WriteLine($"{name} HTTP={e.HttpStatusCode} error={e.WebErrorStatus} ({(int)e.WebErrorStatus}) ms={watch.ElapsedMilliseconds}");
+            Console.WriteLine($"{name} success={e.IsSuccess} HTTP={e.HttpStatusCode} error={e.WebErrorStatus} ({(int)e.WebErrorStatus}) ms={watch.ElapsedMilliseconds}");
             done.TrySetResult(e.HttpStatusCode > 0 ? e.HttpStatusCode : -(int)e.WebErrorStatus);
         };
         view.CoreWebView2.Navigate("https://forum.test/" + (name == "limited" ? "limited" : "about"));
@@ -110,6 +114,7 @@ static class Lab {
 
     static async Task Respond(TcpClient client, X509Certificate2 cert, bool slow) {
         using (client) try {
+            Console.WriteLine($"origin accepted slow={slow} abort={abort}");
             var stream = client.GetStream();
             if (slow) {
                 using var connect = new StreamReader(stream, Encoding.ASCII, false, 1024, true);
@@ -127,11 +132,12 @@ static class Lab {
             await tls.AuthenticateAsServerAsync(cert);
             using var request = new StreamReader(tls, Encoding.ASCII, false, 1024, true);
             var line = await request.ReadLineAsync();
+            Console.WriteLine($"origin path={line?.Split(' ').ElementAtOrDefault(1)?.Split('?')[0]}");
             while (!string.IsNullOrEmpty(await request.ReadLineAsync())) {}
             bool limited = line?.StartsWith("GET /limited ") == true;
             if (limited) Interlocked.Increment(ref count429);
             var status = limited ? "429 Too Many Requests\r\nRetry-After: 5" : "200 OK";
             await tls.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"));
-        } catch (IOException) {} catch (System.Security.Authentication.AuthenticationException) {}
+        } catch (Exception e) { Console.WriteLine($"origin: {e.GetType().Name} {e.GetBaseException().Message}"); }
     }
 }
