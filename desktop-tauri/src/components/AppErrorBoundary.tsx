@@ -1,9 +1,11 @@
 import { DiagnosticTimeRange } from "./DiagnosticTimeRange";
 import React from "react";
 import {
+  buildDiagReport,
   type DiagnosticHours,
   DESKTOP_APP_VERSION,
   exportDiagLogToFile,
+  fetchDiagRuntimeSnapshot,
   getEffectiveDesktopAppVersion,
   recordErrorBoundaryCrash,
   redactDiagText,
@@ -75,6 +77,21 @@ export class AppErrorBoundary extends React.Component<
         exportStatus: savedPath ? `已导出诊断日志：${savedPath}` : "已导出诊断日志",
       });
     } catch {
+      try {
+        const version = getEffectiveDesktopAppVersion(DESKTOP_APP_VERSION);
+        const snapshot = await fetchDiagRuntimeSnapshot();
+        const report = buildDiagReport(version, false, "ALL", snapshot, undefined, this.state.hours);
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(report);
+          this.setState({
+            exportBusy: false,
+            exportStatus: "导出文件失败，已将所选时间范围的诊断报告复制到剪贴板",
+          });
+          return;
+        }
+      } catch {
+        // ignore clipboard failure
+      }
       this.setState({
         exportBusy: false,
         exportStatus: "导出失败，请重新加载后在「设置 → 诊断日志」中导出",
@@ -152,12 +169,14 @@ export class AppErrorBoundary extends React.Component<
           </div>
           <dialog ref={this.exportDialog} aria-label="导出日志？"
             className="lindo-settings-confirm">
-            <strong>导出日志？</strong>
-            <DiagnosticTimeRange hours={this.state.hours} onChange={hours => this.setState({hours})}/>
-            <div className="lindo-settings-actions">
-              <button type="button" className="lindo-settings-button" onClick={() => this.exportDialog.current?.close?.()}>取消</button>
-              <button type="button" data-testid="crash-export-confirm" className="lindo-settings-button is-primary"
-                onClick={() => { this.exportDialog.current?.close?.(); void this.handleExportDiag(); }}>导出</button>
+            <div className="lindo-settings-confirm-body">
+              <strong>导出日志？</strong>
+              <DiagnosticTimeRange hours={this.state.hours} onChange={hours => this.setState({hours})}/>
+              <div className="lindo-settings-actions">
+                <button type="button" className="lindo-settings-button" onClick={() => this.exportDialog.current?.close?.()}>取消</button>
+                <button type="button" data-testid="crash-export-confirm" className="lindo-settings-button is-primary"
+                  onClick={() => { this.exportDialog.current?.close?.(); void this.handleExportDiag(); }}>导出</button>
+              </div>
             </div>
           </dialog>
           {this.state.exportStatus && (

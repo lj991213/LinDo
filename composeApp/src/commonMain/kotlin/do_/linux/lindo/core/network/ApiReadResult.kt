@@ -6,6 +6,8 @@ import java.io.IOException
 
 class ApiMutationException(message: String) : IOException(message)
 
+internal class DiagnosticSendException(val notice: String, cause: Throwable? = null) : IllegalStateException(notice, cause)
+
 internal sealed interface PostSubmission<out T> {
     data class Published<T>(val value: T) : PostSubmission<T>
     data object PendingReview : PostSubmission<Nothing>

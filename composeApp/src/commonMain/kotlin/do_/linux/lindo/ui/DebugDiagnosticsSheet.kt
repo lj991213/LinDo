@@ -22,8 +22,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,13 +39,16 @@ import do_.linux.lindo.core.diagnostics.DiagnosticLevel
 import do_.linux.lindo.core.diagnostics.DiagnosticLogEntry
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.CookieSentinel
+import do_.linux.lindo.core.network.DiagnosticSendException
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.ui.components.LinDoIcons
 import do_.linux.lindo.core.site.AuthorFeedbackSpec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -277,11 +282,11 @@ private fun ConfirmLogExport(
     canSend: Boolean, dismiss: () -> Unit, confirm: (Boolean, DiagnosticTimeRange) -> Unit
 ) {
     val palette = LocalPalette.current
-    var send by remember(canSend) { mutableStateOf(canSend) }
+    var send by remember(canSend) { mutableStateOf(false) }
     var range by remember { mutableStateOf(DiagnosticTimeRange.ALL) }
     SettingsConfirmation(
         title = "导出日志？",
-        confirmLabel = if (send) "导出并发送" else "导出",
+        confirmLabel = if (send && canSend) "导出并发送" else "导出",
         onDismiss = dismiss,
         onConfirm = { confirm(send && canSend, range) },
         confirmModifier = Modifier.testTag("diagnostic_export_confirm")
@@ -318,14 +323,23 @@ internal fun DebugDiagnosticsSheet(
     onDismiss: () -> Unit
 ) {
     val palette = LocalPalette.current
+    val clipboard = LocalClipboardManager.current
     val logVer = LinDoDiagnosticLogger.logVersion
     var selectedTab by remember { mutableStateOf(DiagnosticFilterTab.ALL) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
+    var sheetActive by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) { onDispose { sheetActive = false } }
+    val currentDismiss by rememberUpdatedState(onDismiss)
+    val currentChat by rememberUpdatedState(onChat)
+
     var exportDialog by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
+    var sending by remember { mutableStateOf(false) }
+    val requestDismiss = { if (!sending) onDismiss() }
+
     if (exportDialog) {
         val owner = remember { LinuxDoRepository.diagnosticSender() }
         val generation = remember { UserApiKeyAuthManager.sessionGeneration }
@@ -341,30 +355,44 @@ internal fun DebugDiagnosticsSheet(
                     val name = LinDoDiagnosticLogger.defaultExportFileName()
                     val result = saveDiagnosticFile(name, report)
                     if (result == null) {
-                        statusBanner = if (share) "导出失败，未发送" else "导出失败"
+                        if (!share) {
+                            runCatching { clipboard.setText(AnnotatedString(report)) }
+                                .onSuccess {
+                                    if (sheetActive) statusBanner = LinDoMessagesCopy.EXPORT_FALLBACK_CLIPBOARD.text
+                                    return@launch
+                                }
+                        }
+                        if (sheetActive) statusBanner = if (share) "导出失败，未发送" else "导出失败"
                         return@launch
                     }
                     saved = result.first
-                    if (!saved || !share || owner == null || onChat == null) {
-                        statusBanner = result.second
+                    if (!saved || !share || owner == null || currentChat == null) {
+                        if (sheetActive) statusBanner = result.second
                         return@launch
                     }
-                    statusBanner = "正在发送…"
-                    val channel = LinuxDoRepository.sendDiagnosticReport(owner, generation, name, report)
+                    sending = true
+                    if (sheetActive) statusBanner = "正在发送…"
+                    val channel = withContext(NonCancellable) {
+                        LinuxDoRepository.sendDiagnosticReport(owner, generation, name, report)
+                    }
+                    if (!sheetActive) return@launch
                     ensureActive()
                     if (generation != UserApiKeyAuthManager.sessionGeneration || owner != LinuxDoRepository.diagnosticSender()) {
-                        statusBanner = "已导出，账号已切换"
+                        statusBanner = "已导出并发送，账号已切换"
                         return@launch
                     }
                     statusBanner = "已发送"
-                    onDismiss()
-                    onChat(channel)
+                    currentDismiss()
+                    currentChat?.invoke(channel)
+                } catch (e: DiagnosticSendException) {
+                    if (sheetActive) statusBanner = e.notice
                 } catch (cancelled: CancellationException) {
                     ensureActive()
-                    statusBanner = "操作已取消"
+                    if (sheetActive) statusBanner = if (saved) "已导出，账号已切换" else "操作已取消"
                 } catch (_: Exception) {
-                    statusBanner = if (saved) "已导出，发送未确认，请查看聊天" else "导出失败"
+                    if (sheetActive) statusBanner = if (saved) "已导出，未发送" else "导出失败"
                 } finally {
+                    sending = false
                     exporting = false
                 }
             }
@@ -399,14 +427,14 @@ internal fun DebugDiagnosticsSheet(
         Triple(isAuth && hasT, hasCf, cfCooldown || rateLimited)
     }
 
-    LinDoFullScreenPage(onBack = onDismiss) {
+    LinDoFullScreenPage(onBack = requestDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("debug_diagnostics_sheet")
                 .background(palette.cardSurface)
         ) {
-            LinDoPageTopBar(title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text, onBack = onDismiss) {
+            LinDoPageTopBar(title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text, onBack = requestDismiss) {
                 CopyFeatureLink(NativeFeature.DIAGNOSTICS)
                 IconButton(
                     onClick = { exportDialog = true }, enabled = !exporting,

@@ -106,7 +106,7 @@ class ForumChallengeIsolationTest {
             repo.clearChallengeCooldown()
             repo.clearLocalChallengeRateLimitCooldown()
             assertNull(repo.fetchTopicDetail(base + 4).loadError)
-            repeat(5) { repo.fetchPostByNumber(base + 4, it + 1) }
+            repeat(5) { repo.fetchPostByNumber(base + 4, it + 1, background = true) }
             assertFalse(policy.verifyAttentionNeeded)
             assertFalse(policy.challengeLoopDetector.isLoopDetected())
             assertTrue(auth.isAuthorized())
@@ -145,7 +145,7 @@ class ForumChallengeIsolationTest {
         assertEquals(listOf("true, null, false", "true, null, false"), calls)
         repo.fetchTopicDetail(42)
         assertEquals("null, 1, true", calls[2])
-        repo.fetchPostByNumber(42, 2, background = false)
+        repo.fetchPostByNumber(42, 2)
         assertEquals("null, null, false", calls.last())
     }
 
@@ -163,7 +163,7 @@ class ForumChallengeIsolationTest {
             calls += headers["Discourse-Background"] ?: "foreground"
             hit
         }
-        repeat(5) { repo.fetchPostByNumber(42, it + 1) }
+        repeat(5) { repo.fetchPostByNumber(42, it + 1, background = true) }
         assertEquals(listOf("true"), calls)
         assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
         assertFalse(repo.isRateLimitedNow())

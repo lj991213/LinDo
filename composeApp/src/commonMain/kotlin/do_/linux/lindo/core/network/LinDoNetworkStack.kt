@@ -77,6 +77,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -7112,30 +7113,76 @@ object LinuxDoRepository {
     internal suspend fun sendDiagnosticReport(
         owner: String, generation: Long, fileName: String, report: String
     ): Int = withContext(Dispatchers.IO) {
-        AccountSessionGate.read {
-            fun checkSender() {
-                check(generation == UserApiKeyAuthManager.sessionGeneration && owner == diagnosticSender())
+        var messageDispatched = false
+        var confirmedChannelId: Int? = null
+        fun ensureSameSender() {
+            if (generation != UserApiKeyAuthManager.sessionGeneration || owner != diagnosticSender()) {
+                throw DiagnosticSendException("已导出，账号已切换")
             }
-            checkSender()
-            val author = AuthorFeedbackSpec.AUTHOR_USERNAME
-            val response = executeHttp(
-                "https://linux.do/chat/api/direct-message-channels", "POST",
-                mapOf("target_usernames[]" to author), preserveFailure = true
+        }
+        fun classifyFailure(error: Throwable, duringMessagePost: Boolean): DiagnosticSendException {
+            if (error is DiagnosticSendException) return error
+            if (generation != UserApiKeyAuthManager.sessionGeneration || owner != diagnosticSender()) {
+                return DiagnosticSendException("已导出，账号已切换", error)
+            }
+            if (error is ApiReadException) {
+                return when (error.kind) {
+                    ApiFailureKind.Authentication -> DiagnosticSendException("已导出，账号已切换", error)
+                    ApiFailureKind.Verification -> DiagnosticSendException("已导出，需完成站点验证后再发送", error)
+                    ApiFailureKind.RateLimited -> DiagnosticSendException(
+                        if (error.isChallenge429) "已导出，需完成站点验证后再发送" else "已导出，请求较频繁，未发送",
+                        error
+                    )
+                    ApiFailureKind.PermissionDenied -> DiagnosticSendException("已导出，未发送", error)
+                    ApiFailureKind.Connection, ApiFailureKind.Server, ApiFailureKind.InvalidPayload ->
+                        DiagnosticSendException(
+                            if (duringMessagePost) "已导出，发送未确认，请查看聊天" else "已导出，未发送",
+                            error
+                        )
+                }
+            }
+            if (error is ApiMutationException) {
+                return DiagnosticSendException("已导出，未发送", error)
+            }
+            return DiagnosticSendException(
+                if (duringMessagePost) "已导出，发送未确认，请查看聊天" else "已导出，未发送",
+                error
             )
-            val channel = requireMutationObject(response)["channel"] as? JsonObject
-            val id = channel?.get("id")?.jsonPrimitive?.intOrNull
-            val chat = channel?.get("chatable") as? JsonObject
-            val users = chat?.get("users") as? JsonArray
-            val peer = users?.singleOrNull() as? JsonObject
-            // The direct-message serializer excludes the sender. Never trust a title or a cached room.
-            check(id != null && id > 0 && channel["chatable_type"]?.jsonPrimitive?.contentOrNull == "DirectMessage" &&
-                chat?.get("group") == JsonPrimitive(false) &&
-                peer?.get("username")?.jsonPrimitive?.contentOrNull.equals(author, ignoreCase = true))
-            checkSender()
-            val file = uploadChatFile(owner, id, fileName.removeSuffix(".log") + ".txt", "text/plain", report.encodeToByteArray())
-            checkSender()
-            sendChatMessage(owner, id, "Lindo 诊断日志", uploadId = file.id)
-            id
+        }
+        try {
+            AccountSessionGate.read {
+                ensureSameSender()
+                val author = AuthorFeedbackSpec.AUTHOR_USERNAME
+                val response = executeHttp(
+                    "https://linux.do/chat/api/direct-message-channels", "POST",
+                    mapOf("target_usernames[]" to author), preserveFailure = true
+                )
+                val channel = requireMutationObject(response)["channel"] as? JsonObject
+                val id = channel?.get("id")?.jsonPrimitive?.intOrNull
+                val chat = channel?.get("chatable") as? JsonObject
+                val users = chat?.get("users") as? JsonArray
+                val peer = users?.singleOrNull() as? JsonObject
+                // The direct-message serializer excludes the sender. Never trust a title or a cached room.
+                if (id == null || id <= 0 || channel["chatable_type"]?.jsonPrimitive?.contentOrNull != "DirectMessage" ||
+                    chat?.get("group") != JsonPrimitive(false) ||
+                    !peer?.get("username")?.jsonPrimitive?.contentOrNull.equals(author, ignoreCase = true)
+                ) {
+                    throw DiagnosticSendException("已导出，未发送")
+                }
+                ensureSameSender()
+                val file = uploadChatFile(owner, id, fileName.removeSuffix(".log") + ".txt", "text/plain", report.encodeToByteArray())
+                ensureSameSender()
+                messageDispatched = true
+                sendChatMessage(owner, id, "Lindo 诊断日志", uploadId = file.id)
+                confirmedChannelId = id
+                id
+            }
+        } catch (cancelled: CancellationException) {
+            confirmedChannelId?.let { return@withContext it }
+            ensureActive()
+            throw classifyFailure(cancelled, duringMessagePost = messageDispatched)
+        } catch (error: Throwable) {
+            throw classifyFailure(error, duringMessagePost = messageDispatched)
         }
     }
 
@@ -11784,7 +11831,7 @@ object LinuxDoRepository {
     /**
      * 按话题 ID 与楼层号拉取单楼完整内容 (`/posts/by_number/{topicId}/{postNumber}.json`)，用于跨帖/摘要引用行内展开
      */
-    suspend fun fetchPostByNumber(topicId: Int, postNumber: Int, background: Boolean = true): PostItemModel? = withContext(Dispatchers.IO) {
+    suspend fun fetchPostByNumber(topicId: Int, postNumber: Int, background: Boolean = false): PostItemModel? = withContext(Dispatchers.IO) {
         if (topicId <= 0 || postNumber <= 0) return@withContext null
         val res = executeHttp(
             url = "https://linux.do/posts/by_number/$topicId/$postNumber.json",

@@ -543,9 +543,9 @@ class DesktopPolishV0232RegressionTest {
             }
             onEdt { onNodeWithText("889900.json", substring = true).assertIsDisplayed() }
 
-            // Export .log file via platform save handler
+            // Export .log file via platform save handler (sharing defaults to off)
             onEdt { onNodeWithTag("debug_export_logs_btn").performClick() }
-            onEdt { onNodeWithText("导出并发给 @jedilus").assertIsOn().performClick() }
+            onEdt { onNodeWithText("导出并发给 @jedilus").assertIsOff() }
             onEdt { onNodeWithTag("diagnostic_export_confirm").performClick() }
             waitUntil(timeoutMillis = 3_000L) { exportedText != null }
             assertNotNull(exportedText)

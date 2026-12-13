@@ -1,6 +1,6 @@
 import { DiagnosticTimeRange } from "./DiagnosticTimeRange";
-import { LINDO_AUTHOR_USERNAME, sendDiagnosticReport } from "../lib/api";
-import {useEffect, useRef, useState, type ReactNode} from "react";
+import { DiagnosticSendError, LINDO_AUTHOR_USERNAME, sendDiagnosticReport } from "../lib/api";
+import {useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {destinations, featureMarkdown, readGuestChoice, writeGuestChoice, type Destination} from "../lib/guestAndLinks";
 import {type DiagnosticHours, DESKTOP_APP_VERSION, saveDiagnostics, getDiagEntries} from "../lib/diagnostics";
@@ -85,15 +85,32 @@ export function CopyFeature({id}:{id: Destination["id"]}) {
 
 export function FeatureFrame({title,close,children,id,compact=false}:{compact?:boolean;title:string;close:()=>void;children:ReactNode;id?:Destination["id"]}) {
   const dialog=useRef<HTMLDialogElement>(null);
+  const backdropDown=useRef(false);
   useEffect(()=>{
     const node=dialog.current;
     node?.showModal?.();
     return ()=>node?.close?.();
   },[]);
+  const isBackdropHit=(e:ReactMouseEvent<HTMLDialogElement>)=>{
+    if(e.target!==e.currentTarget)return false;
+    const rect=e.currentTarget.getBoundingClientRect();
+    if(rect.width>0&&rect.height>0){
+      return e.clientX<rect.left||e.clientX>rect.right||e.clientY<rect.top||e.clientY>rect.bottom;
+    }
+    return true;
+  };
   return createPortal(<dialog ref={dialog} aria-label={title} onCancel={e=>{e.preventDefault();close();}}
-    onClick={e=>{e.stopPropagation();if(e.target===e.currentTarget)close();}}
+    onMouseDown={e=>{backdropDown.current=isBackdropHit(e);}}
+    onClick={e=>{
+      e.stopPropagation();
+      const fromBackdrop=backdropDown.current;
+      backdropDown.current=false;
+      if(!isBackdropHit(e))return;
+      const rect=e.currentTarget.getBoundingClientRect();
+      if((rect.width===0&&rect.height===0)||fromBackdrop)close();
+    }}
     className={compact ? "lindo-settings-confirm" : "fixed m-auto max-h-[86vh] w-[460px] max-w-[94vw] overflow-y-auto rounded-2xl bg-[var(--card-surface)] text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/50"}>
-    <div className={compact ? undefined : "p-4"}><header className="mb-3 flex items-center gap-2">
+    <div className={compact ? "lindo-settings-confirm-body" : "p-4"}><header className="mb-3 flex items-center gap-2">
       <strong className="grow text-base">{title}</strong>{id&&<CopyFeature id={id}/>}
       {!compact && <button type="button" aria-label="关闭" className="lindo-interactive p-2" onClick={close}><I.Close size={17}/></button>}
     </header>{children}</div>
@@ -131,13 +148,15 @@ export function DiagnosticExportButton({authorized, user, onChat, notify, label,
       if (!report.path) throw new Error("未保存");
       saved = true;
       if (canSend && share && user && onChat) {
-        const id = await sendDiagnosticReport(user, report, () => mounted.current);
+        const id = await sendDiagnosticReport(user, report);
         if (mounted.current) onChat(id);
       } else if (mounted.current) {
         notify("已导出 " + report.path.split(/[/\\]/).pop());
       }
-    } catch {
-      if (mounted.current) notify(saved ? "已导出，发送未确认，请查看聊天" : "导出失败");
+    } catch (err) {
+      if (mounted.current) {
+        notify(!saved ? "导出失败" : err instanceof DiagnosticSendError ? err.notice : "已导出，未发送");
+      }
     } finally {
       running.current = false;
       if (mounted.current) { setBusy(false); close(); }
@@ -146,7 +165,7 @@ export function DiagnosticExportButton({authorized, user, onChat, notify, label,
   return <>
     <button type="button" className={className} disabled={busy} onClick={() => {
       setHours(0);
-      setShare(canSend);
+      setShare(false);
       setShow(true);
     }}><I.Download size={16}/>{label}</button>
     {show && <FeatureFrame title="导出日志？" compact close={close}>

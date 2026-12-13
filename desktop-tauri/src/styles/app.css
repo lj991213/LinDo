@@ -2556,13 +2556,14 @@ dialog.lindo-settings-confirm {
   width: min(348px, calc(100vw - 36px));
   max-height: 86vh;
   overflow-y: auto;
-  padding: 20px;
+  padding: 0;
   border: 1px solid var(--hairline);
   border-radius: 18px;
   color: var(--ink-primary);
   background: var(--card-surface);
   box-shadow: 0 12px 42px rgb(0 0 0 / 18%);
 }
+.lindo-settings-confirm-body { padding: 20px; }
 dialog.lindo-settings-confirm::backdrop { background: rgb(0 0 0 / 48%); }
 .lindo-settings-check {
   display: flex;

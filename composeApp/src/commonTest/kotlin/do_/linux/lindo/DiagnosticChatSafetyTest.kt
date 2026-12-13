@@ -35,25 +35,28 @@ class DiagnosticChatSafetyTest {
         repo.sendDiagnosticReport("alice", generation, "file.log", "data")
 
     @Test fun staleSessionAndAuthorAccountCannotSend() = runBlocking {
-        assertFailsWith<IllegalStateException> { send(auth.sessionGeneration + 1) }
+        val stale = assertFailsWith<DiagnosticSendException> { send(auth.sessionGeneration + 1) }
+        assertEquals("已导出，账号已切换", stale.notice)
         auth.restorePersistedSession(AuthenticatedUserProfile(2, "Jedilus", "J"), null, "_t=author")
         assertNull(repo.diagnosticSender())
-        assertFailsWith<IllegalStateException> { send() }
+        val authorErr = assertFailsWith<DiagnosticSendException> { send() }
+        assertEquals("已导出，账号已切换", authorErr.notice)
         assertEquals(0, uploads)
         assertTrue(requests.isEmpty())
     }
 
     @Test fun rejectsGroupsOtherPeersAndChallengeWithoutUploading() = runBlocking {
-        for (response in listOf(
-            200 to dm.replace("false", "true"),
-            200 to dm.replace("jedilus", "stranger"),
-            200 to dm.replace("DirectMessage", "Category"),
-            200 to dm.replace("jedilus\"}", "jedilus\"},{\"username\":\"other\"}"),
-            challenge
+        for ((response, expectedNotice) in listOf(
+            (200 to dm.replace("false", "true")) to "已导出，未发送",
+            (200 to dm.replace("jedilus", "stranger")) to "已导出，未发送",
+            (200 to dm.replace("DirectMessage", "Category")) to "已导出，未发送",
+            (200 to dm.replace("jedilus\"}", "jedilus\"},{\"username\":\"other\"}")) to "已导出，未发送",
+            challenge to "已导出，需完成站点验证后再发送"
         )) {
             requests.clear()
             auth.webViewHttpExecutor = { url, _, _, _ -> requests.add(url); response }
-            assertFails { send() }
+            val err = assertFailsWith<DiagnosticSendException> { send() }
+            assertEquals(expectedNotice, err.notice)
             assertEquals(listOf("https://linux.do/chat/api/direct-message-channels"), requests)
             assertEquals(0, uploads)
         }
@@ -61,14 +64,25 @@ class DiagnosticChatSafetyTest {
 
     @Test fun challengedUploadNeverPostsTheMessage() = runBlocking {
         PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ -> uploads++; challenge }
-        assertFails { send() }
+        val err = assertFailsWith<DiagnosticSendException> { send() }
+        assertEquals("已导出，需完成站点验证后再发送", err.notice)
         assertEquals(1, uploads)
         assertEquals(1, requests.size)
     }
 
-    @Test fun challengedMessageIsNeverReplayed() = runBlocking {
-        assertFails { send() }
+    @Test fun challengedMessageIsNeverReplayedAndDistinguishesUnconfirmedDelivery() = runBlocking {
+        val challenged = assertFailsWith<DiagnosticSendException> { send() }
+        assertEquals("已导出，需完成站点验证后再发送", challenged.notice)
         assertEquals(1, uploads)
         assertEquals(listOf("https://linux.do/chat/api/direct-message-channels", "https://linux.do/chat/44.json"), requests)
+
+        // Only a post-dispatch 5xx / missing message_id reports unconfirmed delivery
+        requests.clear()
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            requests.add(url)
+            if (url.endsWith("direct-message-channels")) 200 to dm else 502 to "Bad Gateway"
+        }
+        val ambiguous = assertFailsWith<DiagnosticSendException> { send() }
+        assertEquals("已导出，发送未确认，请查看聊天", ambiguous.notice)
     }
 }

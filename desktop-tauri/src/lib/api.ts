@@ -3697,36 +3697,75 @@ export async function fetchChatHistory(owner: string, channel: number, before?: 
 
 export const LINDO_AUTHOR_USERNAME = "jedilus";
 
+export class DiagnosticSendError extends Error {
+  readonly notice: string;
+  constructor(notice: string) {
+    super(notice);
+    this.name = "DiagnosticSendError";
+    this.notice = notice;
+  }
+}
+
+function classifyDiagnosticSendError(err: unknown, duringMessagePost: boolean): DiagnosticSendError {
+  if (err instanceof DiagnosticSendError) return err;
+  if (err instanceof Error && err.message.includes("账号已切换")) {
+    return new DiagnosticSendError("已导出，账号已切换");
+  }
+  if (err instanceof SiteError) {
+    if (err.isAuthRequired) return new DiagnosticSendError("已导出，账号已切换");
+    if (err.isVerification || err.isChallenge429) return new DiagnosticSendError("已导出，需完成站点验证后再发送");
+    if (err.status === 429) return new DiagnosticSendError("已导出，请求较频繁，未发送");
+    if (duringMessagePost && (err.status === 0 || err.status >= 500)) {
+      return new DiagnosticSendError("已导出，发送未确认，请查看聊天");
+    }
+    return new DiagnosticSendError("已导出，未发送");
+  }
+  return new DiagnosticSendError(duringMessagePost ? "已导出，发送未确认，请查看聊天" : "已导出，未发送");
+}
+
 export async function sendDiagnosticReport(
   username: string,
-  report: { generation?: number; content: string; fileName: string },
-  stillOpen: () => boolean
+  report: { generation?: number; content: string; fileName: string }
 ): Promise<number> {
+  if (!username.trim() || username.toLowerCase() === LINDO_AUTHOR_USERNAME) {
+    throw new DiagnosticSendError("已导出，账号已切换");
+  }
   const generation = report.generation;
-  if (!username.trim() || username.toLowerCase() === LINDO_AUTHOR_USERNAME ||
-      !generation || !Number.isSafeInteger(generation) || generation < 1 || !stillOpen()) {
-    throw new Error("账号已切换");
+  if (!generation || !Number.isSafeInteger(generation) || generation < 1) {
+    throw new DiagnosticSendError("已导出，未发送");
   }
   const session = {username, generation};
-  const {channel} = await mutateJsonOrThrow("https://linux.do/chat/api/direct-message-channels", "POST",
-    {"target_usernames[]": LINDO_AUTHOR_USERNAME}, undefined, session);
-  const chat = channel?.chatable;
-  if (channel?.chatable_type !== "DirectMessage" || !Number.isSafeInteger(channel.id) || channel.id <= 0 ||
-      chat?.group !== false || !Array.isArray(chat.users) || chat.users.length !== 1 ||
-      chat.users[0]?.username?.toLowerCase() !== LINDO_AUTHOR_USERNAME || !stillOpen()) {
-    throw new Error("无法确认收件人");
+  let channelId = 0;
+  let fileId = 0;
+  try {
+    const {channel} = await mutateJsonOrThrow("https://linux.do/chat/api/direct-message-channels", "POST",
+      {"target_usernames[]": LINDO_AUTHOR_USERNAME}, undefined, session);
+    const chat = channel?.chatable;
+    if (channel?.chatable_type !== "DirectMessage" || !Number.isSafeInteger(channel.id) || channel.id <= 0 ||
+        chat?.group !== false || !Array.isArray(chat.users) || chat.users.length !== 1 ||
+        chat.users[0]?.username?.toLowerCase() !== LINDO_AUTHOR_USERNAME) {
+      throw new DiagnosticSendError("已导出，未发送");
+    }
+    channelId = channel.id;
+    const bytes = new TextEncoder().encode(report.content);
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += 0x4000) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x4000)));
+    }
+    const upload = await uploadMediaToSite(report.fileName.replace(/\.log$/, ".txt"), "text/plain",
+      btoa(chunks.join("")), session);
+    const file = chatFile(upload.uploadId, upload.originalFilename, upload.url);
+    if (!file) throw new DiagnosticSendError("已导出，未发送");
+    fileId = file.id;
+  } catch (err) {
+    throw classifyDiagnosticSendError(err, false);
   }
-  const bytes = new TextEncoder().encode(report.content);
-  const chunks: string[] = [];
-  for (let i = 0; i < bytes.length; i += 0x4000) {
-    chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x4000)));
+  try {
+    await sendChatMessage(channelId, "Lindo 诊断日志", undefined, fileId, session);
+    return channelId;
+  } catch (err) {
+    throw classifyDiagnosticSendError(err, true);
   }
-  const upload = await uploadMediaToSite(report.fileName.replace(/\.log$/, ".txt"), "text/plain",
-    btoa(chunks.join("")), session);
-  const file = chatFile(upload.uploadId, upload.originalFilename, upload.url);
-  if (!file || !stillOpen()) throw new Error("未确认附件");
-  await sendChatMessage(channel.id, "Lindo 诊断日志", undefined, file.id, session);
-  return channel.id;
 }
 
 export async function sendChatMessage(channel: number, message: string, replyTo?: number, uploadId?: number, expectedSession?: ExpectedSession): Promise<number> {
