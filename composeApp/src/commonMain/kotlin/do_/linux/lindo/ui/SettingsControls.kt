@@ -362,7 +362,7 @@ internal fun NetworkRoutingSetting(
             }
         }
     }
-    ExpandableSetting(LinDoIcons.Globe, "网络设置", selected.labelZh, initialExpanded = initialExpanded, share = NativeFeature.NETWORK) {
+    val controls: @Composable () -> Unit = {
         Column(Modifier.widthIn(max = 360.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             SettingsChoices(
                 options = listOf(EchRoutingMode.SMART_AUTO, EchRoutingMode.SYSTEM_DEFAULT),
@@ -375,6 +375,11 @@ internal fun NetworkRoutingSetting(
                 test = { if (state == RouteAction.CONFIRM) state = RouteAction.IDLE else runAction(false) },
                 erase = { if (state == RouteAction.CONFIRM) runAction(true) else state = RouteAction.CONFIRM }
             )
+        }
+    }
+    if (initialExpanded) controls() else {
+        ExpandableSetting(LinDoIcons.Globe, "网络设置", selected.labelZh, share = NativeFeature.NETWORK) {
+            controls()
         }
     }
 }

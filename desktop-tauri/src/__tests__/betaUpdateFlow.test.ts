@@ -71,6 +71,8 @@ describe("Desktop opt-in Beta update flow", () => {
     const trigger = activeContainer.querySelector("button")!;
     await act(async () => trigger.click());
     expect(writeText).toHaveBeenCalledWith("lindo://go/diagnostics");
+    expect(trigger.textContent).toBe("");
+    expect(trigger.getAttribute("aria-label")).toContain("已复制");
     await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles:true })); });
     await act(async () => findExactButton(document.body, "复制为 Markdown")!.click());
     const md = "[LinDo · 我的 → 诊断日志](#lindo-go-diagnostics)";

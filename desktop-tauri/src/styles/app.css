@@ -2698,3 +2698,70 @@ dialog.lindo-settings-confirm::backdrop { background: rgb(0 0 0 / 48%); }
 html.lindo-theme-lightweight dialog.lindo-settings-confirm { border-radius: 6px !important; }
 html.lindo-theme-lightweight .lindo-settings-button,
 html.lindo-theme-lightweight .lindo-settings-check input { border-radius: 4px !important; }
+
+/* Shared by the editor picker and the settings dialogs opened from a post. */
+dialog.lindo-feature-wide { width: min(680px, calc(100vw - 36px)); }
+.lindo-feature-picker {
+  min-width: 0;
+  max-height: min(340px, 38vh);
+  overflow-y: auto;
+  font-size: 14px;
+  scroll-padding-block-start: 44px;
+}
+.lindo-feature-search, .lindo-feature-fallback {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 9px;
+  padding-inline: 12px;
+  margin-bottom: 6px;
+  min-height: 38px;
+  background: var(--subtle-surface);
+  color: var(--ink-secondary);
+  border-radius: 19px;
+}
+.lindo-feature-search { position: sticky; top: 0; z-index: 1; }
+.lindo-feature-search:focus-within { box-shadow: inset 0 0 0 1px var(--accent); }
+.lindo-feature-search input[type=search] {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--ink-primary);
+  outline: none;
+}
+.lindo-feature-fallback { border-radius: 10px; user-select: text; }
+button.lindo-feature-row, button.lindo-feature-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary);
+  border-radius: 10px;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+button.lindo-feature-row, .lindo-chat button.lindo-feature-row {
+  display: flex;
+  width: 100%;
+  min-height: 42px;
+  height: auto;
+  justify-content: flex-start;
+  text-align: left;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  gap: 10px;
+  padding: 7px 10px;
+}
+.lindo-feature-row svg, .lindo-feature-row small { color: var(--ink-secondary); }
+.lindo-feature-row small { margin-inline-start: auto; font-size: 12px; font-weight: 400; }
+button.lindo-feature-row:hover, button.lindo-feature-icon:hover { background: var(--hover-overlay); }
+.lindo-feature-icon[data-copied=true] { color: var(--active-chip-text); }
+.lindo-feature-picker button[aria-current=true] { color: var(--active-chip-text); background: var(--active-chip-bg); }
+.lindo-feature-picker button[aria-current=true] svg { color: currentColor; }
+html.lindo-theme-lightweight :is(.lindo-feature-row,.lindo-feature-icon,.lindo-feature-search,.lindo-feature-fallback) {
+  border-radius: 4px !important;
+}

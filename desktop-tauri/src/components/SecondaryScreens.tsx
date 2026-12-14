@@ -5472,24 +5472,8 @@ export const ProfileSettingsView: React.FC<{
             >
               <div className="space-y-2">
                 <div className="flex justify-end"><CopyFeature id="appearance"/></div>
-                <SettingsSegmentedChoices
-                  options={[
-                    {
-                      key: "standard" as const,
-                      label: "标准",
-                      visual: <LinDoIcons.Sparkles size={15} />,
-                    },
-                    {
-                      key: "lightweight" as const,
-                      label: "轻量",
-                      visual: <LinDoIcons.Layers size={15} />,
-                    },
-                  ]}
-                  selected={normalizeThemeStyle(preferences.themeStyle)}
-                  onSelect={(nextStyle) =>
-                    onUpdatePreferences({ ...preferences, themeStyle: nextStyle })
-                  }
-                />
+                <VisualStyleChoices value={preferences.themeStyle}
+                  onSelect={themeStyle => onUpdatePreferences({ ...preferences, themeStyle })} />
                 <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--ink-tertiary)" }}>
                   {normalizeThemeStyle(preferences.themeStyle) === "lightweight"
                     ? "保留主题色，关闭装饰动效并隐藏零度娘"
@@ -8551,13 +8535,7 @@ export function NetworkRoutingSetting({ mode, onSelect, initiallyOpen = false }:
   const working = action === "testing" || action === "clearing";
   const Icon = success ? LinDoIcons.Check : confirm ? LinDoIcons.Close
     : failure || action === "verify" || action === "limited" ? LinDoIcons.AlertTriangle : LinDoIcons.WifiSpeed;
-  return (
-    <ExpandableSetting
-      icon={<LinDoIcons.Globe size={19} />} title="网络设置"
-      value={options.find(({ key }) => key === selected)?.label ?? ""}
-      expanded={expanded} onToggle={() => setExpanded(open => !open)}
-      extra={!initiallyOpen && expanded && <CopyFeature id="network"/>}
-    >
+  const controls = (
       <div className="lindo-route-controls">
         <SettingsSegmentedChoices options={[...options]} selected={selected} onSelect={key => { if (selected !== key) onSelect(key); }} />
         <div className="mt-2 flex gap-2">
@@ -8578,8 +8556,32 @@ export function NetworkRoutingSetting({ mode, onSelect, initiallyOpen = false }:
           </button>
         </div>
       </div>
+  );
+  if (initiallyOpen) return controls;
+  return (
+    <ExpandableSetting
+      icon={<LinDoIcons.Globe size={19} />} title="网络设置"
+      value={options.find(({ key }) => key === selected)?.label ?? ""}
+      expanded={expanded} onToggle={() => setExpanded(open => !open)}
+      extra={expanded && <CopyFeature id="network"/>}
+    >
+      {controls}
     </ExpandableSetting>
   );
+}
+
+export function VisualStyleChoices({value, onSelect}: {
+  value: UserPreferences["themeStyle"];
+  onSelect: (value: NonNullable<UserPreferences["themeStyle"]>) => void;
+}) {
+  return <SettingsSegmentedChoices
+    options={[
+      {key: "standard" as const, label: "标准", visual: <LinDoIcons.Sparkles size={15} />},
+      {key: "lightweight" as const, label: "轻量", visual: <LinDoIcons.Layers size={15} />},
+    ]}
+    selected={normalizeThemeStyle(value)}
+    onSelect={onSelect}
+  />;
 }
 
 /** 1:1 对齐移动端 SettingsChoices：无硬描边等宽柔和圆角分段块 */

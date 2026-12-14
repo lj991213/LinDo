@@ -182,6 +182,8 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
     });
     const host = mount(React.createElement(NetworkRoutingSetting, { mode:"smart_auto", onSelect:vi.fn(), initiallyOpen:true }));
     await flushMicrotasks();
+    expect(host.textContent).not.toContain("网络设置");
+    expect(invokeMock.mock.calls.filter(([s]) => s === "site_request")).toHaveLength(0);
     expect(host.textContent).not.toContain("旧的状态说明");
     expect(host.textContent).not.toContain("24 小时");
     expect(host.querySelectorAll("[role=radio]")).toHaveLength(2);

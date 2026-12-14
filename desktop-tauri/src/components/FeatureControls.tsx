@@ -31,6 +31,11 @@ export function GuestPreference() {
   </label>;
 }
 
+const featureIcons = {
+  beta: I.Download, network: I.Globe, diagnostics: I.FileText,
+  appearance: I.Layers, apps: I.AppsGrid, shortcuts: I.Terminal,
+} satisfies Record<Destination["id"], typeof I.Download>;
+
 export function FeaturePicker({select,selected}:{select:(markup:string)=>void;selected:()=>string}) {
   const [query,setQuery]=useState("");
   const [cursor,setCursor]=useState(0);
@@ -38,9 +43,9 @@ export function FeaturePicker({select,selected}:{select:(markup:string)=>void;se
   const pick=(item:Destination)=>select(featureMarkdown(item,selected()));
   const box=useRef<HTMLDivElement>(null);
   useEffect(()=>{box.current?.querySelector('[aria-current=true]')?.scrollIntoView?.({block:"nearest"});},[cursor]);
-  return <div ref={box} className="max-h-[32vh] min-w-0 overflow-y-auto text-sm">
-    <input autoFocus type="search" placeholder="搜索功能，如更新、网络、日志" aria-label="搜索功能" value={query}
-      className="mb-1 w-full rounded-lg border border-[var(--hairline)] bg-[var(--card-surface)] px-3 py-2"
+  return <div ref={box} className="lindo-feature-picker">
+    <div className="lindo-feature-search"><I.Search size={16}/>
+    <input autoFocus type="search" placeholder="搜索功能" aria-label="搜索功能" value={query}
       onChange={e=>{setQuery(e.target.value);setCursor(0);}}
       onKeyDown={e=>{
         if(e.nativeEvent.isComposing || !items.length)return;
@@ -50,10 +55,15 @@ export function FeaturePicker({select,selected}:{select:(markup:string)=>void;se
           else setCursor((cursor+(e.key==="ArrowDown"?1:-1)+items.length)%items.length);
         }
       }}/>
-    {items.map((item,i)=><button type="button" key={item.id} aria-current={i===cursor}
-      className="lindo-interactive flex min-h-10 w-full items-center justify-between rounded-lg px-3 aria-current:bg-[var(--active-chip-bg)]"
-      onMouseDown={e=>e.preventDefault()} onClick={()=>pick(item)}>{item.path.split(" → ")[1]}
-      <small className="text-[var(--ink-secondary)]">{item.path.split(" → ")[0]}</small></button>)}
+    </div>
+    {items.map((item,i) => {
+      const Icon = featureIcons[item.id];
+      return <button type="button" key={item.id} aria-current={i === cursor}
+        className="lindo-feature-row" onMouseDown={e => e.preventDefault()} onClick={() => pick(item)}>
+        <Icon size={17}/><span>{item.path.split(" → ")[1]}</span>
+        <small>{item.path.split(" → ")[0]}</small>
+      </button>;
+    })}
     {!items.length&&<p className="p-3">未找到对应功能</p>}
   </div>;
 }
@@ -62,23 +72,25 @@ export function CopyFeature({id}:{id: Destination["id"]}) {
   const item=destinations.find(d=>d.id===id)!;
   const [menu,show]=useState(false);
   const [fallback,setFallback]=useState("");
-  const [copied,setCopied]=useState(false);
+  const [copied,setCopied]=useState(0);
   const trigger=useRef<HTMLButtonElement>(null);
-  useEffect(()=>{if(copied){const t=setTimeout(()=>setCopied(false),1600);return ()=>clearTimeout(t);}},[copied]);
+  useEffect(()=>{if(copied){const t=setTimeout(()=>setCopied(0),1600);return ()=>clearTimeout(t);}},[copied]);
   async function copy(text:string){
-    try{await navigator.clipboard.writeText(text);setCopied(true);show(false);trigger.current?.focus();}
+    try{await navigator.clipboard.writeText(text);setCopied(count=>count+1);show(false);trigger.current?.focus();}
     catch{setFallback(text);}
   }
   return <>
-    <button ref={trigger} type="button" title={"复制页面链接 · "+item.path+"（右键复制为 Markdown）"} aria-label={"复制页面链接 · "+item.path}
-      className="lindo-interactive inline-flex h-9 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-[var(--ink-secondary)]"
+    <button ref={trigger} type="button" title={"复制页面链接 · "+item.path+"（右键复制为 Markdown）"} aria-label={(copied ? "已复制 · " : "复制页面链接 · ")+item.path}
+      className="lindo-interactive lindo-feature-icon" data-copied={copied > 0}
       onClick={e=>{e.stopPropagation();void copy(item.url);}} onContextMenu={e=>{e.preventDefault();e.stopPropagation();setFallback("");show(true);}}>
-      <I.Link size={17}/>{copied&&<span role="status">已复制</span>}
+      {copied ? <I.Check size={17}/> : <I.Link size={17}/>}
     </button>
     {(menu||fallback)&&<FeatureFrame title={item.path} close={()=>{show(false);setFallback("");}}>
-      {fallback?<input className="w-full select-text" aria-label="手动复制" readOnly value={fallback} autoFocus onFocus={e=>e.target.select()}/>:
-        <div className="flex flex-col gap-2"><button type="button" className="p-2" onClick={()=>copy(item.url)}>复制页面链接</button>
-        <button type="button" className="p-2" onClick={()=>copy(featureMarkdown(item))}>复制为 Markdown</button></div>}
+      {fallback?<input className="lindo-feature-fallback" aria-label="手动复制" readOnly value={fallback} autoFocus onFocus={e=>e.target.select()}/>:
+        <div>
+          <button type="button" className="lindo-feature-row" onClick={()=>copy(item.url)}><I.Link size={17}/>复制页面链接</button>
+          <button type="button" className="lindo-feature-row" onClick={()=>copy(featureMarkdown(item))}><I.Code size={17}/>复制为 Markdown</button>
+        </div>}
     </FeatureFrame>}
   </>;
 }
@@ -109,10 +121,11 @@ export function FeatureFrame({title,close,children,id,compact=false}:{compact?:b
       const rect=e.currentTarget.getBoundingClientRect();
       if((rect.width===0&&rect.height===0)||fromBackdrop)close();
     }}
-    className={compact ? "lindo-settings-confirm" : "fixed m-auto max-h-[86vh] w-[460px] max-w-[94vw] overflow-y-auto rounded-2xl bg-[var(--card-surface)] text-[var(--ink-primary)] shadow-2xl backdrop:bg-black/50"}>
-    <div className={compact ? "lindo-settings-confirm-body" : "p-4"}><header className="mb-3 flex items-center gap-2">
-      <strong className="grow text-base">{title}</strong>{id&&<CopyFeature id={id}/>}
-      {!compact && <button type="button" aria-label="关闭" className="lindo-interactive p-2" onClick={close}><I.Close size={17}/></button>}
+    className={"lindo-settings-confirm" + (id === "shortcuts" ? " lindo-feature-wide" : "")}>
+    <div className="lindo-settings-confirm-body"><header className="mb-3 flex items-center gap-1">
+      <strong className="min-w-0 grow text-[17px]">{id ? title.split(" → ").at(-1) : title}</strong>
+      {id && <CopyFeature id={id}/>}
+      {!compact && <button type="button" aria-label="关闭" className="lindo-interactive lindo-feature-icon" onClick={close}><I.Close size={17}/></button>}
     </header>{children}</div>
   </dialog>,document.body);
 }

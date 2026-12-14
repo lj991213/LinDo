@@ -146,6 +146,7 @@ import {
   SiteBadgesModal,
   WelcomeLoginScreen,
   NetworkRoutingSetting,
+  VisualStyleChoices,
 } from "./components/SecondaryScreens";
 
 const DEFAULT_PREFS: UserPreferences = {
@@ -5008,12 +5009,8 @@ export const App: React.FC = () => {
       {feature && feature.id !== "beta" && <FeatureFrame id={feature.id} title={feature.path} close={()=>setFeature(undefined)}>
         {feature.id === "network" && <NetworkRoutingSetting initiallyOpen mode={preferences.echRoutingMode}
           onSelect={echRoutingMode=>updatePreferences({...preferences,echRoutingMode})}/>}
-        {feature.id === "appearance" && <div className="flex gap-2">
-          {(["standard","lightweight"] as const).map(style=><button type="button" key={style}
-            className="grow rounded-xl p-3 text-sm aria-pressed:bg-[var(--active-chip-bg)] aria-pressed:text-[var(--active-chip-text)]"
-            aria-pressed={normalizeThemeStyle(preferences.themeStyle)===style}
-            onClick={()=>updatePreferences({...preferences,themeStyle:style})}>{style==="standard"?"标准":"轻量"}</button>)}
-        </div>}
+        {feature.id === "appearance" && <VisualStyleChoices value={preferences.themeStyle}
+          onSelect={themeStyle => updatePreferences({...preferences, themeStyle})} />}
         {feature.id === "diagnostics" && <DiagnosticEntry authorized={isAuthorized} user={currentUser?.username}
           onChat={channel => { setFeature(undefined); setCommunity({page: "chat", channel}); }}/>}
         {feature.id === "shortcuts" && <ShortcutGuide platform={platform === "macos"?"macOS":platform === "windows"?"Windows":"Linux"} keepOpenTopics={preferences.keepOpenTopics}/>}

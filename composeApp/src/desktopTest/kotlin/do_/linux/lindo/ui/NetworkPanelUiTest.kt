@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import do_.linux.lindo.core.network.*
+import do_.linux.lindo.core.links.NativeFeature
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.test.*
 
@@ -86,6 +87,40 @@ class NetworkPanelUiTest {
         waitForIdle()
         onNodeWithText("连接正常").assertDoesNotExist()
         onNodeWithText("测试连接").assertIsNotEnabled()
+    }
+
+    @Test fun standardFeatureDialog() = featureRoute(LinDoVisualStyle.STANDARD)
+    @Test fun lightFeatureDialog() = featureRoute(LinDoVisualStyle.LIGHTWEIGHT)
+    private fun featureRoute(style: LinDoVisualStyle) = runDesktopComposeUiTest(width = 360, height = 660) {
+        val palette = buildLinDoPalette(style == LinDoVisualStyle.STANDARD, visualStyle = style)
+        val target = mutableStateOf<NativeFeature?>(NativeFeature.NETWORK)
+        var clears = 0
+        EchRoutingPolicy.clearNetworkMemory = { clears++; true }
+        setContent {
+            CompositionLocalProvider(LocalPalette provides palette, LocalLinDoAnimations provides false) {
+                MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                    Box(Modifier.fillMaxSize().background(palette.canvas).padding(16.dp)) {
+                        if (target.value == null) FeaturePicker("") { fail("Search must not select a link") }
+                    }
+                    FeatureOverlay(target.value, style, { fail("Do not change theme") }) { target.value = null }
+                }
+            }
+        }
+        waitForIdle()
+        captureVerificationScreenshot("feature-network-$style")
+        onAllNodesWithText("网络设置").assertCountEquals(1)
+        onNodeWithText("智能推荐").assertIsDisplayed()
+        onNodeWithText("测试连接").assertIsDisplayed()
+        onNodeWithContentDescription("关闭").performClick()
+        waitForIdle()
+        assertEquals(null, target.value)
+        assertEquals(0, clears)
+        captureVerificationScreenshot("feature-picker-$style")
+        onNodeWithContentDescription("搜索功能").performTextInput("日志")
+        onNodeWithText("诊断日志").assertIsDisplayed()
+        onNodeWithText("网络设置").assertDoesNotExist()
+        onNodeWithContentDescription("清空搜索").performClick()
+        onNodeWithText("网络设置").assertIsDisplayed()
     }
 
     @Test fun standardWelcome() = welcome(true,false)

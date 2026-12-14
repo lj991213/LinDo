@@ -95,7 +95,7 @@ internal fun MiniAppsPanel(owner: String, back: () -> Unit, web: (String) -> Uni
                 Icon(I.Plus, "通过链接添加", Modifier.size(22.dp), palette.activeChipText)
             }
         }
-        DirectoryField(query, { query = it }, "搜索本地或粘贴微应用链接", "app-search", "搜索微应用",
+        LinDoCompactField(query, { query = it }, "搜索本地或粘贴微应用链接", "app-search", "搜索微应用",
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp), search = true)
         Box(Modifier.padding(horizontal = 15.dp)) {
             LinDoSectionTabs(tabs, tab) { select(it) }
@@ -168,7 +168,7 @@ internal fun MiniAppsPanel(owner: String, back: () -> Unit, web: (String) -> Uni
 }
 
 @Composable
-private fun DirectoryField(
+internal fun LinDoCompactField(
     text: String, change: (String) -> Unit, hint: String, tag: String, label: String,
     modifier: Modifier = Modifier, search: Boolean = false
 ) {
@@ -320,12 +320,12 @@ private fun AppEditor(
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (current == null) {
                     Text("微应用链接", color = p.inkSecondary, fontSize = 13.sp)
-                    DirectoryField(url, { url = it }, "https://linux.do/apps/…", "app-url", "微应用链接")
+                    LinDoCompactField(url, { url = it }, "https://linux.do/apps/…", "app-url", "微应用链接")
                     if (url.isNotBlank() && parsed == null) Text("请填写有效的 LINUX DO 微应用链接",
                         color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                 }
                 Text("本地名称", color = p.inkSecondary, fontSize = 13.sp)
-                DirectoryField(name, { typedName = it.take(64) }, "选填，默认使用应用 ID", "app-name", "应用名称")
+                LinDoCompactField(name, { typedName = it.take(64) }, "选填，默认使用应用 ID", "app-name", "应用名称")
                 if (current != null) {
                     Text(current.url, color = p.inkTertiary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     TextButton(onClick = remove) {

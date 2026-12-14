@@ -73,6 +73,26 @@ internal fun SettingsConfirmation(
     titleAction: (@Composable () -> Unit)? = null,
     content: (@Composable () -> Unit)? = null
 ) {
+    SettingsPanel(title, onDismiss, busy, if (busy) null else titleAction) {
+        if (content != null) {
+            Spacer(Modifier.height(10.dp))
+            content()
+        }
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SettingsAction(dismissLabel, onDismiss, Modifier.weight(1f), enabled = !busy)
+            SettingsAction(confirmLabel, onConfirm, confirmModifier.weight(1.25f),
+                primary = true, destructive = destructive, busy = busy)
+        }
+    }
+}
+
+@Composable
+internal fun SettingsPanel(
+    title: String, onDismiss: () -> Unit, busy: Boolean = false,
+    titleAction: (@Composable () -> Unit)? = null,
+    body: @Composable ColumnScope.() -> Unit
+) {
     val p = LocalPalette.current
     Dialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -87,18 +107,9 @@ internal fun SettingsConfirmation(
                 Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f)) { LinDoDialogTitle(title) }
-                        if (!busy) titleAction?.invoke()
+                        titleAction?.invoke()
                     }
-                    if (content != null) {
-                        Spacer(Modifier.height(10.dp))
-                        content()
-                    }
-                    Spacer(Modifier.height(18.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        SettingsAction(dismissLabel, onDismiss, Modifier.weight(1f), enabled = !busy)
-                        SettingsAction(confirmLabel, onConfirm, confirmModifier.weight(1.25f),
-                            primary = true, destructive = destructive, busy = busy)
-                    }
+                    body()
                 }
             }
         }

@@ -11,8 +11,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import do_.linux.lindo.core.network.EchRoutingPolicy
 import do_.linux.lindo.core.update.AppUpdateManager
 import do_.linux.lindo.ui.components.LinDoIcons
 import kotlinx.coroutines.launch
@@ -24,19 +30,30 @@ internal fun CopyFeatureLink(item: NativeFeature) {
     var menu by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf("") }
     Box {
-        IconButton(onClick = { menu = true; result = "" }) {
-            Icon(LinDoIcons.Link, "分享功能链接 · " + item.path, Modifier.size(18.dp), tint = palette.inkSecondary)
+        val copied = result == "已复制"
+        LaunchedEffect(copied) { if (copied) { kotlinx.coroutines.delay(1500); result = "" } }
+        IconButton(onClick = { menu = true; result = "" },
+            modifier = Modifier.semantics { if (copied) stateDescription = "已复制" }) {
+            Icon(if (copied) LinDoIcons.Check else LinDoIcons.Link,
+                "分享功能链接 · " + item.path, Modifier.size(18.dp),
+                tint = if (copied) palette.activeChipText else palette.inkSecondary)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = palette.cardSurface) {
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
+            shape = if (palette.isLightweight) LinDoTokens.ShapeXS else LinDoTokens.ShapeS,
+            containerColor = palette.elevatedCardSurface, tonalElevation = 0.dp) {
             if (result.isNotEmpty()) {
                 SelectionContainer { Text(result, Modifier.padding(14.dp).widthIn(max = 260.dp), color = palette.inkPrimary) }
-                LaunchedEffect(result) { if (result == "已复制") { kotlinx.coroutines.delay(900); menu = false } }
             } else {
                 fun copy(text: String) {
                     result = runCatching { clipboard.setText(AnnotatedString(text)); "已复制" }.getOrElse { text }
+                    if (result == "已复制") menu = false
                 }
-                DropdownMenuItem(text = { Text("复制页面链接") }, onClick = { copy(item.url) })
-                DropdownMenuItem(text = { Text("复制为 Markdown") }, onClick = { copy(item.markdown()) })
+                DropdownMenuItem(text = { Text("复制页面链接", color = palette.inkPrimary, fontSize = LinDoTokens.Sub) },
+                    leadingIcon = { Icon(LinDoIcons.Link, null, Modifier.size(18.dp), palette.inkSecondary) },
+                    onClick = { copy(item.url) })
+                DropdownMenuItem(text = { Text("复制为 Markdown", color = palette.inkPrimary, fontSize = LinDoTokens.Sub) },
+                    leadingIcon = { Icon(LinDoIcons.Code, null, Modifier.size(18.dp), palette.inkSecondary) },
+                    onClick = { copy(item.markdown()) })
             }
         }
     }
@@ -47,15 +64,30 @@ internal fun FeaturePicker(selected: String, insert: (String) -> Unit) {
     val palette = LocalPalette.current
     var query by remember { mutableStateOf("") }
     val items = NativeFeature.entries.filter { (it.path + it.terms + it.slug).contains(query.trim(), true) }
-    Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-        OutlinedTextField(query, { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("搜索功能，如更新、网络、日志") })
-        if (items.isEmpty()) Text("未找到对应功能", Modifier.padding(12.dp), color = palette.inkSecondary)
-        items.forEach { item ->
-            Row(Modifier.fillMaxWidth().clickable { insert(item.markdown(selected)) }.heightIn(min = 50.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(item.path.substringAfter(" → "), Modifier.weight(1f), color = palette.inkPrimary, fontSize = 15.sp)
-                Text(item.path.substringBefore(" → "), color = palette.inkSecondary, fontSize = 13.sp)
+    Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).padding(horizontal = 12.dp)) {
+        LinDoCompactField(query, { query = it }, "搜索功能", "feature-search", "搜索功能",
+            modifier = Modifier.padding(bottom = 6.dp), search = true)
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (items.isEmpty()) Text("未找到对应功能", Modifier.padding(12.dp),
+                fontSize = LinDoTokens.Sub, color = palette.inkSecondary)
+            items.forEach { item ->
+                val icon = when (item) {
+                    NativeFeature.BETA -> LinDoIcons.Download
+                    NativeFeature.NETWORK -> LinDoIcons.Globe
+                    NativeFeature.DIAGNOSTICS -> LinDoIcons.FileText
+                    NativeFeature.APPEARANCE -> LinDoIcons.Layers
+                    NativeFeature.APPS -> LinDoIcons.AppsGrid
+                    NativeFeature.SHORTCUTS -> LinDoIcons.Terminal
+                }
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .clickable(role = Role.Button) { insert(item.markdown(selected)) }
+                    .padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(icon, null, Modifier.size(18.dp), palette.inkSecondary)
+                    Text(item.path.substringAfter(" → "), Modifier.weight(1f), color = palette.inkPrimary,
+                        fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text(item.path.substringBefore(" → "), color = palette.inkSecondary, fontSize = LinDoTokens.Meta)
+                }
             }
         }
     }
@@ -99,30 +131,50 @@ internal fun FeatureOverlay(
 ) {
     var feedback by remember { mutableStateOf<String?>(null) }
     feedback?.let { text ->
-        AlertDialog(onDismissRequest = { feedback = null }, text = { Text(text) },
-            confirmButton = { TextButton(onClick = { feedback = null }) { Text("知道了") } })
+        SettingsPanel("Beta 版本", onDismiss = { feedback = null }) {
+            Spacer(Modifier.height(12.dp))
+            Text(text, color = LocalPalette.current.inkSecondary, fontSize = LinDoTokens.Sub)
+            Spacer(Modifier.height(18.dp))
+            SettingsAction("知道了", { feedback = null }, Modifier.fillMaxWidth(), primary = true)
+        }
     }
     when (item) {
         null -> Unit
         NativeFeature.BETA -> BetaCheckPrompt(close) { feedback = it }
         NativeFeature.DIAGNOSTICS -> DebugDiagnosticsSheet(onChat = onDiagnosticChat, onDismiss = close)
-        else -> AlertDialog(
-            onDismissRequest = close, containerColor = LocalPalette.current.cardSurface,
-            title = { Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(item.path.substringAfter(" → "), Modifier.weight(1f), fontSize = 18.sp)
+        else -> SettingsPanel(
+            title = item.path.substringAfter(" → "), onDismiss = close,
+            titleAction = {
                 CopyFeatureLink(item)
-            } },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    when (item) {
-                        NativeFeature.NETWORK -> NetworkRoutingSetting(initialExpanded = true)
-                        NativeFeature.APPEARANCE -> SettingsChoices(LinDoVisualStyle.entries, style, { it.label }, onSelect = selectStyle)
-                        NativeFeature.SHORTCUTS -> Text("操作快捷键适用于桌面端。请在电脑上打开「我的 → 操作快捷键」。")
-                        else -> Text(item.path)
-                    }
+                IconButton(onClick = close) {
+                    Icon(LinDoIcons.Close, "关闭", Modifier.size(18.dp), LocalPalette.current.inkSecondary)
                 }
-            },
-            confirmButton = { TextButton(onClick = close) { Text("关闭") } })
+            }
+        ) {
+            Spacer(Modifier.height(8.dp))
+            val palette = LocalPalette.current
+            // In dark mode the default subtle and elevated surfaces have the same colour.
+            val controls = if (palette.subtleSurface == palette.elevatedCardSurface) palette.copy(
+                subtleSurface = palette.inkPrimary.copy(alpha = 0.07f).compositeOver(palette.elevatedCardSurface)
+            ) else palette
+            CompositionLocalProvider(LocalPalette provides controls) {
+                when (item) {
+                    NativeFeature.NETWORK -> if (EchRoutingPolicy.snapshot.supported) {
+                        NetworkRoutingSetting(initialExpanded = true)
+                    } else Text("当前平台不支持网络设置", fontSize = LinDoTokens.Sub, color = LocalPalette.current.inkSecondary)
+                    NativeFeature.APPEARANCE -> SettingsChoices(
+                        options = LinDoVisualStyle.entries, selected = style, label = { it.label }, fillRow = true,
+                        optionVisual = { option, tint ->
+                            Icon(if (option == LinDoVisualStyle.LIGHTWEIGHT) LinDoIcons.Layers else LinDoIcons.Sparkles,
+                                null, Modifier.size(15.dp), tint)
+                        }, onSelect = selectStyle
+                    )
+                    NativeFeature.SHORTCUTS -> Text("请在电脑端打开「我的 → 操作快捷键」。",
+                        fontSize = LinDoTokens.Sub, color = LocalPalette.current.inkSecondary)
+                    else -> Text(item.path)
+                }
+            }
+        }
     }
 }
 
