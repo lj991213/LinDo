@@ -1,9 +1,9 @@
 import { pastedFeature, type GuestTarget } from "../lib/guestAndLinks";
-import { LINDO_AUTHOR_USERNAME } from "../lib/api";
+import { LINDO_AUTHOR_USERNAME, saveBinaryFileInRust } from "../lib/api";
 import { DiagnosticExportButton, FeatureFrame, GuestWelcome, GuestPreference, CopyFeature, FeaturePicker } from "./FeatureControls";
 import { BrandMarkIcon, MascotIllustration } from "./MascotIllustration";
 import { normalizeThemeStyle, resolveUiVisualMode, useUiVisualMode } from "../lib/uiVisualMode";
-import { isWindowActive, subscribeWindowActive } from "../lib/scrollActivity";
+import { isBackgroundMotionAllowed, subscribeBackgroundMotion } from "../lib/scrollActivity";
 import {
   DiscoverSectionOrderSettings,
   NavigationOrderSettings,
@@ -955,24 +955,24 @@ export const AvatarWithFlair: React.FC<{
   const [inViewport, setInViewport] = useState<boolean>(
     () => typeof IntersectionObserver === "undefined"
   );
-  const [windowActive, setWindowActive] = useState<boolean>(() => isWindowActive());
+  const [motionAllowed, setMotionAllowed] = useState<boolean>(() => isBackgroundMotionAllowed());
 
   useEffect(() => {
     if (!needsMotionGate) {
       setInViewport(typeof IntersectionObserver === "undefined");
       return;
     }
-    setWindowActive(isWindowActive());
-    const unsubWindow = subscribeWindowActive(setWindowActive);
+    setMotionAllowed(isBackgroundMotionAllowed());
+    const unsubMotion = subscribeBackgroundMotion(setMotionAllowed);
     const el = wrapRef.current;
     const unobserve = el ? observeAvatarInViewport(el, setInViewport) : () => {};
     return () => {
-      unsubWindow();
+      unsubMotion();
       unobserve();
     };
   }, [needsMotionGate]);
 
-  const canAnimateNow = enableAnimations && inViewport && windowActive;
+  const canAnimateNow = enableAnimations && inViewport && motionAllowed;
   const rawAnimUrl =
     hasAnimCandidate && canAnimateNow
       ? resolveAvatarUrl(animatedAvatar, targetBucket)
@@ -12488,8 +12488,24 @@ export const ImageLightboxModal: React.FC<{
       if (!displaySrc || failedImage === currentSrc) return;
       const resp = await fetch(displaySrc);
       const blob = await resp.blob();
-      const blobUrl = URL.createObjectURL(blob);
       const rawName = currentSrc.split("/").pop()?.split("?")[0] || `lindo-image-${Date.now()}.png`;
+      const isTauri = typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+      if (isTauri) {
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        const savedPath = await saveBinaryFileInRust(rawName, btoa(binary));
+        if (savedPath) {
+          setCopiedMode("saved");
+          setTimeout(() => setCopiedMode("none"), 1600);
+        }
+        return;
+      }
+      const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = blobUrl;
       a.download = rawName;
@@ -12500,7 +12516,7 @@ export const ImageLightboxModal: React.FC<{
       setCopiedMode("saved");
       setTimeout(() => setCopiedMode("none"), 1600);
     } catch {
-      openUrl(currentSrc);
+      // Do not silently auto-open the image in an external browser on failure/cancel.
     }
   };
 

@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import do_.linux.lindo.ui.components.SmartAvatar
 import do_.linux.lindo.ui.components.LocalAllowAvatarLookup
+import do_.linux.lindo.ui.components.LocalSiteVerificationRestoreVersion
 import kotlinx.coroutines.delay
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,7 +41,17 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val CHAT_VERIFY_URL = "https://linux.do/challenge#lindo-verify"
+
+private fun isChatVerificationError(error: Throwable): Boolean {
+    val read = error as? ApiReadException ?: return false
+    return read.kind == ApiFailureKind.Verification ||
+        (read.kind == ApiFailureKind.RateLimited && read.isChallenge429)
+}
 
 private val clockFormat = DateTimeFormatter.ofPattern("HH:mm")
 private fun chatTime(iso: String, day: Boolean = false, summary: Boolean = false): String {
@@ -69,9 +80,9 @@ internal fun ChatPanel(state: CommunityPanelState, web: (String) -> Unit) {
                     Icon(LinDoIcons.ExternalLink, null, Modifier.size(15.dp), LocalPalette.current.inkSecondary)
                 }
             }
-            ChatDirectory(state) { web(base) }
+            ChatDirectory(state, web)
         } else {
-            key(id) { ChatHistory(state, id, row) { web("$base/c/-/$id") } }
+            key(id) { ChatHistory(state, id, row, web) }
         }
     }
 }
@@ -151,7 +162,14 @@ private fun ChatPlaceholder(label: String, history: Boolean = false) {
 }
 
 @Composable
-private fun ChatEmpty(title: String, reason: String, action: String? = null, click: () -> Unit = {}) {
+private fun ChatEmpty(
+    title: String,
+    reason: String,
+    action: String? = null,
+    click: () -> Unit = {},
+    secondaryAction: String? = null,
+    secondaryClick: () -> Unit = {}
+) {
     val p = LocalPalette.current
     Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -160,7 +178,12 @@ private fun ChatEmpty(title: String, reason: String, action: String? = null, cli
             Text(title, color = p.inkPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             Text(reason, color = p.inkSecondary, fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-            if (action != null) TextButton(onClick = click) { Text(action, color = p.accent) }
+            if (action != null || secondaryAction != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (action != null) TextButton(onClick = click) { Text(action, color = p.accent, fontWeight = FontWeight.SemiBold) }
+                    if (secondaryAction != null) TextButton(onClick = secondaryClick) { Text(secondaryAction, color = p.inkSecondary) }
+                }
+            }
         }
     }
 }
@@ -169,7 +192,9 @@ private fun ChatChannel.hasUnread(state: CommunityPanelState): Boolean =
     state.remaining(this) > 0
 
 @Composable
-private fun ColumnScope.ChatDirectory(state: CommunityPanelState, web: () -> Unit) {
+private fun ColumnScope.ChatDirectory(state: CommunityPanelState, web: (String) -> Unit) {
+    val openWeb = { web(CommunityPage.CHAT.web) }
+    val openVerify = { web(CHAT_VERIFY_URL) }
     val p = LocalPalette.current
     val light = p.isLightweight
     val scope = rememberCoroutineScope()
@@ -212,14 +237,25 @@ private fun ColumnScope.ChatDirectory(state: CommunityPanelState, web: () -> Uni
         when {
             channels == null && state.paused -> ChatEmpty("正在等待站点连接", "连接恢复后会自动更新会话")
             channels == null && (!state.listFailed || state.lookingUp) -> ChatPlaceholder("正在加载会话")
-            channels == null -> ChatEmpty("暂时无法加载会话", "连接恢复后可以重新加载",
-                if (retry != null) "重新加载" else "网页版聊天") {
-                if (retry != null) scope.launch { retry() } else web()
+            channels == null -> {
+                val needsVerify = NetworkPolicyEngine.verifyAttentionNeeded
+                ChatEmpty(
+                    title = "暂时无法加载会话",
+                    reason = if (needsVerify) "需要完成站点验证后重新加载" else "连接恢复后可以重新加载",
+                    action = if (needsVerify) "去验证" else if (retry != null) "重新加载" else "网页版聊天",
+                    click = {
+                        if (needsVerify) openVerify()
+                        else if (retry != null) scope.launch { retry() }
+                        else openWeb()
+                    },
+                    secondaryAction = if (needsVerify && retry != null) "重新加载" else null,
+                    secondaryClick = { if (retry != null) scope.launch { retry() } }
+                )
             }
-            channels.isEmpty() -> ChatEmpty("暂时没有会话", "可以在网页版发起私聊或加入频道", "网页版聊天", web)
+            channels.isEmpty() -> ChatEmpty("暂时没有会话", "可以在网页版发起私聊或加入频道", "网页版聊天", openWeb)
             filtered.isEmpty() && query.isNotBlank() -> ChatEmpty("没有匹配的会话", "试试其他名称，或切换筛选条件")
             filtered.isEmpty() && state.filter == "未读" -> ChatEmpty("没有未读消息", "你已经看完所有会话")
-            filtered.isEmpty() -> ChatEmpty("还没有${state.filter}", "可在网页版开始聊天", "网页版聊天", web)
+            filtered.isEmpty() -> ChatEmpty("还没有${state.filter}", "可在网页版开始聊天", "网页版聊天", openWeb)
             else -> {
                 val list = rememberLazyListState()
                 LaunchedEffect(query, state.filter) { list.scrollToItem(0) }
@@ -292,17 +328,35 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
     var tool by mutableStateOf<ChatTool?>(null)
     var uploading by mutableStateOf(false)
     var uploadError by mutableStateOf<String?>(null)
+    var uploadVerifyRequired by mutableStateOf(false)
     suspend fun attach(name: String, type: String, bytes: ByteArray) {
         if (state.channel != id || state.page != CommunityPage.CHAT || uploading || state.writing || state.attachments[id] != null) return
-        if (state.paused) { uploadError = "网络恢复后请重新选择文件"; return }
+        // System file pickers pause the host activity briefly; allow onResume to clear paused state before failing.
+        if (state.paused) {
+            withTimeoutOrNull(1_500L) {
+                snapshotFlow { state.paused }.first { !it }
+            }
+        }
+        if (state.paused) {
+            uploadVerifyRequired = false
+            uploadError = "网络恢复后请重新选择文件"
+            return
+        }
         uploading = true
         uploadError = null
+        uploadVerifyRequired = false
         try {
             state.attachments[id] = LinuxDoRepository.uploadChatFile(state.owner, id, name, type, bytes)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            uploadError = "上传失败，请重新选择文件。" + e.message.orEmpty()
+            val needsVerify = isChatVerificationError(e)
+            uploadVerifyRequired = needsVerify
+            uploadError = if (needsVerify) {
+                "上传失败，需要完成站点验证后重新选择文件。"
+            } else {
+                "上传失败，请重新选择文件。" + e.message.orEmpty()
+            }
         } finally {
             uploading = false
         }
@@ -316,11 +370,13 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
     var seen by mutableStateOf(state.updates[id])
     var scrollToEnd by mutableIntStateOf(0)
     var lastFailure by mutableStateOf<ChatTask?>(null)
+    var verifyRequired by mutableStateOf(false)
 
     suspend fun run(action: ChatTask) {
         if (task != null || state.writing) return
         if (state.paused) {
             lastFailure = action
+            verifyRequired = false
             notice = "站点连接恢复后请重试"
             return
         }
@@ -329,11 +385,12 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
         val text = state.drafts[id].orEmpty().trim()
         val writing = action == ChatTask.SEND || action == ChatTask.READ
         val file = state.attachments[id]
-        if (writing && (!ready || uploading || (action == ChatTask.SEND && text.isEmpty() && file == null))) return
+        if (writing && (!ready || uploading || (action == ChatTask.SEND && (uploadError != null || (text.isEmpty() && file == null))))) return
         task = action
         if (writing) state.writing = true
         notice = ""
         lastFailure = null
+        verifyRequired = false
         try {
             when (action) {
                 ChatTask.READ -> {
@@ -350,7 +407,11 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
                     state.attachments.remove(id)
                     state.replies.remove(id)
                     state.drafts.remove(id)
-                    messages = (previous + ChatMessage(sent, state.owner, text, Instant.now().toString(), quote = reply, attachments = listOfNotNull(file))).distinctBy { it.id }
+                    val localEcho = ChatMessage(sent, state.owner, text, Instant.now().toString(), quote = reply, attachments = listOfNotNull(file))
+                    val current = messages
+                    if (current.none { it.id == sent }) {
+                        messages = (current + localEcho).sortedBy { it.id }
+                    }
                     scrollToEnd++
                 }
                 else -> {
@@ -375,6 +436,7 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
             throw cancelled
         } catch (error: Exception) {
             lastFailure = action
+            verifyRequired = isChatVerificationError(error)
             val reason = error.message?.takeIf { it.isNotBlank() }.orEmpty()
             notice = when (action) {
                 ChatTask.SEND -> "未确认发送，草稿已保留。请先刷新核对。" + reason
@@ -389,15 +451,19 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
 }
 
 @Composable
-private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel: ChatChannel?, web: () -> Unit) {
+private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel: ChatChannel?, web: (String) -> Unit) {
     val p = LocalPalette.current
     val timeline = remember { ChatTimeline(state, id) }
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
     val title = channel?.title ?: "会话 $id"
+    val openRoomWeb = { web("${CommunityPage.CHAT.web}/c/-/$id") }
+    val openVerify = { web(CHAT_VERIFY_URL) }
     var menu by remember { mutableStateOf(false) }
     val enabled = timeline.task == null
     val incoming = timeline.ready && timeline.seen != state.updates[id]
+    val verifyRestoreVersion = LocalSiteVerificationRestoreVersion.current
+    var lastVerifyRestoreVersion by remember { mutableIntStateOf(verifyRestoreVersion) }
     fun perform(action: ChatTask) {
         if (timeline.task != null) return
         scope.launch {
@@ -414,16 +480,40 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
         }
     }
     LaunchedEffect(timeline) { timeline.run(ChatTask.OPEN) }
+    LaunchedEffect(verifyRestoreVersion) {
+        if (verifyRestoreVersion != lastVerifyRestoreVersion) {
+            lastVerifyRestoreVersion = verifyRestoreVersion
+            if (timeline.verifyRequired) {
+                timeline.verifyRequired = false
+                if (timeline.ready) {
+                    timeline.notice = ""
+                    timeline.lastFailure = null
+                } else {
+                    perform(ChatTask.OPEN)
+                }
+            }
+            if (timeline.uploadVerifyRequired) {
+                timeline.uploadVerifyRequired = false
+                timeline.uploadError = null
+            }
+        }
+    }
     LaunchedEffect(timeline, list) {
         state.arrivals.collect { event ->
-            if (event.channel == id && timeline.ready && timeline.task == null && !list.canScrollForward &&
+            val fetchingHistory = timeline.task == ChatTask.OPEN ||
+                timeline.task == ChatTask.REFRESH ||
+                timeline.task == ChatTask.EARLIER
+            if (event.channel == id && timeline.ready && !fetchingHistory && !list.canScrollForward &&
                 timeline.seen == event.previous && !state.paused) {
-                val msg = event.message
-                if (msg.id > (timeline.messages.lastOrNull()?.id ?: 0L)) {
-                    timeline.messages = timeline.messages + msg
-                    timeline.scrollToEnd++
+                val merged = mergeChatArrival(timeline.messages, event.message)
+                if (merged != null) {
+                    val appendedNew = event.message.id > (timeline.messages.lastOrNull()?.id ?: 0L)
+                    timeline.messages = merged
+                    timeline.seen = event.seq
+                    if (appendedNew) timeline.scrollToEnd++
                 }
-                timeline.seen = event.seq
+                // When merged == null (arrival outside loaded window / completeness uncertain),
+                // leave timeline.seen unchanged so "有新消息" appears and VisibleReadReceipt pauses auto-read.
             }
         }
     }
@@ -454,7 +544,7 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
                     onClick = { menu = false; perform(ChatTask.READ) })
                 DropdownMenuItem(text = { Text("网页版聊天") },
                     leadingIcon = { Icon(LinDoIcons.ExternalLink, null, Modifier.size(18.dp)) },
-                    onClick = { menu = false; web() })
+                    onClick = { menu = false; openRoomWeb() })
             }
         }
     }
@@ -463,10 +553,20 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
     else Spacer(Modifier.height(2.dp))
     Box(Modifier.fillMaxWidth().weight(1f)) {
         when {
-            !timeline.ready && timeline.lastFailure != null -> ChatEmpty("聊天记录加载失败", timeline.notice, "重新加载") { perform(ChatTask.OPEN) }
+            !timeline.ready && timeline.lastFailure != null -> {
+                val needsVerify = timeline.verifyRequired || NetworkPolicyEngine.verifyAttentionNeeded
+                ChatEmpty(
+                    title = "聊天记录加载失败",
+                    reason = timeline.notice,
+                    action = if (needsVerify) "去验证" else "重新加载",
+                    click = { if (needsVerify) openVerify() else perform(ChatTask.OPEN) },
+                    secondaryAction = if (needsVerify) "重新加载" else null,
+                    secondaryClick = { perform(ChatTask.OPEN) }
+                )
+            }
             !timeline.ready -> ChatPlaceholder("正在加载聊天记录", true)
             timeline.messages.isEmpty() -> ChatEmpty("还没有消息", "发一条消息开始聊天")
-            else -> ChatMessages(timeline, list, channel) { perform(ChatTask.EARLIER) }
+            else -> ChatMessages(timeline, list, channel, web) { perform(ChatTask.EARLIER) }
         }
         val scrolled by remember { derivedStateOf { list.canScrollForward } }
         if (incoming || scrolled && timeline.ready && timeline.messages.isNotEmpty()) {
@@ -483,23 +583,54 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
             }
         }
     }
+    ChatNoticeBanner(
+        timeline = timeline,
+        onVerify = openVerify,
+        onRetry = { perform(if (timeline.lastFailure == ChatTask.EARLIER) ChatTask.EARLIER else ChatTask.REFRESH) }
+    )
+    if (state.paused && timeline.ready && timeline.notice.isBlank()) {
+        Text("正在等待站点连接，草稿会保留", color = p.inkSecondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+    }
+    ChatComposer(timeline, openVerify) { perform(ChatTask.SEND) }
+}
+
+@Composable
+private fun ChatNoticeBanner(
+    timeline: ChatTimeline,
+    onVerify: () -> Unit,
+    onRetry: () -> Unit
+) {
+    val p = LocalPalette.current
+    val attentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded
     if (timeline.ready && timeline.notice.isNotEmpty()) {
         Row(Modifier.fillMaxWidth().background(p.subtleSurface).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(timeline.notice, Modifier.weight(1f).padding(vertical = 9.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite }, color = p.inkSecondary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (timeline.verifyRequired || attentionNeeded) {
+                TextButton(onClick = onVerify) {
+                    Text("去验证", color = p.accent, fontWeight = FontWeight.SemiBold)
+                }
+            }
             if (timeline.lastFailure != null) {
                 val earlier = timeline.lastFailure == ChatTask.EARLIER
-                TextButton(onClick = { perform(if (earlier) ChatTask.EARLIER else ChatTask.REFRESH) }) {
+                TextButton(onClick = onRetry) {
                     Text(if (earlier) "重试" else "刷新", color = p.accent)
                 }
             }
-            IconButton(onClick = { timeline.notice = "" }) { Icon(LinDoIcons.Close, "关闭提示", Modifier.size(15.dp), p.inkSecondary) }
+            IconButton(onClick = {
+                timeline.notice = ""
+                timeline.verifyRequired = false
+            }) { Icon(LinDoIcons.Close, "关闭提示", Modifier.size(15.dp), p.inkSecondary) }
+        }
+    } else if (timeline.ready && attentionNeeded) {
+        Row(Modifier.fillMaxWidth().background(p.subtleSurface).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("当前会话需要完成站点验证后才能发送消息", Modifier.weight(1f).padding(vertical = 9.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }, color = p.inkSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            TextButton(onClick = onVerify) {
+                Text("去验证", color = p.accent, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
-    if (state.paused && timeline.ready && timeline.notice.isBlank()) {
-        Text("正在等待站点连接，草稿会保留", color = p.inkSecondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
-    }
-    ChatComposer(timeline) { perform(ChatTask.SEND) }
 }
 
 @Composable
@@ -543,7 +674,13 @@ private fun VisibleReadReceipt(timeline: ChatTimeline, row: ChatChannel?, list: 
 }
 
 @Composable
-private fun ChatMessages(timeline: ChatTimeline, list: LazyListState, channel: ChatChannel?, older: () -> Unit) {
+private fun ChatMessages(
+    timeline: ChatTimeline,
+    list: LazyListState,
+    channel: ChatChannel?,
+    openUrl: (String) -> Unit,
+    older: () -> Unit
+) {
     val p = LocalPalette.current
     val rows = timeline.messages
     val scope = rememberCoroutineScope()
@@ -579,7 +716,7 @@ private fun ChatMessages(timeline: ChatTimeline, list: LazyListState, channel: C
             }.getOrDefault(false)
             val original = msg.quote?.let { messageIndices[it.id] }
             ChatMessageRow(msg, timeline.state.owner.equals(msg.author, true), grouped, channel,
-                highlighted == msg.id, if (original == null) null else ({
+                highlighted == msg.id, openUrl, if (original == null) null else ({
                     scope.launch {
                         if (list.layoutInfo.visibleItemsInfo.none { it.index == original }) list.scrollToItem(original)
                         highlighted = msg.quote?.id
@@ -598,7 +735,7 @@ private fun ChatMessages(timeline: ChatTimeline, list: LazyListState, channel: C
 @Composable
 private fun ChatMessageRow(
     msg: ChatMessage, self: Boolean, grouped: Boolean, room: ChatChannel?,
-    highlighted: Boolean, jump: (() -> Unit)?, reply: () -> Unit
+    highlighted: Boolean, openUrl: (String) -> Unit, jump: (() -> Unit)?, reply: () -> Unit
 ) {
     val p = LocalPalette.current
     val lite = p.isLightweight
@@ -657,11 +794,21 @@ private fun ChatMessageRow(
                         ChatQuoteBlock(it, if (jump == null) Modifier else Modifier.clickable(onClickLabel = "定位原消息", onClick = jump))
                         Spacer(Modifier.height(5.dp))
                     }
-                    msg.attachments.forEach { ChatFile(it) }
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(remember(msg.text) { chatDisplay(msg.text) }, Modifier.weight(1f, fill = false), color = p.inkBody, fontSize = 15.sp, lineHeight = 22.sp)
-                        val time = chatTime(msg.date)
-                        if (time.isNotBlank()) Text(time, Modifier.padding(start = 9.dp, bottom = 1.dp),
+                    if (msg.attachments.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            msg.attachments.forEach { ChatFile(it, openUrl) }
+                        }
+                    }
+                    val time = chatTime(msg.date)
+                    if (msg.text.isNotBlank()) {
+                        if (msg.attachments.isNotEmpty()) Spacer(Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Text(remember(msg.text) { chatDisplay(msg.text) }, Modifier.weight(1f, fill = false), color = p.inkBody, fontSize = 15.sp, lineHeight = 22.sp)
+                            if (time.isNotBlank()) Text(time, Modifier.padding(start = 9.dp, bottom = 1.dp),
+                                color = p.inkSecondary, fontSize = 10.5.sp, lineHeight = 14.sp, maxLines = 1)
+                        }
+                    } else if (time.isNotBlank()) {
+                        Text(time, Modifier.align(Alignment.End).padding(top = 4.dp),
                             color = p.inkSecondary, fontSize = 10.5.sp, lineHeight = 14.sp, maxLines = 1)
                     }
                 }
@@ -690,7 +837,7 @@ private fun ChatQuoteBlock(quote: ChatQuote, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ChatComposer(timeline: ChatTimeline, send: () -> Unit) {
+private fun ChatComposer(timeline: ChatTimeline, onVerify: () -> Unit, send: () -> Unit) {
     val p = LocalPalette.current
     val draft = timeline.state.drafts[timeline.id].orEmpty()
     val busy = timeline.task == ChatTask.SEND
@@ -703,8 +850,8 @@ private fun ChatComposer(timeline: ChatTimeline, send: () -> Unit) {
         fieldValue = next
         if (next.text != draft) state.drafts[timeline.id] = next.text
     }
-    val enabled = timeline.ready && !state.paused && !timeline.uploading && timeline.task == null &&
-        (draft.isNotBlank() || state.attachments[timeline.id] != null)
+    val enabled = timeline.ready && !state.paused && !timeline.uploading && timeline.uploadError == null &&
+        timeline.task == null && (draft.isNotBlank() || state.attachments[timeline.id] != null)
     timeline.tool?.let { tool ->
         ChatToolSheet(timeline, tool, selected = value.text.substring(value.selection.min, value.selection.max), pick = {
             val picker = PlatformMediaPicker.launchPicker
@@ -727,7 +874,7 @@ private fun ChatComposer(timeline: ChatTimeline, send: () -> Unit) {
             }
         }
     }
-    ChatUploadStrip(timeline)
+    ChatUploadStrip(timeline, onVerify)
     if (state.chatBar) ChatFormatBar(value, !busy) { edit(it); timeline.editor.requestFocus() }
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 10.dp, top = if (state.chatBar) 0.dp else 10.dp, bottom = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Bottom) {

@@ -4175,7 +4175,8 @@ object LinuxDoRepository {
         isChallengeCooldownActive() ||
             NetworkRecoveryPolicy.verifying ||
             NetworkPolicyEngine.verifyCoordinator.isActive() ||
-            NetworkPolicyEngine.verifyCoordinator.isInCooldown()
+            NetworkPolicyEngine.verifyCoordinator.isInCooldown() ||
+            NetworkPolicyEngine.cf429Classifier.isBackingOff()
 
     private fun shouldDeferBackgroundNotificationDrain(): Boolean =
         shouldPauseBackgroundSideTraffic() ||
@@ -4601,9 +4602,15 @@ object LinuxDoRepository {
                 val writeResult = callWebView()
                 val writeIsCfChallenge = writeResult != null && looksLikeCloudflareChallenge(writeResult.second)
                 if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
-                    if (!isSilentTiming && writeResult?.first == 429 && !writeIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
+                    if (!isSilentTiming && writeResult?.first == 429) {
+                        NetworkPolicyEngine.apiTokenBucket.onTrue429()
+                        if (!writeIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
+                    }
                     if (writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
                         if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
+                            if (isForegroundRequest && writeResult.first != 429) {
+                                NetworkPolicyEngine.noteForegroundWriteChallenge()
+                            }
                             noteChallengeHit(status = writeResult.first)
                         } else {
                             noteBackgroundChallenge(method, url, writeResult.first, lastWebViewDiagSink, mergedHeaders)
@@ -4621,10 +4628,14 @@ object LinuxDoRepository {
                         if (cfAtDispatch != null && (currentCf == null || currentCf == cfAtDispatch)) {
                             CfClearanceAuthority.noteChallenged(cfAtDispatch)
                         }
+                        NetworkPolicyEngine.noteForegroundWriteChallenge()
                         ScreenTrackEngine.pauseAndDropForSiteVerification()
                     }
                 }
                 if (!writeIsCfChallenge && writeResult != null && isSuccessfulApiResponse(writeResult.first, writeResult.second)) {
+                    if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit && !isSilentTiming) {
+                        NetworkPolicyEngine.apiTokenBucket.onSuccess2xx()
+                    }
                     challengeBlockedUntilMs.set(0L)
                     challenge429Streak.set(0)
                     NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
@@ -4680,7 +4691,10 @@ object LinuxDoRepository {
                     }
                     val candidateIsCfChallenge = candidate != null && looksLikeCloudflareChallenge(candidate.second)
                     if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
-                        if (candidate?.first == 429 && !candidateIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
+                        if (candidate?.first == 429) {
+                            NetworkPolicyEngine.apiTokenBucket.onTrue429()
+                            if (!candidateIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
+                        }
                         if (candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
                             if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
                                 noteChallengeHit(status = candidate.first)
@@ -4702,6 +4716,9 @@ object LinuxDoRepository {
                         }
                     }
                     if (candidate != null && isExpectedResponse(candidate.first, candidate.second)) {
+                        if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
+                            NetworkPolicyEngine.apiTokenBucket.onSuccess2xx()
+                        }
                         challenge429Streak.set(0)
                         if (isForegroundRequest && isReadMethod && entrySessionGen == UserApiKeyAuthManager.sessionGeneration &&
                             rateLimitEpochAtDispatch == currentRateLimitEpoch()) {
@@ -4710,7 +4727,11 @@ object LinuxDoRepository {
                         NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
                         val hasIneffectiveBreaker =
                             NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()
-                        if (!hasIneffectiveBreaker && !NetworkPolicyEngine.cf429Classifier.isBackingOff() &&
+                        val hasChallengedClearance =
+                            (CfClearanceAuthority.challenged != null && !CfClearanceAuthority.hasHealthyIncumbent()) ||
+                                NetworkPolicyEngine.hasUnresolvedForegroundWriteChallenge()
+                        if (!hasIneffectiveBreaker && !hasChallengedClearance &&
+                            !NetworkPolicyEngine.cf429Classifier.isBackingOff() &&
                             !NetworkPolicyEngine.cf429Classifier.hasPendingRead()) {
                             NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
                             if (!NetworkPolicyEngine.isProactiveVerifySnoozed() &&
@@ -5899,6 +5920,8 @@ object LinuxDoRepository {
             path == "/new.json" ||
             path == "/read.json" ||
             path == "/posted.json" ||
+            path == "/search.json" ||
+            path == "/search/query.json" ||
             path == "/session/current.json" ||
             (path.startsWith("/u/") && (
                 path.endsWith("/bookmarks.json") ||
@@ -7102,7 +7125,16 @@ object LinuxDoRepository {
     internal suspend fun fetchChatHistory(owner: String, channel: Int, before: Long?) = chatRequest(owner, channel) {
         val url = "https://linux.do/chat/api/channels/$channel/messages?page_size=30&direction=past" +
             (before?.let { "&target_message_id=$it" } ?: "")
-        parseChatMessages(readApiObject(executeHttp(url, preserveFailure = true)), channel)
+        parseChatMessages(
+            readApiObject(
+                executeHttp(
+                    url,
+                    extraHeaders = mapOf("Referer" to "https://linux.do/chat/c/-/$channel"),
+                    preserveFailure = true
+                )
+            ),
+            channel
+        )
     }
 
     internal fun diagnosticSender(): String? = UserApiKeyAuthManager.currentUser?.username?.takeIf {
@@ -7189,9 +7221,17 @@ object LinuxDoRepository {
     internal suspend fun uploadChatFile(owner: String, channel: Int, name: String, mime: String, bytes: ByteArray) =
         chatRequest(owner, channel) {
             require(bytes.isNotEmpty()) { "无法上传空文件" }
-            val uploaded = uploadMediaToLinuxDo(name, mime, bytes)
-            uploaded?.let { chatAttachment(it.uploadId, it.originalFilename, it.fullUrl) }
-                ?: error("未取得有效的附件信息，请检查后重新选择")
+            val uploaded = uploadMediaToLinuxDo(name, mime, bytes, uploadType = "chat-composer")
+            uploaded?.let {
+                chatAttachment(
+                    id = it.uploadId,
+                    filename = it.originalFilename,
+                    rawUrl = it.fullUrl,
+                    width = it.width,
+                    height = it.height,
+                    isImageHint = it.isImage
+                )
+            } ?: error("未取得有效的附件信息，请检查后重新选择")
         }
 
     internal suspend fun chatTemplates(owner: String, channel: Int) = chatRequest(owner, channel) {
@@ -7212,7 +7252,7 @@ object LinuxDoRepository {
                     require(replyTo > 0)
                     put("in_reply_to_id", replyTo.toString())
                 }
-            }, preserveFailure = true))
+            }, extraHeaders = mapOf("Referer" to "https://linux.do/chat/c/-/$channel"), preserveFailure = true))
         (result["message_id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 }
             ?: throw ApiReadException(ApiFailureKind.InvalidPayload, customMessage = "未确认发送结果，请先刷新核对")
     }
@@ -7223,14 +7263,21 @@ object LinuxDoRepository {
             shouldDeferBackgroundNotificationDrain() || hasActiveServerRateLimitWait() ||
             getTransientRateLimitRemainingMs() > 0) throw ApiReadException(ApiFailureKind.RateLimited)
         val result = requireMutationObject(executeHttp("https://linux.do/chat/api/channels/$channel/read", "PUT",
-            mapOf("message_id" to id.toString()), mapOf("Discourse-Background" to "true"), preserveFailure = true))
+            mapOf("message_id" to id.toString()),
+            mapOf(
+                "Discourse-Background" to "true",
+                "Referer" to "https://linux.do/chat/c/-/$channel"
+            ),
+            preserveFailure = true))
         if ((result["success"] as? JsonPrimitive)?.content !in setOf("OK", "true"))
             throw ApiReadException(ApiFailureKind.InvalidPayload)
     }
 
     internal suspend fun fetchDirectChatSnapshot(userId: Int, username: String): DirectChatSnapshot? = withContext(Dispatchers.IO) {
         fun sameAccount() = UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.currentUser?.username == username
-        if (!sameAccount() || isRateLimitedNow() || shouldDeferBackgroundNotificationDrain()) return@withContext null
+        if (!sameAccount() || isRateLimitedNow() || isBackgroundReadWaiting(System.currentTimeMillis()) ||
+            isBackgroundChallengeCooldownActive() || shouldDeferBackgroundNotificationDrain()
+        ) return@withContext null
         val generation = UserApiKeyAuthManager.sessionGeneration
         val read = AuthCheck(authCheckKey())
         val res = executeHttp("https://linux.do/chat/api/me/channels",
@@ -7869,15 +7916,19 @@ object LinuxDoRepository {
      */
     suspend fun searchDirectoryUsers(
         term: String,
-        limit: Int = 15
+        limit: Int = 15,
+        background: Boolean = false
     ): List<CommunitySearchUserHit> = withContext(Dispatchers.IO) {
         val cleanTerm = term.trim().removePrefix("@").removePrefix("＠").trim()
         if (cleanTerm.isEmpty()) return@withContext emptyList()
         val safeLimit = limit.coerceIn(1, 30)
         val encoded = java.net.URLEncoder.encode(cleanTerm, "UTF-8")
         val url = "https://linux.do/u/search/users.json?term=$encoded&include_groups=false&limit=$safeLimit"
+        val extraHeaders = if (background) mapOf("Discourse-Background" to "true") else emptyMap()
         try {
-            val root = readApiObject(executeHttp(url, method = "GET", preserveFailure = true))
+            val root = readApiObject(
+                executeHttp(url, method = "GET", extraHeaders = extraHeaders, preserveFailure = true)
+            )
             val parsed = (root["users"] as? JsonArray)?.mapNotNull { elem ->
                 val u = elem as? JsonObject ?: return@mapNotNull null
                 val uname = u["username"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -7927,7 +7978,7 @@ object LinuxDoRepository {
                 val usersDeferred = async {
                     if (inlineUserTerm != null) {
                         try {
-                            searchDirectoryUsers(inlineUserTerm, limit = 6)
+                            searchDirectoryUsers(inlineUserTerm, limit = 6, background = true)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -11140,8 +11191,9 @@ object LinuxDoRepository {
     suspend fun uploadMediaToLinuxDo(
         fileName: String,
         mimeType: String,
-        bytes: ByteArray
-    ): UploadedMediaResult? = withContext(Dispatchers.IO) {
+        bytes: ByteArray,
+        uploadType: String = "composer"
+    ): UploadedMediaResult? = withContext(Dispatchers.IO + ActiveUploadTypeContext(uploadType)) {
         if (bytes.isEmpty()) return@withContext null
         val binaryUploadExecutor = PlatformMediaPicker.webViewBinaryUploadExecutor
         val webUploadExecutor = PlatformMediaPicker.webViewUploadExecutor
@@ -11168,7 +11220,8 @@ object LinuxDoRepository {
                     val resp = uploadHttpClient.submitFormWithBinaryData(
                         url = "https://linux.do/uploads.json",
                         formData = formData {
-                            append("type", "composer")
+                            append("upload_type", uploadType)
+                            append("type", uploadType)
                             append("synchronous", "true")
                             append(
                                 "files[]",
@@ -11206,8 +11259,16 @@ object LinuxDoRepository {
         }
         try {
             val shortUrl = obj["short_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val fullUrl = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val targetUrl = shortUrl.ifBlank { fullUrl }
+            val shortPath = obj["short_path"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val rawFullUrl = obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val resolvedFullUrl = when {
+                rawFullUrl.isNotBlank() && !rawFullUrl.startsWith("upload://", ignoreCase = true) -> rawFullUrl
+                shortPath.startsWith("/") -> shortPath
+                shortUrl.startsWith("upload://", ignoreCase = true) ->
+                    "/uploads/short-url/${shortUrl.substring("upload://".length).trimStart('/')}"
+                else -> rawFullUrl.ifBlank { shortUrl }
+            }
+            val targetUrl = shortUrl.ifBlank { resolvedFullUrl }
             if (targetUrl.isBlank()) return@withContext null
             val origName = obj["original_filename"]?.jsonPrimitive?.contentOrNull?.ifBlank { fileName } ?: fileName
             val safeName = origName
@@ -11235,7 +11296,7 @@ object LinuxDoRepository {
             UploadedMediaResult(
                 originalFilename = origName,
                 shortUrl = targetUrl,
-                fullUrl = fullUrl.ifBlank { targetUrl },
+                fullUrl = resolvedFullUrl.ifBlank { targetUrl },
                 width = width,
                 height = height,
                 humanFilesize = humanSize,

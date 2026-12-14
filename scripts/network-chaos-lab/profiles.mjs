@@ -1,0 +1,150 @@
+/**
+ * Exhaustive Network Environment & Cloudflare Edge Fault Matrix definitions
+ * for Lindo's local Network Chaos Lab.
+ *
+ * Dimension A: 8 realistic user network topologies (Direct, CGNAT, Proxy, VPN/TUN,
+ *              Split-tunnel Dual Egress, Side-router Fake-IP, Degraded/Handoff).
+ * Dimension B: 8 Cloudflare/Discourse/App fault & verification scenarios.
+ */
+
+export const NETWORK_PROFILES = [
+  {
+    id: "direct-clean",
+    label: "纯净直连 (Direct + ECH Auto)",
+    proxyMode: "direct",
+    egressIp: "198.51.100.1",
+    verifyEgressIp: "198.51.100.1",
+    fakeIp: false,
+    cgnatBurstLimit: 0,
+    latencyMs: 12,
+    dropFirstRequest: false,
+    expectedRoutingHint: "direct",
+  },
+  {
+    id: "direct-cgnat-burst",
+    label: "运营商 CGNAT 突发限流 (>4 req/10s → CF 429)",
+    proxyMode: "direct",
+    egressIp: "100.64.12.34",
+    verifyEgressIp: "100.64.12.34",
+    fakeIp: false,
+    cgnatBurstLimit: 4,
+    latencyMs: 25,
+    dropFirstRequest: false,
+    expectedRoutingHint: "cgnat_burst",
+  },
+  {
+    id: "sys-http-proxy-healthy",
+    label: "系统 HTTP 代理 (Clash/v2rayN 单出口正常)",
+    proxyMode: "healthy",
+    egressIp: "198.51.100.10",
+    verifyEgressIp: "198.51.100.10",
+    fakeIp: false,
+    cgnatBurstLimit: 0,
+    latencyMs: 35,
+    dropFirstRequest: false,
+    expectedRoutingHint: "system_proxy",
+  },
+  {
+    id: "sys-http-proxy-dead",
+    label: "失效/残留系统代理 (端口拒绝连接)",
+    proxyMode: "dead",
+    egressIp: "198.51.100.11",
+    verifyEgressIp: "198.51.100.11",
+    fakeIp: false,
+    cgnatBurstLimit: 0,
+    latencyMs: 0,
+    dropFirstRequest: false,
+    expectedRoutingHint: "proxy_unreachable",
+  },
+  {
+    id: "vpn-tun-single-egress",
+    label: "本地 VPN / TUN 单出口 (utun + ECH 让路)",
+    proxyMode: "healthy",
+    egressIp: "203.0.113.20",
+    verifyEgressIp: "203.0.113.20",
+    fakeIp: false,
+    cgnatBurstLimit: 0,
+    latencyMs: 45,
+    dropFirstRequest: false,
+    expectedRoutingHint: "vpn_tun",
+  },
+  {
+    id: "split-tunnel-dual-egress",
+    label: "分流双出口 (API 节点 A / 验证页节点 B → 死循环)",
+    proxyMode: "dual-egress",
+    egressIp: "203.0.113.21",
+    verifyEgressIp: "198.51.100.99",
+    fakeIp: false,
+    cgnatBurstLimit: 0,
+    latencyMs: 35,
+    dropFirstRequest: false,
+    expectedRoutingHint: "dual_egress_loop",
+  },
+  {
+    id: "side-router-fake-ip",
+    label: "旁路由透明代理 Fake-IP (198.18.x.x)",
+    proxyMode: "fake-ip",
+    egressIp: "203.0.113.55",
+    verifyEgressIp: "203.0.113.55",
+    fakeIp: true,
+    cgnatBurstLimit: 0,
+    latencyMs: 40,
+    dropFirstRequest: false,
+    expectedRoutingHint: "fake_ip_yield",
+  },
+  {
+    id: "degraded-handoff",
+    label: "弱网高延迟 + 首包断流切换 (Wi-Fi ↔ 蜂窝)",
+    proxyMode: "degraded",
+    egressIp: "203.0.113.88",
+    verifyEgressIp: "203.0.113.88",
+    fakeIp: false,
+    cgnatBurstLimit: 0,
+    latencyMs: 220,
+    dropFirstRequest: true,
+    expectedRoutingHint: "degraded_recovery",
+  },
+];
+
+export const FAULT_SCENARIOS = [
+  {
+    id: "write-only-403-upload",
+    label: "读 200 但上传附件 POST 403 弹盾 → 验证后自动续传 1 次",
+    description: "模拟 8h cf_clearance 失效场景：GET 全部 200，POST /uploads.json 吃 403 challenge，验证通过后自动续传且绝不自动发帖。",
+  },
+  {
+    id: "write-only-403-chat",
+    label: "聊天加载/发送 403 弹盾 → 读自动恢复、发消息绝不重放",
+    description: "验证聊天历史 403 后通过验证自动重载，而 POST /chat/:id.json 绝不自动重放。",
+  },
+  {
+    id: "burst-429-cf-challenge",
+    label: "突发 HTTP 429 + cf-mitigated: challenge",
+    description: "无 Retry-After 头的 Cloudflare 429 质询，验证正确归类并暂停后台噪声，验证后恢复。",
+  },
+  {
+    id: "discourse-json-429",
+    label: "真 Discourse 429 JSON (含 wait_seconds) → 绝不误弹验证",
+    description: "确认普通站点频率限制不会错误拉起安全验证窗口。",
+  },
+  {
+    id: "verify-cancelled-no-deadlock",
+    label: "验证窗口中途取消 → 不陷入无入口死锁",
+    description: "用户关闭安全确认窗口后必须仍可再次拉起验证，不能进入 bootChallenged=true & cfAttention=false 死锁。",
+  },
+  {
+    id: "stale-404-no-launder",
+    label: "/challenge 返回 404 未弹盾 → 不洗白已失效票据",
+    description: "确认边缘未重新质询时不会错误把受损的 cf_clearance 标记为健康。",
+  },
+  {
+    id: "logged-out-weak-header",
+    label: "瞬态 discourse-logged-out 弱信号 → 不误踢登出",
+    description: "响应头出现 discourse-logged-out: true 但 /session/current.json 仍有效时保持登录态。",
+  },
+  {
+    id: "live-reply-no-scroll-jump",
+    label: "长读期间实时新回复到达 → 绝不回弹到 #1 顶层",
+    description: "阅读到中间楼层后收到新回复（lastFloor 递增），滚动位置保持纹丝不动。",
+  },
+];

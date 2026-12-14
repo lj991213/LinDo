@@ -261,13 +261,18 @@ check_compose_ui_tests() {
   return $rc
 }
 
-check_bytecode() {
+check_jvm_bytecode() {
   cd "$ROOT_DIR" || return 1
-  if [[ -n "$APK_PATH" ]]; then
-    python3 scripts/verify_android_bytecode.py --apk "$APK_PATH" || return 1
-  else
-    python3 scripts/verify_android_bytecode.py || return 1
+  python3 scripts/verify_android_bytecode.py --skip-dex || return 1
+}
+
+check_dex_bytecode() {
+  cd "$ROOT_DIR" || return 1
+  local target_apk="$APK_PATH"
+  if [[ -z "$target_apk" && -f "$ROOT_DIR/composeApp/build/outputs/apk/release/composeApp-release.apk" ]]; then
+    target_apk="$ROOT_DIR/composeApp/build/outputs/apk/release/composeApp-release.apk"
   fi
+  python3 scripts/verify_android_bytecode.py --skip-jvm --require-apk --apk "$target_apk" || return 1
 }
 
 if [[ "$RUN_DESKTOP_TS" == "true" ]]; then
@@ -287,7 +292,12 @@ if [[ "$RUN_COMPOSE" == "true" ]]; then
     RESULTS+=("FAIL  | 0s | Gradle lock (another Gradle run did not finish)")
     FAILED=1
   fi
-  run_gate "Android JVM 64KB & DEX D8 register truncation static check" check_bytecode
+  run_gate "Android JVM 64KB bytecode check" check_jvm_bytecode
+  if [[ -n "$APK_PATH" || -f "$ROOT_DIR/composeApp/build/outputs/apk/release/composeApp-release.apk" ]]; then
+    run_gate "Android APK DEX D8 register truncation scan" check_dex_bytecode
+  else
+    RESULTS+=("SKIP  | 0s | Android APK DEX D8 register scan (no APK — pass --apk for release candidate)")
+  fi
 fi
 
 echo ""

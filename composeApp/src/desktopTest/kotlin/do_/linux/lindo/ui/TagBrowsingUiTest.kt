@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.runDesktopComposeUiTest
 import do_.linux.lindo.core.model.TopicSummary
 import do_.linux.lindo.core.model.TopicUser
 import do_.linux.lindo.core.network.BrowseTagOption
+import do_.linux.lindo.core.network.LinuxDoRepository
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.SwingUtilities
@@ -49,17 +51,18 @@ class TagBrowsingUiTest {
 
     @Composable
     private fun TestTheme(
+        isDark: Boolean = false,
         visualStyle: LinDoVisualStyle = LinDoVisualStyle.STANDARD,
         content: @Composable () -> Unit
     ) {
         val palette = buildLinDoPalette(
-            isDark = false,
+            isDark = isDark,
             option = BrandThemeOption.OFFICIAL_GOLD,
             visualStyle = visualStyle
         )
         CompositionLocalProvider(
             LocalPalette provides palette,
-            LocalLinDoDarkTheme provides false,
+            LocalLinDoDarkTheme provides isDark,
             LocalLinDoAnimations provides false
         ) {
             MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette), content = content)
@@ -387,5 +390,85 @@ class TagBrowsingUiTest {
             waitForIdle()
             assertNull(selectedCategoryId)
             assertEquals(listOf<Int?>(null), categorySelections.toList())
+        }
+
+    @Test
+    fun categoryAndTagPanelsWrapIntoMultipleRowsOnMobileWidth() =
+        runDesktopComposeUiTest(width = 390, height = 844) {
+            var selectedCategoryId by mutableStateOf<Int?>(null)
+            var selectedTag by mutableStateOf<String?>(null)
+
+            setContent {
+                TestTheme(isDark = true) {
+                    CommunityHomeFeedPane(
+                        topics = sampleTopics(),
+                        listState = rememberLazyListState(),
+                        selectedTopicId = null,
+                        selectedCategoryId = selectedCategoryId,
+                        selectedTag = selectedTag,
+                        currentSort = FeedSortFilter.LATEST,
+                        searchQuery = "",
+                        isLoading = false,
+                        useWideFeedSurface = false,
+                        errorMessage = null,
+                        enableAnimations = false,
+                        isAuthorized = true,
+                        currentUser = null,
+                        onRequestLogin = {},
+                        onSearchChange = {},
+                        onOpenGlobalSearch = {},
+                        onOpenCreateTopic = {},
+                        onOpenNotifications = {},
+                        onSelectCategory = { selectedCategoryId = it },
+                        onSelectTag = { selectedTag = it },
+                        onSelectSort = {},
+                        onRefresh = {},
+                        onLoadMore = {},
+                        onSelectTopic = {},
+                        onAvatarClick = {}
+                    )
+                }
+            }
+
+            // 1. Expand mobile category panel -> FlowRow must wrap into multiple Y rows (not a single horizontal line)
+            waitForTag("home_feed_category_filter_btn")
+            edt {
+                onNodeWithTag("home_feed_category_filter_btn").performClick()
+            }
+            waitForTag("home_category_filter_panel")
+            savePreview("mobile-category-multirow")
+            val categoryRowTops = edt {
+                val allTop = onNodeWithTag("home_category_option_all").getBoundsInRoot().top.value.toInt()
+                val catTops = LinuxDoRepository.categories.take(10).mapNotNull { cat ->
+                    runCatching {
+                        onNodeWithTag("home_category_option_${cat.id}").getBoundsInRoot().top.value.toInt()
+                    }.getOrNull()
+                }
+                (listOf(allTop) + catTops).distinct()
+            }
+            assertTrue(
+                categoryRowTops.size >= 3,
+                "Expected mobile category panel to wrap into >=3 rows on 390dp width, got tops=$categoryRowTops"
+            )
+
+            // 2. Expand mobile tag panel -> shows section header and FlowRow wraps tag chips into multiple Y rows below search input
+            edt {
+                onNodeWithTag("home_feed_tag_filter_btn").performClick()
+            }
+            waitForTag("home_tag_filter_panel")
+            savePreview("mobile-tag-multirow")
+            val tagRowTops = edt {
+                onNodeWithText("当前与热门标签").assertIsDisplayed()
+                val sampleTags = listOf("Linux", "Docker", "Kotlin", "人工智能", "OpenAI", "Claude", "开源项目", "DeepSeek", "自建服务")
+                sampleTags.mapNotNull { name ->
+                    runCatching {
+                        onNodeWithTag("home_tag_suggestion_$name").getBoundsInRoot().top.value.toInt()
+                    }.getOrNull()
+                }.distinct()
+            }
+            assertTrue(
+                tagRowTops.size >= 2,
+                "Expected mobile tag suggestion chips to wrap into >=2 rows on 390dp width, got tops=$tagRowTops"
+            )
         }
 }

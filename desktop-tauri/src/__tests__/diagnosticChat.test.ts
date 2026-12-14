@@ -171,10 +171,11 @@ it("applies the same rolling range to saved and shared events, native startup, r
     clock.mockReturnValue(end);
     render();
     await click("导出日志");
-    const select = () => document.querySelector<HTMLSelectElement>('select[aria-label="时间范围"]')!;
-    expect([...select().options].map(o => o.text)).toEqual(["全部时间", "近 1 小时", "近 6 小时", "近 24 小时", "近 7 天", "近 30 天"]);
-    expect(select().value).toBe("0");
-    act(() => { select().value = "1"; select().dispatchEvent(new Event("change", {bubbles:true})); });
+    const rangeChips = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="时间范围"] [role="radio"]')];
+    expect(rangeChips().map(b => b.textContent)).toEqual(["全部时间", "近 1 小时", "近 6 小时", "近 24 小时", "近 7 天", "近 30 天"]);
+    expect(rangeChips().find(b => b.getAttribute("aria-checked") === "true")?.textContent).toBe("全部时间");
+    act(() => { rangeChips().find(b => b.textContent === "近 1 小时")!.click(); });
     invoke.mockResolvedValueOnce({
       sessionGeneration: 19,
       startupLog: iso(old) + " pid=3 older-startup\n" + iso(end) + " pid=4 current-startup",
@@ -186,8 +187,22 @@ it("applies the same rolling range to saved and shared events, native startup, r
     for (const text of ["boundary-429","current-step","current-startup","current-ring"]) expect(report).toContain(text);
     expect(Buffer.from(args("site_upload")[0].dataBase64, "base64").toString()).toBe(report);
     await click("导出日志");
-    expect(select().value).toBe("0");
+    expect(rangeChips().find(b => b.getAttribute("aria-checked") === "true")?.textContent).toBe("全部时间");
   } finally {
     clock.mockRestore();
   }
+});
+
+it("closes quietly without error toast or sending when user cancels the native Save dialog", async () => {
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "get_diag_runtime_snapshot") return { sessionGeneration: 7 };
+    if (cmd === "export_diagnostic_log") throw new Error("CANCELLED");
+    return {};
+  });
+  render();
+  await click("导出日志");
+  await click("导出并发送");
+  expect(document.body.textContent).not.toContain("导出失败");
+  expect(opened).not.toHaveBeenCalled();
+  expect(args("site_upload")).toHaveLength(0);
 });

@@ -3982,7 +3982,8 @@ internal fun LinDoApp(
             try {
                 do_.linux.lindo.core.network.directChatUnreadUpdates(
                     fetch = { community.readChannels(chatUserId) },
-                    onMessage = community::receive
+                    onMessage = community::receive,
+                    initialSnapshot = community.cachedFreshSnapshot()
                 ).collect { /* Badges derive from the same channel snapshot and confirmed read position. */ }
             } finally {
                 community.retryList = null
@@ -7896,8 +7897,8 @@ internal fun GoogleM3NavigationBar(
 }
 
 internal const val UNREAD_FOREGROUND_POLL_INTERVAL_MS = 90_000L
-internal const val UNREAD_RESUME_SYNC_MIN_AGE_MS = 45_000L
-internal const val UNREAD_RESUME_SYNC_DELAY_MS = 2_500L
+internal const val UNREAD_RESUME_SYNC_MIN_AGE_MS = 90_000L
+internal const val UNREAD_RESUME_SYNC_DELAY_MS = 4_000L
 internal const val UNREAD_BACKOFF_BASE_MS = 60_000L
 internal const val UNREAD_BACKOFF_MAX_MS = 180_000L
 
@@ -8071,6 +8072,132 @@ internal fun buildBrowseTagSuggestions(
     return merged
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HomeCategoryFilterPanel(
+    categories: List<LinuxDoCategoryMeta>,
+    selectedCategoryId: Int?,
+    activeParentCategoryId: Int?,
+    onSelectCategory: (Int?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalPalette.current
+    val panelShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(12.dp)
+    val chipShape = if (palette.isLightweight) RectangleShape else CircleShape
+    val allSelected = selectedCategoryId == null
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .testTag("home_category_filter_panel")
+            .clip(panelShape)
+            .background(palette.subtleSurface)
+            .border(0.5.dp, palette.hairline, panelShape)
+            .padding(10.dp)
+    ) {
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 272.dp)
+                .verticalScroll(rememberScrollState())
+                .testTag("home_category_filter_flow"),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 30.dp)
+                    .testTag("home_category_option_all")
+                    .clip(chipShape)
+                    .background(if (allSelected) palette.tonalPill else palette.cardSurface)
+                    .border(
+                        0.5.dp,
+                        if (allSelected) palette.brandGold.copy(alpha = 0.35f) else palette.hairline,
+                        chipShape
+                    )
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable(role = Role.Button) {
+                        onSelectCategory(null)
+                        onDismiss()
+                    }
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = LinDoCommonCopy.ALL.text,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (allSelected) palette.activeChipText else palette.inkSecondary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            categories.forEach { category ->
+                val (catIcon, catColor, isRestricted) = remember(
+                    category.id,
+                    category.name,
+                    category.icon,
+                    category.readRestricted
+                ) {
+                    resolveOfficialCategoryVisual(
+                        categoryName = category.name,
+                        fallbackColor = LinuxDoSiteRules.parseHexColor(category.colorHex),
+                        iconNameOverride = category.icon,
+                        restrictedOverride = category.readRestricted
+                    )
+                }
+                val selected = activeParentCategoryId == category.id
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .testTag("home_category_option_${category.id}")
+                        .clip(chipShape)
+                        .background(if (selected) palette.tonalPill else palette.cardSurface)
+                        .border(
+                            0.5.dp,
+                            if (selected) palette.brandGold.copy(alpha = 0.35f) else palette.hairline,
+                            chipShape
+                        )
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable(role = Role.Button) {
+                            onSelectCategory(if (selectedCategoryId == category.id) null else category.id)
+                            onDismiss()
+                        }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = catIcon,
+                        contentDescription = null,
+                        modifier = Modifier.size(12.5.dp),
+                        tint = catColor
+                    )
+                    if (isRestricted) {
+                        Icon(
+                            imageVector = LinDoIcons.FaLock,
+                            contentDescription = LinDoFeedCopy.RESTRICTED_CATEGORY_DESC.text,
+                            modifier = Modifier.size(10.dp),
+                            tint = if (selected) palette.activeChipText else palette.inkTertiary
+                        )
+                    }
+                    Text(
+                        text = category.name,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) palette.activeChipText else palette.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HomeTagFilterPanel(
     selectedTag: String?,
@@ -8127,14 +8254,19 @@ private fun HomeTagFilterPanel(
     val suggestions = remember(topics, remoteTags, effectiveSearchQuery) {
         buildBrowseTagSuggestions(topics = topics, remoteTags = remoteTags, query = effectiveSearchQuery)
     }
+    val panelShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(12.dp)
     val boxShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(8.dp)
-    val chipShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(6.dp)
+    val chipShape = if (palette.isLightweight) RectangleShape else CircleShape
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(top = 8.dp)
             .testTag("home_tag_filter_panel")
-            .padding(top = 8.dp),
+            .clip(panelShape)
+            .background(palette.subtleSurface)
+            .border(0.5.dp, palette.hairline, panelShape)
+            .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
@@ -8147,7 +8279,7 @@ private fun HomeTagFilterPanel(
                     .weight(1f)
                     .height(34.dp)
                     .clip(boxShape)
-                    .background(palette.subtleSurface)
+                    .background(palette.cardSurface)
                     .border(0.5.dp, palette.hairline, boxShape)
                     .padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -8157,7 +8289,7 @@ private fun HomeTagFilterPanel(
                     imageVector = LinDoIcons.FaTag,
                     contentDescription = null,
                     modifier = Modifier.size(12.dp),
-                    tint = palette.activeChipText
+                    tint = palette.inkTertiary
                 )
                 Box(
                     modifier = Modifier.weight(1f),
@@ -8251,7 +8383,7 @@ private fun HomeTagFilterPanel(
                     .testTag("home_tag_filter_submit_btn")
                     .clip(boxShape)
                     .background(
-                        if (cleanDraft.isNotEmpty()) palette.brandGold else palette.subtleSurface
+                        if (cleanDraft.isNotEmpty()) palette.brandGold else palette.cardSurface
                     )
                     .then(
                         if (cleanDraft.isNotEmpty()) {
@@ -8276,64 +8408,80 @@ private fun HomeTagFilterPanel(
             }
         }
 
-        if (suggestions.isNotEmpty() || cleanSelected != null) {
-            Row(
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = if (effectiveSearchQuery.isNotEmpty()) {
+                    LinDoFeedCopy.TAG_FILTER_MATCHED_HEADING.text
+                } else {
+                    LinDoFeedCopy.TAG_FILTER_POPULAR_HEADING.text
+                },
+                fontSize = 11.5.sp,
+                color = palette.inkTertiary,
+                maxLines = 1,
+                softWrap = false
+            )
+            if (cleanSelected != null) {
+                Row(
+                    modifier = Modifier
+                        .testTag("home_tag_panel_clear_filter_btn")
+                        .clip(if (palette.isLightweight) RectangleShape else RoundedCornerShape(6.dp))
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = LinDoFeedCopy.CLEAR_TAG_FILTER_LABEL.text
+                        ) {
+                            onClearSelectedTag()
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = LinDoIcons.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(10.5.dp),
+                        tint = palette.inkSecondary
+                    )
+                    Text(
+                        text = LinDoFeedCopy.CLEAR_TAG_FILTER_LABEL.text,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+
+        if (suggestions.isNotEmpty()) {
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .heightIn(max = 188.dp)
+                    .verticalScroll(rememberScrollState())
+                    .testTag("home_tag_filter_flow"),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                if (cleanSelected != null) {
-                    Row(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .testTag("home_tag_panel_clear_filter_btn")
-                            .clip(chipShape)
-                            .background(palette.subtleSurface)
-                            .border(0.5.dp, palette.hairline, chipShape)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .clickable(
-                                role = Role.Button,
-                                onClickLabel = LinDoFeedCopy.CLEAR_TAG_FILTER_LABEL.text
-                            ) {
-                                onClearSelectedTag()
-                            }
-                            .padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.Close,
-                            contentDescription = null,
-                            modifier = Modifier.size(11.dp),
-                            tint = palette.inkSecondary
-                        )
-                        Text(
-                            text = LinDoFeedCopy.CLEAR_TAG_SHORT.text,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.inkSecondary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-
                 suggestions.forEach { option ->
                     val isSelected = cleanSelected != null && option.name.equals(cleanSelected, ignoreCase = true)
                     val visual = remember(option.name) { resolveOfficialTagVisual(option.name) }
                     Row(
                         modifier = Modifier
-                            .height(28.dp)
+                            .heightIn(min = 30.dp)
                             .testTag("home_tag_suggestion_${option.name}")
                             .clip(chipShape)
                             .background(
-                                if (isSelected) palette.tonalPill else palette.subtleSurface.copy(alpha = if (palette.isDark) 0.5f else 0.7f)
+                                if (isSelected) palette.tonalPill else palette.cardSurface
                             )
                             .border(
                                 0.5.dp,
-                                if (isSelected) palette.brandGold.copy(alpha = 0.55f) else palette.hairline,
+                                if (isSelected) palette.brandGold.copy(alpha = 0.5f) else palette.hairline,
                                 chipShape
                             )
                             .pointerHoverIcon(PointerIcon.Hand)
@@ -8343,7 +8491,7 @@ private fun HomeTagFilterPanel(
                                 }
                                 onDismiss()
                             }
-                            .padding(horizontal = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -8365,8 +8513,8 @@ private fun HomeTagFilterPanel(
                         Text(
                             text = option.name,
                             fontSize = 12.5.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isSelected) palette.activeChipText else palette.inkPrimary,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) palette.activeChipText else palette.inkSecondary,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -8382,6 +8530,13 @@ private fun HomeTagFilterPanel(
                     }
                 }
             }
+        } else if (effectiveSearchQuery.isNotEmpty()) {
+            Text(
+                text = LinDoFeedCopy.TAG_FILTER_EMPTY_HINT.format(effectiveSearchQuery),
+                fontSize = 12.sp,
+                color = palette.inkTertiary,
+                modifier = Modifier.padding(vertical = 4.dp)
+            )
         }
     }
 }
@@ -8806,72 +8961,22 @@ internal fun CommunityHomeFeedPane(
                     onLayout = onToggleCompactMode
                 )
 
-                AnimatedVisibility(visible = isCategoryBarExpanded) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp)
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        GoogleM3FilterPill(
-                            label = LinDoCommonCopy.ALL.text,
-                            dotColor = null,
-                            selected = selectedCategoryId == null,
-                            modifier = Modifier.heightIn(min = 36.dp),
-                            onClick = {
-                                onSelectCategory(null)
-                                isCategoryBarExpanded = false
-                            }
-                        )
-
-                        LinuxDoRepository.categories.forEach { category ->
-                            val (catIcon, catColor, isRestricted) = remember(category.id, category.name, category.icon, category.readRestricted) {
-                                resolveOfficialCategoryVisual(
-                                    categoryName = category.name,
-                                    fallbackColor = LinuxDoSiteRules.parseHexColor(category.colorHex),
-                                    iconNameOverride = category.icon,
-                                    restrictedOverride = category.readRestricted
-                                )
-                            }
-                            val selected = activeParentCategoryId == category.id
-                            Row(
-                                modifier = Modifier
-                                    .heightIn(min = 36.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        onSelectCategory(if (selectedCategoryId == category.id) null else category.id)
-                                        isCategoryBarExpanded = false
-                                    }
-                                    .padding(horizontal = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = catIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(13.dp),
-                                    tint = catColor
-                                )
-                                if (isRestricted) {
-                                    Icon(
-                                        imageVector = LinDoIcons.FaLock,
-                                        contentDescription = LinDoFeedCopy.RESTRICTED_CATEGORY_DESC.text,
-                                        modifier = Modifier.size(10.5.dp),
-                                        tint = if (selected) catColor else palette.inkSecondary
-                                    )
-                                }
-                                Text(
-                                    text = category.name,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (selected) catColor else palette.inkSecondary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
+                val renderCategoryFilterPanel: @Composable () -> Unit = {
+                    HomeCategoryFilterPanel(
+                        categories = LinuxDoRepository.categories,
+                        selectedCategoryId = selectedCategoryId,
+                        activeParentCategoryId = activeParentCategoryId,
+                        onSelectCategory = onSelectCategory,
+                        onDismiss = { isCategoryBarExpanded = false }
+                    )
+                }
+                if (palette.isLightweight || !LocalLinDoAnimations.current) {
+                    if (isCategoryBarExpanded) {
+                        renderCategoryFilterPanel()
+                    }
+                } else {
+                    AnimatedVisibility(visible = isCategoryBarExpanded) {
+                        renderCategoryFilterPanel()
                     }
                 }
 

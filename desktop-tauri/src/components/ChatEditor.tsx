@@ -1,10 +1,11 @@
 import { bareFeaturePattern, resolveFeature } from "../lib/featureRoutes";
 import { FeaturePicker } from "./FeatureControls";
 import { pastedFeature } from "../lib/guestAndLinks";
-import { useRef, useState, useLayoutEffect, type RefObject, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useLayoutEffect, type RefObject, type KeyboardEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { fetchForumTemplates, uploadMediaToSite } from "../lib/api";
-import { chatFile, type ChatFile } from "../lib/communityTools";
+import { downloadAndOpenSiteAttachment, fetchForumTemplates, isSiteAttachmentUrl, SiteError, uploadMediaToSite } from "../lib/api";
+import { chatFile, isChatImageFile, type ChatFile } from "../lib/communityTools";
+import { useForumImageSrc } from "../lib/forumMedia";
 import { fileToPreparedUpload } from "../lib/composerMedia";
 import { dateMarkup } from "../lib/forumComposerTools";
 import { expandForumTemplate, type ForumTemplate } from "../lib/composerTemplates";
@@ -12,7 +13,7 @@ import { LinDoIcons as I } from "./LinDoIcons";
 
 const styleOrLink = /\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|\[[^\]\n]+\]\((?:https?:\/\/|#lindo-go-|lindo:\/\/go\/)[^\s()]+\)/;
 const marks = new RegExp(styleOrLink.source + "|" + bareFeaturePattern.source, "g");
-function formatted(raw: string) {
+function formatted(raw: string, onWeb?: (url: string) => void) {
   const parts = [];
   let i = 0;
   for (const m of raw.matchAll(marks)) {
@@ -23,7 +24,14 @@ function formatted(raw: string) {
       const local = resolveFeature(href);
       if (local) parts.push(<a key={m.index} href={local.anchor} onClick={e => e.preventDefault()}>{label}</a>);
       else if (/^https?:\/\//.test(href)) parts.push(<a key={m.index} href={href} onClick={e => {
-        e.preventDefault(); void openUrl(href);
+        e.preventDefault();
+        if (onWeb && (isSiteAttachmentUrl(href) || /^https?:\/\/(?:www\.)?linux\.do(?:[/?#]|$)/i.test(href))) {
+          onWeb(href);
+        } else if (isSiteAttachmentUrl(href)) {
+          void downloadAndOpenSiteAttachment(href, label).catch(() => {});
+        } else {
+          void openUrl(href);
+        }
       }}>{label}</a>);
       else parts.push(s);
     } else if (s.startsWith("**")) parts.push(<b key={m.index}>{s.slice(2,-2)}</b>);
@@ -36,7 +44,7 @@ function formatted(raw: string) {
   return parts;
 }
 
-export function ChatBody({text}: {text: string}) {
+export function ChatBody({text, onWeb}: {text: string; onWeb?: (url: string) => void}) {
   const local = text.replace(/\[date=(\d{4}-\d\d-\d\d)(?: time=(\d\d:\d\d):00)? timezone="([^"]{1,80})"\]/g,
     (all, date, time, zone) => {
       if (!dateMarkup(date, time || "", zone)) return all;
@@ -44,14 +52,74 @@ export function ChatBody({text}: {text: string}) {
       const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       return date.replaceAll("-", "/") + " " + time + (zone === localZone ? "" : " " + zone);
     });
-  return <>{formatted(local)}</>;
+  return <>{formatted(local, onWeb)}</>;
 }
 
-export function FileLink({file}: {file: ChatFile}) {
-  return <button className="chat-file" onClick={() => void openUrl(file.url)} title={file.name}>
-    {/\.(png|jpe?g|webp|gif|avif)(\?|$)/i.test(file.url) &&
-      <img width="180" loading="lazy" referrerPolicy="no-referrer" src={file.url} alt="" />}
-    <span><I.Paperclip size={14}/> {file.name}</span>
+export function FileLink({
+  file,
+  onWeb,
+  onVerify,
+  onNotify,
+}: {
+  file: ChatFile;
+  onWeb?: (url: string) => void;
+  onVerify?: () => void;
+  onNotify?: (text: string) => void;
+}) {
+  const isImage = isChatImageFile(file);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const handleFail = useCallback(() => setFailed(true), []);
+  const previewSrc = useForumImageSrc(isImage ? (file.thumbnailUrl || file.url) : null, "", attempt, handleFail);
+  useEffect(() => { setFailed(false); setAttempt(0); }, [file.url, file.thumbnailUrl]);
+  const openAttachment = () => {
+    if (isImage && failed) {
+      setFailed(false);
+      setAttempt(n => n + 1);
+      return;
+    }
+    if (isImage) {
+      if (onWeb) onWeb(file.url);
+      else void openUrl(file.url);
+      return;
+    }
+    if (saving) return;
+    setSaving(true);
+    onNotify?.("正在准备下载附件…");
+    void downloadAndOpenSiteAttachment(file.url, file.name)
+      .then((res) => {
+        onNotify?.(`已保存并在文件夹中定位：${res.fileName}`);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof SiteError && err.isCancelled) {
+          onNotify?.("");
+          return;
+        }
+        if (err instanceof SiteError && err.isVerification) {
+          onNotify?.(err.message || "下载附件需要先完成站点安全验证");
+          onVerify?.();
+          return;
+        }
+        if (err instanceof SiteError && err.isAuthRequired) {
+          onNotify?.(err.message || "登录后可下载社区附件");
+          return;
+        }
+        onNotify?.(err instanceof Error && err.message ? err.message : "附件下载失败，请稍后重试");
+      })
+      .finally(() => {
+        setSaving(false);
+      });
+  };
+  return <button className="chat-file" disabled={saving} onClick={openAttachment} title={saving ? `正在准备保存 ${file.name}` : `另存为 ${file.name}`}>
+    {isImage && (failed ? (
+      <span className="chat-file-fallback"><I.Refresh size={14}/> 图片加载失败，点击重试</span>
+    ) : previewSrc ? (
+      <img width="180" loading="lazy" referrerPolicy="no-referrer" src={previewSrc} alt={file.name} onError={handleFail} />
+    ) : (
+      <span className="chat-file-fallback">正在加载图片…</span>
+    ))}
+    <span><I.Paperclip size={14}/> {saving ? `正在准备 ${file.name}…` : file.name}</span>
   </button>;
 }
 
@@ -78,11 +146,13 @@ type EditorProps = {
   input: RefObject<HTMLTextAreaElement | null>; edit: (v:string) => void;
   disabled: boolean; paused: boolean; file?: ChatFile; attach: (file?: ChatFile) => void;
   uploading: boolean; setUploading: (v:boolean) => void;
+  onUploadErrorChange?: (hasError: boolean) => void;
+  onVerify?: () => void; verifyNeeded?: boolean;
   panel: boolean; setPanel: (v:boolean) => void; keyDown: (e: KeyboardEvent) => void;
 };
 
 export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disabled, paused, file, attach,
-  uploading, setUploading, panel, setPanel, keyDown }:EditorProps) {
+  uploading, setUploading, onUploadErrorChange, onVerify, verifyNeeded, panel, setPanel, keyDown }:EditorProps) {
   const [tool, setTool] = useState<"tools"|"date"|"templates"|"feature">("tools");
   const [rich, setRich] = useState(false);
   const [bar, setBar] = useState(false);
@@ -92,7 +162,18 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
   const [templates, setTemplates] = useState<ForumTemplate[]>();
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
+  const [uploadVerifyRequired, setUploadVerifyRequired] = useState(false);
   const [templateError, setTemplateError] = useState("");
+  const prevVerifyNeeded = useRef(Boolean(verifyNeeded));
+  useEffect(() => { onUploadErrorChange?.(Boolean(error)); }, [error, onUploadErrorChange]);
+  useEffect(() => {
+    const prev = prevVerifyNeeded.current;
+    prevVerifyNeeded.current = Boolean(verifyNeeded);
+    if (prev && !verifyNeeded && uploadVerifyRequired) {
+      setUploadVerifyRequired(false);
+      setError("");
+    }
+  }, [verifyNeeded, uploadVerifyRequired]);
   const fetching = useRef(false);
   const lock = useRef(false);
   const box = useRef<HTMLDivElement>(null);
@@ -168,17 +249,25 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
     if (disabled || paused || lock.current || file || uploading) return;
     lock.current = true;
     setError("");
+    setUploadVerifyRequired(false);
     setUploading(true);
     try {
       if (!item.size || item.size > 20 * 1024 * 1024) throw Error("请选择不超过 20 MB 的非空文件");
       const f = await fileToPreparedUpload(item);
       if (f.localPreviewUrl) URL.revokeObjectURL(f.localPreviewUrl);
-      const data = await uploadMediaToSite(f.filename, f.mime, f.dataBase64);
-      const valid = chatFile(data.uploadId, data.originalFilename, data.url);
+      const data = await uploadMediaToSite(f.filename, f.mime, f.dataBase64, undefined, "chat-composer");
+      const valid = chatFile(data.uploadId, data.originalFilename, data.url, {
+        width: data.width,
+        height: data.height,
+        isImage: f.mime.startsWith("image/") || (data.width > 0 && data.height > 0),
+      });
       if (!valid) throw Error("未取得有效的附件信息，请重新选择");
       attach(valid);
-    } catch (e) { setError(e instanceof Error ? e.message : "上传失败，请重新选择"); }
-    finally { setUploading(false); lock.current = false; }
+    } catch (e) {
+      const needsVerify = e instanceof SiteError && (e.isVerification || e.isChallenge429);
+      setUploadVerifyRequired(needsVerify);
+      setError(needsVerify ? "上传失败，需要完成站点验证后重新选择文件" : (e instanceof Error ? e.message : "上传失败，请重新选择"));
+    } finally { setUploading(false); lock.current = false; }
   }
   async function loadTemplates() {
     setTool("templates");
@@ -194,8 +283,11 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
   return <>
     {(error || uploading || file) && <div className="chat-file-row" role="status">
       <I.Paperclip size={16}/><span>{error || (uploading ? "正在上传…" : file?.name)}</span>
+      {!uploading && error && (uploadVerifyRequired || verifyNeeded) && onVerify && (
+        <button type="button" className="chat-verify-btn" onClick={onVerify}>去验证</button>
+      )}
       {!uploading && <button disabled={disabled} className="icon" aria-label={file ? "移除附件":"关闭上传提示"}
-        onClick={() => {setError(""); attach();}}><I.Close size={15}/></button>}
+        onClick={() => {setError(""); setUploadVerifyRequired(false); attach();}}><I.Close size={15}/></button>}
     </div>}
     {bar && <div className="chat-format" role="toolbar" aria-label="格式工具栏">
       {([["加粗",I.Bold,"**"],["斜体",I.Italic,"*"],["删除线",null,"~~"],["行内代码",I.Code,"`"],

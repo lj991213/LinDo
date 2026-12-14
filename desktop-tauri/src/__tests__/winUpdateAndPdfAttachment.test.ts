@@ -245,16 +245,32 @@ describe("Windows update error surfacing & authenticated PDF/site-attachment flo
       savedPath: "/Users/test/Downloads/架构白皮书.pdf",
       contentType: "application/pdf",
       bytes: 204800,
-      opened: true,
+      opened: false,
     };
     mockIPC((command) => {
       if (command === "download_and_open_site_attachment") return mockOutcome;
       return {};
     });
 
-    const ok = await downloadAndOpenSiteAttachment("https://linux.do/uploads/short-url/wp.pdf");
+    const ok = await downloadAndOpenSiteAttachment("https://linux.do/uploads/short-url/wp.pdf", "白皮书.pdf");
     expect(ok.fileName).toBe("架构白皮书.pdf");
-    expect(ok.opened).toBe(true);
+    expect(ok.opened).toBe(false);
+
+    mockOutcome = {
+      ok: false,
+      status: 0,
+      errorKind: "cancelled",
+      errorMessage: "已取消保存",
+      bytes: 0,
+      opened: false,
+    };
+    try {
+      await downloadAndOpenSiteAttachment("https://linux.do/uploads/short-url/cancel.pdf");
+      expect.unreachable("should throw SiteError on cancelled");
+    } catch (err) {
+      expect(err).toBeInstanceOf(SiteError);
+      expect((err as SiteError).isCancelled).toBe(true);
+    }
 
     mockOutcome = {
       ok: false,
@@ -438,7 +454,8 @@ describe("Windows update error surfacing & authenticated PDF/site-attachment flo
           String(c.args?.url || "").includes("guide123.pdf")
       )
     ).toBe(false);
-    expect(activeContainer.textContent).toContain("已保存到下载目录并打开：指南.pdf");
+    expect(activeContainer.textContent).toContain("已保存并在文件夹中定位：指南.pdf");
+    expect(activeContainer.textContent).not.toContain("并打开：指南.pdf");
 
     // 1b. Non-allowlisted file (e.g. .zip) returns opened=false (revealed in folder only, never auto-executed)
     attachmentResponse = {
@@ -457,8 +474,30 @@ describe("Windows update error surfacing & authenticated PDF/site-attachment flo
     await act(async () => {
       zipLink!.click();
     });
-    expect(activeContainer.textContent).toContain("已保存到下载目录并在文件夹中定位：归档.zip");
+    expect(activeContainer.textContent).toContain("已保存并在文件夹中定位：归档.zip");
     expect(activeContainer.textContent).not.toContain("并打开：归档.zip");
+
+    // 1c. Cancelling the native Save File dialog clears notice quietly and never falls back to webview
+    attachmentResponse = {
+      ok: false,
+      status: 0,
+      errorKind: "cancelled",
+      errorMessage: "已取消保存",
+      bytes: 0,
+      opened: false,
+    };
+    await act(async () => {
+      zipLink!.click();
+    });
+    expect(activeContainer.textContent).not.toContain("已取消保存");
+    expect(activeContainer.textContent).not.toContain("附件下载失败");
+    expect(
+      ipcCalls.some(
+        (c) =>
+          c.cmd === "open_in_app_forum_panel" &&
+          String(c.args?.url || "").includes("archive123.zip")
+      )
+    ).toBe(false);
 
     // 2. Challenge response triggers site_verify recovery instead of opening a broken webview
     attachmentResponse = {

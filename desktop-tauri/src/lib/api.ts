@@ -79,6 +79,7 @@ export class SiteError extends Error {
   readonly isVerification: boolean;
   readonly isChallenge429: boolean;
   readonly isAuthRequired: boolean;
+  readonly isCancelled: boolean;
   readonly status: number;
   readonly retryAfterMs: number;
 
@@ -88,6 +89,7 @@ export class SiteError extends Error {
       isVerification?: boolean;
       isChallenge429?: boolean;
       isAuthRequired?: boolean;
+      isCancelled?: boolean;
       status?: number;
       retryAfterMs?: number;
     } = {}
@@ -97,6 +99,7 @@ export class SiteError extends Error {
     this.isVerification = Boolean(opts.isVerification);
     this.isChallenge429 = Boolean(opts.isChallenge429);
     this.isAuthRequired = Boolean(opts.isAuthRequired);
+    this.isCancelled = Boolean(opts.isCancelled);
     this.status = opts.status ?? 0;
     this.retryAfterMs = opts.retryAfterMs ?? 0;
   }
@@ -699,7 +702,7 @@ export function isSiteAttachmentUrl(rawUrl: string): boolean {
 export interface SiteAttachmentDownloadOutcome {
   ok: boolean;
   status: number;
-  errorKind?: "challenge" | "auth_required" | "not_found" | "too_large" | "invalid_url" | "error" | string | null;
+  errorKind?: "challenge" | "auth_required" | "cancelled" | "not_found" | "too_large" | "invalid_url" | "error" | string | null;
   errorMessage?: string | null;
   fileName?: string | null;
   savedPath?: string | null;
@@ -719,7 +722,8 @@ export interface DownloadedSiteAttachment {
 const inflightSiteAttachmentDownloads = new Map<string, Promise<DownloadedSiteAttachment>>();
 
 export async function downloadAndOpenSiteAttachment(
-  rawUrl: string
+  rawUrl: string,
+  suggestedFileName?: string
 ): Promise<DownloadedSiteAttachment> {
   const normalizedUrl = normalizeSiteAttachmentUrl(rawUrl);
   if (!normalizedUrl) {
@@ -732,14 +736,20 @@ export async function downloadAndOpenSiteAttachment(
     const t0 = performance.now();
     const diagPath = extractDiagPath(normalizedUrl);
     try {
+      const payload: { url: string; suggestedFileName?: string } = { url: normalizedUrl };
+      const cleanSuggested = (suggestedFileName || "").trim();
+      if (cleanSuggested) payload.suggestedFileName = cleanSuggested;
       const res = await invoke<SiteAttachmentDownloadOutcome>(
         "download_and_open_site_attachment",
-        { url: normalizedUrl }
+        payload
       );
       const ms = Math.round(performance.now() - t0);
       if (!res?.ok) {
         const kind = res?.errorKind || "error";
         const msg = res?.errorMessage || "附件下载失败，请稍后重试";
+        if (kind === "cancelled") {
+          throw new SiteError(msg || "已取消保存", { isCancelled: true, status: 0 });
+        }
         diagLog(
           "WARN",
           kind === "auth_required" ? "AUTH" : "NETWORK",
@@ -763,8 +773,8 @@ export async function downloadAndOpenSiteAttachment(
         "INFO",
         "NETWORK",
         "AttachmentDownload",
-        `附件已下载：${fileName} (${Math.max(1, Math.round((res.bytes || 0) / 1024))}KB, ${ms}ms)`,
-        `path: ${normalizeApiPathForDiag(normalizedUrl)}\nsavedFile: ${safeBasename}\nopened: ${Boolean(res.opened)}`,
+        `附件已保存：${fileName} (${Math.max(1, Math.round((res.bytes || 0) / 1024))}KB, ${ms}ms)`,
+        `path: ${normalizeApiPathForDiag(normalizedUrl)}\nsavedFile: ${safeBasename}\nopened: false`,
         { method: "GET", path: diagPath, status: res.status || 200, durationMs: ms, note: fileName }
       );
       return {
@@ -772,7 +782,7 @@ export async function downloadAndOpenSiteAttachment(
         savedPath,
         contentType: String(res.contentType || ""),
         bytes: Number(res.bytes || 0),
-        opened: Boolean(res.opened),
+        opened: false,
       };
     } catch (err) {
       if (err instanceof SiteError) throw err;
@@ -789,6 +799,17 @@ export async function downloadAndOpenSiteAttachment(
       inflightSiteAttachmentDownloads.delete(normalizedUrl);
     }
   }
+}
+
+export async function saveBinaryFileInRust(
+  fileName: string,
+  dataBase64: string
+): Promise<string | null> {
+  const saved = await invoke<string | null>("save_binary_file", {
+    fileName,
+    dataBase64,
+  });
+  return saved ? String(saved) : null;
 }
 
 export async function openInAppForumPanel(
@@ -985,12 +1006,17 @@ export async function uploadMediaToSite(
   filename: string,
   mime: string,
   dataBase64: string,
-  expectedSession?: ExpectedSession
+  expectedSession?: ExpectedSession,
+  uploadType?: string
 ): Promise<{ uploadId?: number; shortUrl: string; url: string; width: number; height: number; originalFilename: string }> {
   const t0 = performance.now();
   const approxBytes = Math.floor((dataBase64.length * 3) / 4);
   const res = await invoke<SiteHttpResponse>("site_upload", {
-    filename, mime, dataBase64, ...(expectedSession && { expectedSession })
+    filename,
+    mime,
+    dataBase64,
+    ...(expectedSession && { expectedSession }),
+    ...(uploadType && { uploadType }),
   }).catch(err => {
     if (err === FORUM_CONNECTION_PENDING) throw new SiteError(FORUM_CONNECTION_PENDING);
     throw typeof err === "string" ? new SiteError(err) : err;
@@ -998,12 +1024,22 @@ export async function uploadMediaToSite(
   const durationMs = Math.round(performance.now() - t0);
   if (res.status === 429) throw siteRateLimitError(res);
   if (res.isChallenge) {
+    const diagParts = [
+      `filename: ${filename}`,
+      `mime: ${mime}`,
+      `sizeBytes: ${approxBytes}`,
+      `status: ${res.status}`,
+      ...(res.diag?.cfMitigated ? [`cf-mitigated: ${res.diag.cfMitigated}`] : []),
+      ...(res.diag?.cfRay ? [`cf-ray: ${res.diag.cfRay}`] : []),
+      ...(res.diag?.contentType ? [`content-type: ${res.diag.contentType}`] : []),
+      ...(res.diag?.localCooldown ? [`localCooldown: true`] : []),
+    ];
     diagLog(
       "WARN",
       "NETWORK",
       "Upload",
       `POST /uploads.json 需要安全确认 (${filename}, ${durationMs}ms)`,
-      `filename: ${filename}\nmime: ${mime}\nsizeBytes: ${approxBytes}\nstatus: ${res.status}`,
+      diagParts.join("\n"),
       { method: "POST", path: "/uploads.json", status: res.status, durationMs, note: "需要安全确认" }
     );
     throw buildChallengeSiteError(res, "需要完成安全确认");
@@ -1041,7 +1077,16 @@ export async function uploadMediaToSite(
     { method: "POST", path: "/uploads.json", status: res.status, durationMs, note: `${Math.max(1, Math.round(approxBytes / 1024))}KB` }
   );
   const shortUrl = String(parsed.short_url || parsed.url || "");
-  const url = String(parsed.url || parsed.short_url || "");
+  const shortPath = typeof parsed.short_path === "string" ? parsed.short_path.trim() : "";
+  const rawUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+  const url =
+    rawUrl && !/^upload:\/\//i.test(rawUrl)
+      ? rawUrl
+      : shortPath.startsWith("/")
+        ? shortPath
+        : /^upload:\/\//i.test(shortUrl)
+          ? "/uploads/short-url/" + shortUrl.slice("upload://".length).replace(/^\/+/, "")
+          : rawUrl || shortUrl;
   if (shortUrl.startsWith("upload://") && url && !url.includes("/uploads/short-url/")) {
     rememberUploadShortUrl(shortUrl, url);
   }
@@ -3691,7 +3736,7 @@ export function normalizeNotificationsLoadMoreUrl(raw: unknown): string | null {
 export async function fetchChatHistory(owner: string, channel: number, before?: number) {
   const url = "https://linux.do/chat/api/channels/" + channel + "/messages?page_size=30&direction=past" +
     (before ? "&target_message_id=" + before : "");
-  return messageRows(await getJsonOrThrow(url, false, undefined, owner), channel);
+  return messageRows(await getJsonOrThrow(url, false, { Referer: "https://linux.do/chat/c/-/" + channel }, owner), channel);
 }
 
 export const LINDO_AUTHOR_USERNAME = "jedilus";
@@ -3752,7 +3797,7 @@ export async function sendDiagnosticReport(
       chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x4000)));
     }
     const upload = await uploadMediaToSite(report.fileName.replace(/\.log$/, ".txt"), "text/plain",
-      btoa(chunks.join("")), session);
+      btoa(chunks.join("")), session, "chat-composer");
     const file = chatFile(upload.uploadId, upload.originalFilename, upload.url);
     if (!file) throw new DiagnosticSendError("已导出，未发送");
     fileId = file.id;
@@ -3773,14 +3818,20 @@ export async function sendChatMessage(channel: number, message: string, replyTo?
   const form: Record<string, string> = { message };
   if (replyTo) form.in_reply_to_id = String(replyTo);
   if (uploadId) form["upload_ids[]"] = String(uploadId);
-  const data = await mutateJsonOrThrow("https://linux.do/chat/" + channel + ".json", "POST", form, undefined, expectedSession);
+  const data = await mutateJsonOrThrow(
+    "https://linux.do/chat/" + channel + ".json",
+    "POST",
+    form,
+    { Referer: "https://linux.do/chat/c/-/" + channel },
+    expectedSession
+  );
   if (!Number.isSafeInteger(data?.message_id) || data.message_id <= 0) throw new Error("未确认发送结果，请先刷新核对");
   return data.message_id;
 }
 
 export async function markChatRead(channel: number, messageId: number) {
   const result = await mutateJsonOrThrow("https://linux.do/chat/api/channels/" + channel + "/read", "PUT",
-    { message_id: String(messageId) }, { "Discourse-Background": "true" });
+    { message_id: String(messageId) }, { "Discourse-Background": "true", Referer: "https://linux.do/chat/c/-/" + channel });
   if (result.success !== true && result.success !== "OK") throw new Error("未能确认已读状态");
 }
 

@@ -150,10 +150,11 @@ export class AppErrorBoundary extends React.Component<
               {this.state.exportBusy ? "正在导出…" : "导出诊断日志"}
             </button>
           </div>
-          <dialog ref={this.exportDialog} aria-label="导出日志？"
+          <dialog ref={this.exportDialog} tabIndex={-1} aria-label="导出日志？"
             className="lindo-settings-confirm">
             <div className="lindo-settings-confirm-body">
-              <strong>导出日志？</strong>
+              <strong className="block text-[15.5px] font-semibold">导出诊断日志</strong>
+              <p className="mt-1 mb-3 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>已自动过滤 Cookie、Token 与隐私字段</p>
               <DiagnosticTimeRange hours={this.state.hours} onChange={hours => this.setState({hours})}/>
               <div className="lindo-settings-actions">
                 <button type="button" className="lindo-settings-button" onClick={() => this.exportDialog.current?.close?.()}>取消</button>

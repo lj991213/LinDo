@@ -4,9 +4,35 @@ let windowFocused = true;
 const windowActiveListeners = new Set<(active: boolean) => void>();
 let lastNotifiedWindowActive = true;
 
+const modalMotionPauseSources = new Set<string>();
+const backgroundMotionListeners = new Set<(allowed: boolean) => void>();
+let lastNotifiedBackgroundMotion = true;
+
 function computeWindowActive(): boolean {
   const hidden = typeof document !== "undefined" ? Boolean(document.hidden) : false;
   return windowFocused && !hidden;
+}
+
+function computeBackgroundMotionAllowed(): boolean {
+  return computeWindowActive() && modalMotionPauseSources.size === 0;
+}
+
+function syncBackgroundMotionClassAndNotify(): void {
+  const modalPaused = modalMotionPauseSources.size > 0;
+  const allowed = computeBackgroundMotionAllowed();
+  if (typeof document !== "undefined") {
+    document.documentElement.classList.toggle("lindo-modal-motion-paused", modalPaused);
+  }
+  if (allowed !== lastNotifiedBackgroundMotion) {
+    lastNotifiedBackgroundMotion = allowed;
+    for (const cb of backgroundMotionListeners) {
+      try {
+        cb(allowed);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
 }
 
 function syncWindowActivityClassAndNotify(): void {
@@ -26,6 +52,7 @@ function syncWindowActivityClassAndNotify(): void {
       }
     }
   }
+  syncBackgroundMotionClassAndNotify();
 }
 
 export function isWindowActive(): boolean {
@@ -41,6 +68,28 @@ export function subscribeWindowActive(cb: (active: boolean) => void): () => void
   windowActiveListeners.add(cb);
   return () => {
     windowActiveListeners.delete(cb);
+  };
+}
+
+export function setModalMotionPaused(paused: boolean, source = "default"): void {
+  const key = source || "default";
+  if (paused) modalMotionPauseSources.add(key);
+  else modalMotionPauseSources.delete(key);
+  syncBackgroundMotionClassAndNotify();
+}
+
+export function isModalMotionPaused(): boolean {
+  return modalMotionPauseSources.size > 0;
+}
+
+export function isBackgroundMotionAllowed(): boolean {
+  return computeBackgroundMotionAllowed();
+}
+
+export function subscribeBackgroundMotion(cb: (allowed: boolean) => void): () => void {
+  backgroundMotionListeners.add(cb);
+  return () => {
+    backgroundMotionListeners.delete(cb);
   };
 }
 

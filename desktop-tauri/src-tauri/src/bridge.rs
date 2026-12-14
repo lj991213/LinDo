@@ -1093,7 +1093,9 @@ struct ConfirmedGuestSession {
     generation: u64,
     navigation: u64,
     identity: (String, Option<String>),
-    browser_token: Option<Vec<Vec<u8>>>,
+    // Non-empty SHA-256 digests of `_t` cookies verified to exist in the browser store when expiry was observed.
+    // A missing/empty `_t` in the browser cookie store can NEVER prove official server-side session expiry.
+    browser_token: Vec<Vec<u8>>,
 }
 
 enum SiteWindowResult {
@@ -1957,6 +1959,9 @@ struct BridgeRuntime {
     ui_document_visible: bool,
     bridge_ua: String,
     last_seeded_token: String,
+    // Generation-scoped fallback `_t` preserved when an existing browser cookie differs from persisted state
+    // (e.g. switching between regular/preview/christmas builds on macOS), tested once before ever expiring.
+    fallback_t_token: Option<(u64, String)>,
     last_challenge_url: Option<String>,
     last_cookie_sync: Option<Instant>,
     last_login_at: Option<Instant>,
@@ -2106,6 +2111,7 @@ impl BridgeEngine {
                 ui_document_visible: true,
                 bridge_ua: saved_ua,
                 last_seeded_token: "__unseeded__".to_string(),
+                fallback_t_token: None,
                 last_challenge_url: None,
                 last_cookie_sync: None,
                 last_login_at: None,
@@ -3435,7 +3441,16 @@ impl BridgeEngine {
 
         // Preserve WebKit/WebView2's live rotated `_t` when present; otherwise reliably restore `_t` from persisted session!
         if let Some(bt) = browser_token {
-            self.inner.lock().unwrap().last_seeded_token = bt.clone();
+            {
+                let mut rt = self.inner.lock().unwrap();
+                rt.last_seeded_token = bt.clone();
+                if let Some(ref persisted_t) = app_token {
+                    if persisted_t != &bt {
+                        let gen = self.session_generation.load(Ordering::Acquire);
+                        rt.fallback_t_token = Some((gen, persisted_t.clone()));
+                    }
+                }
+            }
             if app_token.as_deref() != Some(bt.as_str()) || browser_has_cf {
                 let _ = self.sync_cookies_from_webkit_inner(false, false).await;
             }
@@ -4415,7 +4430,7 @@ impl BridgeEngine {
                 coord.note_healthy_response(is_write, has_unresolved_bg_writes);
                 has_unresolved_bg_writes || coord.has_unresolved_write_challenge()
             } else {
-                if is_write && !has_unresolved_bg_writes {
+                if is_write && !has_unresolved_bg_writes && self.cf_authority.lock().unwrap().has_healthy_incumbent() {
                     self.verify_coord
                         .lock()
                         .unwrap()
@@ -4814,20 +4829,106 @@ impl BridgeEngine {
         Some(reply_cookie_digests(&cookies)?.remove("_t"))
     }
 
+    fn can_confirm_official_session_expiry(
+        browser_token_digests: Option<&[Vec<u8>]>,
+        session_guest: bool,
+        page_guest: Option<bool>,
+    ) -> bool {
+        let Some(digests) = browser_token_digests else {
+            return false;
+        };
+        if digests.is_empty() {
+            return false;
+        }
+        session_guest && page_guest == Some(true)
+    }
+
+    fn take_fallback_t_for_generation(&self, generation: u64) -> Option<String> {
+        let mut rt = self.inner.lock().unwrap();
+        match rt.fallback_t_token.take() {
+            Some((gen, tok)) if gen == generation && !tok.is_empty() && tok != "demo_session_token" => Some(tok),
+            _ => None,
+        }
+    }
+
     async fn observe_guest_session(&self, app: &AppHandle, generation: u64, navigation: u64, visible_page: bool) -> Option<ConfirmedGuestSession> {
         let identity = self.passive_identity(generation, navigation)?;
-        let browser_token = Self::browser_session_token().await?;
-        let confirm = include_str!("confirm-session-expiry.js");
-        let script = format!("({confirm})({FORUM_DOCUMENT}, {visible_page})");
-        let evidence = native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.unwrap_or(Value::Null);
         let source = if visible_page { "site_window" } else { "background" };
+        let Some(browser_token) = Self::browser_session_token().await?.filter(|v| !v.is_empty()) else {
+            // Browser cookie store has NO `_t` at all — never mistake a client-side cookie miss for an official logout!
+            emit_diag(
+                app,
+                "WARN",
+                "AUTH",
+                "SessionCheck",
+                "浏览器 Cookie 存储缺少 _t，已拒绝误判掉登录并保留本机会话",
+                Some(&format!("source={source} browserHasT=false")),
+            );
+            return None;
+        };
+        let confirm = include_str!("confirm-session-expiry.js");
+        // Always pass `false` so confirm-session-expiry fetches BOTH a fresh `/session/current.json` AND a fresh `GET /`
+        // document while `_t` is verified in the cookie store, never trusting a stale pre-seed Turnstile document.
+        let script = format!("({confirm})({FORUM_DOCUMENT}, false)");
+        let evidence = native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.unwrap_or(Value::Null);
         let status = evidence["status"].as_u64().map(|code| code.to_string()).unwrap_or_else(|| "unknown".into());
         let session_guest = evidence["sessionGuest"].as_bool() == Some(true);
         let page_guest = evidence["pageGuest"].as_bool();
         let page = match page_guest { Some(true) => "guest", Some(false) => "unconfirmed", None => "unchecked" };
         emit_diag(app, "INFO", "AUTH", "SessionCheck", "核对站点登录状态",
-            Some(&format!("source={source} status={status} sessionGuest={session_guest} page={page}")));
-        if !session_guest || page_guest != Some(true) { return None; }
+            Some(&format!("source={source} status={status} browserHasT=true sessionGuest={session_guest} page={page}")));
+        if !Self::can_confirm_official_session_expiry(Some(&browser_token), session_guest, page_guest) {
+            return None;
+        }
+
+        // Before accepting official expiry, check if we have a distinct persisted fallback `_t`
+        // (e.g. WebKit carried an older `_t` from another build while `tauri_state.json` had a valid `_t`).
+        if let Some(fallback_t) = self.take_fallback_t_for_generation(generation) {
+            use sha2::{Digest, Sha256};
+            let fallback_digest = Sha256::digest(fallback_t.as_bytes()).to_vec();
+            if !browser_token.iter().any(|d| d == &fallback_digest) {
+                let to_set = vec![json!({ "name": "_t", "value": fallback_t })];
+                if native_call("setCookies", json!({ "cookies": to_set }), 10).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let Some(fb_browser_token) = Self::browser_session_token().await?.filter(|v| !v.is_empty()) else {
+                        return None;
+                    };
+                    let fb_evidence = native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.unwrap_or(Value::Null);
+                    let fb_status = fb_evidence["status"].as_u64().map(|code| code.to_string()).unwrap_or_else(|| "unknown".into());
+                    let fb_session_guest = fb_evidence["sessionGuest"].as_bool() == Some(true);
+                    let fb_page_guest = fb_evidence["pageGuest"].as_bool();
+                    let fb_page = match fb_page_guest { Some(true) => "guest", Some(false) => "unconfirmed", None => "unchecked" };
+                    emit_diag(
+                        app,
+                        "INFO",
+                        "AUTH",
+                        "SessionCheck",
+                        "使用持久化备用 _t 复核站点登录状态",
+                        Some(&format!("source={source} status={fb_status} browserHasT=true sessionGuest={fb_session_guest} page={fb_page}")),
+                    );
+                    if !Self::can_confirm_official_session_expiry(Some(&fb_browser_token), fb_session_guest, fb_page_guest) {
+                        let _ = self.sync_cookies_from_webkit_verified(true, false).await;
+                        emit_diag(
+                            app,
+                            "INFO",
+                            "AUTH",
+                            "SessionRecovery",
+                            "已通过持久化备用 _t 恢复登录态，避免误掉登录",
+                            Some(&format!("source={source} status={fb_status}")),
+                        );
+                        return None;
+                    }
+                    let latest_identity = self.passive_identity(generation, navigation)?;
+                    return Some(ConfirmedGuestSession {
+                        generation,
+                        navigation,
+                        identity: latest_identity,
+                        browser_token: fb_browser_token,
+                    });
+                }
+            }
+        }
+
         Some(ConfirmedGuestSession { generation, navigation, identity, browser_token })
     }
 
@@ -4837,7 +4938,11 @@ impl BridgeEngine {
         let current = || self.session_recovery_key(generation, navigation) == Some(key)
             && !self.inner.lock().unwrap().verifying;
         if !current() { return; }
-        if restore {
+        let needs_seed = restore
+            || Self::browser_session_token()
+                .await
+                .is_none_or(|opt| opt.is_none_or(|v| v.is_empty()));
+        if needs_seed {
             // Preserve the browser cookie barrier while avoiding a replay of the background read.
             if self.seed_session_verified(true).await.is_err() || !current() { return; }
             // Match Android's confirmation interval, outside all locks.
@@ -4862,7 +4967,7 @@ impl BridgeEngine {
         let _nav = self.nav_lock.write().await;
         let _cookies = self.cookie_lock.lock().await;
         if self.passive_identity(guest.generation, guest.navigation).as_ref() != Some(&guest.identity) ||
-            Self::browser_session_token().await != Some(guest.browser_token) { return; }
+            Self::browser_session_token().await != Some(Some(guest.browser_token)) { return; }
         if let Err(error) = native_call("resetAccountBrowser", json!({}), 10).await {
             emit_diag(app, "ERROR", "AUTH", "SessionExpired", "关闭旧账号网页失败", Some(&error));
         }
@@ -4886,6 +4991,7 @@ impl BridgeEngine {
         {
             let mut rt = self.inner.lock().unwrap();
             rt.last_seeded_token.clear();
+            rt.fallback_t_token = None;
             rt.last_user_window = None;
             rt.cf_attention_notified = false;
             rt.last_challenge_url = None;
@@ -4924,15 +5030,21 @@ impl BridgeEngine {
         mime: &str,
         data_base64: &str,
         expected_session: Option<&ExpectedSession>,
+        upload_type: Option<&str>,
     ) -> Result<SiteHttpResponse, String> {
         let session_gen = self.session_generation.load(Ordering::Acquire);
         if let Some(expected) = expected_session {
             expected.check(&self.state.lock().unwrap(), session_gen)?;
         }
+        let resolved_upload_type = upload_type
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("composer");
         let cfg = json!({
             "name": filename,
             "mime": mime,
-            "data": data_base64
+            "data": data_base64,
+            "uploadType": resolved_upload_type
         });
         let script = format!(
             r#"(() => new Promise((resolve) => {{
@@ -4971,7 +5083,8 @@ impl BridgeEngine {
                         const bytes = new Uint8Array(bin.length);
                         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
                         const form = new FormData();
-                        form.append('type', 'composer');
+                        form.append('upload_type', c.uploadType || 'composer');
+                        form.append('type', c.uploadType || 'composer');
                         form.append('synchronous', 'true');
                         form.append('files[]', new Blob([bytes], {{ type: c.mime }}), c.name);
                         const upCtrl = new AbortController();
@@ -4983,7 +5096,14 @@ impl BridgeEngine {
                             r = await fetch('/uploads.json', {{
                                 method: 'POST',
                                 credentials: 'include',
-                                headers: {{ 'X-CSRF-Token': token, 'X-Requested-With': 'XMLHttpRequest', 'Discourse-Present': 'true' }},
+                                referrer: 'https://linux.do/',
+                                referrerPolicy: 'strict-origin-when-cross-origin',
+                                headers: {{
+                                    'Accept': 'application/json, text/javascript, */*; q=0.01',
+                                    'X-CSRF-Token': token,
+                                    'X-Requested-With': 'XMLHttpRequest',
+                                    'Discourse-Present': 'true'
+                                }},
                                 body: form,
                                 signal: upCtrl.signal
                             }});
@@ -5053,6 +5173,18 @@ impl BridgeEngine {
             self.inner.lock().unwrap().record_wait(Instant::now(), ms, false, true);
         }
         if is_challenge {
+            if !is_challenge_429 {
+                self.verify_coord.lock().unwrap().note_write_challenge();
+                let carried_cf = {
+                    let raw = self.state.lock().unwrap().raw_cookies.clone();
+                    Self::parse_cookie_map(&raw).remove("cf_clearance")
+                };
+                self.cf_authority
+                    .lock()
+                    .unwrap()
+                    .note_challenged(carried_cf.as_deref());
+                self.inner.lock().unwrap().last_challenge_url = None;
+            }
             let emit_cf_attention = if is_challenge_429 {
                 self.challenge_loop_detector
                     .lock()
@@ -5562,7 +5694,10 @@ impl BridgeEngine {
                     result = Err(format!("无法恢复原账号会话，请重新选择账号。{error}"));
                 }
             } else {
-                self.restore_about_origin_context().await;
+                if self.restore_about_origin_context().await == OriginRecovery::Challenged {
+                    self.inner.lock().unwrap().cf_attention_notified = true;
+                    let _ = app.emit("lindo://cf-attention-needed", true);
+                }
             }
         }
         result
@@ -5783,7 +5918,14 @@ impl BridgeEngine {
                 }
                 "https://linux.do/".to_string()
             }
-            SiteWindow::Verification => Self::verification_page(self.inner.lock().unwrap().last_challenge_url.as_deref()),
+            SiteWindow::Verification => {
+                // Ensure `_t` is present and XPC-flushed in WKHTTPCookieStore BEFORE navigating to the forum
+                // so a cold-start or cross-build launch never lands on a false guest document after Turnstile.
+                if self.state.lock().unwrap().current_user.is_some() {
+                    let _ = self.seed_session_verified(true).await;
+                }
+                Self::verification_page(self.inner.lock().unwrap().last_challenge_url.as_deref())
+            }
         };
         let mut leaving = self.next_nav_nonce();
         self.stamp_leaving_nonce(&leaving).await;
@@ -6009,6 +6151,12 @@ impl BridgeEngine {
                 }
                 if !guest_checked && page["guest"] == true {
                     guest_checked = true;
+                    // Never expire on a Turnstile-redirect guest document before ensuring `_t` is actually seeded
+                    // and propagated in WKHTTPCookieStore (fixes false logout on cold-start / build switches).
+                    if self.state.lock().unwrap().current_user.is_some() {
+                        let _ = self.seed_session_verified(true).await;
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                    }
                     let generation = self.session_generation.load(Ordering::Acquire);
                     let navigation = self.nav_nonce_seq.load(Ordering::Acquire);
                     if let Some(guest) = self.observe_guest_session(app, generation, navigation, true).await {
@@ -6178,6 +6326,7 @@ impl BridgeEngine {
         {
             let mut rt = self.inner.lock().unwrap();
             rt.last_seeded_token = Self::parse_cookie_map(&cookies).remove("_t").unwrap_or_default();
+            rt.fallback_t_token = None;
             rt.last_login_at = Some(Instant::now());
             rt.fg_challenge_until = None;
             rt.bg_challenge_until = None;
@@ -6867,6 +7016,7 @@ impl BridgeEngine {
             let mut rt = self.inner.lock().unwrap();
             rt.origin_ready = false;
             rt.last_seeded_token = "__unseeded__".into();
+            rt.fallback_t_token = None;
             rt.pending_verified_csrf = None;
         }
         native_call("navigate", json!({"url":"about:blank"}), 10).await?;
@@ -6892,6 +7042,7 @@ impl BridgeEngine {
             rt.has_browser_rt_cookie = false;
             rt.pending_verified_csrf = None;
             rt.last_seeded_token = "__unseeded__".to_string();
+            rt.fallback_t_token = None;
         }
 
         native_call("navigate", json!({ "url": "about:blank" }), 10).await?;
@@ -7068,6 +7219,7 @@ impl BridgeEngine {
             let mut rt = self.inner.lock().unwrap();
             rt.last_challenge_url = None;
             rt.bootstrap_challenged = false;
+            rt.fallback_t_token = None;
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -9080,5 +9232,50 @@ mod tests {
         BridgeEngine::apply_authenticated_session(&mut st, bob, "_t=tok_b2".into());
         assert_eq!(st.pinned_topics.len(), 1);
         assert_eq!(st.pinned_topics[0].topic_id, 2001);
+    }
+
+    #[test]
+    fn official_session_expiry_requires_present_browser_t_cookie_and_double_confirmation() {
+        let valid_digest = vec![vec![0xAB; 32]];
+        // Missing or empty browser `_t` cookie MUST NEVER confirm official session expiry
+        // (protects against cold-start WKHTTPCookieStore XPC races or cross-build cookie misses).
+        assert!(!BridgeEngine::can_confirm_official_session_expiry(None, true, Some(true)));
+        assert!(!BridgeEngine::can_confirm_official_session_expiry(Some(&[]), true, Some(true)));
+
+        // Non-guest or unconfirmed HTML page MUST NEVER confirm official session expiry.
+        assert!(!BridgeEngine::can_confirm_official_session_expiry(Some(&valid_digest), false, Some(true)));
+        assert!(!BridgeEngine::can_confirm_official_session_expiry(Some(&valid_digest), true, Some(false)));
+        assert!(!BridgeEngine::can_confirm_official_session_expiry(Some(&valid_digest), true, None));
+
+        // Only when a real non-empty `_t` was actually in the browser cookie store AND both
+        // `/session/current.json` and fresh `GET /` HTML confirmed guest can expiry be accepted.
+        assert!(BridgeEngine::can_confirm_official_session_expiry(Some(&valid_digest), true, Some(true)));
+
+        // Fallback `_t` token is strictly scoped to session_generation and consumed at most once.
+        let mut st = PersistedState::default();
+        st.current_user = BridgeEngine::user_from_json(&json!({"id": 1, "username": "alice"}));
+        st.raw_cookies = "_t=persisted_good_token".into();
+        let engine = BridgeEngine::new(st);
+        let gen = engine.session_generation.load(Ordering::Acquire);
+        engine.inner.lock().unwrap().fallback_t_token = Some((gen, "persisted_good_token".into()));
+        // Wrong generation is rejected (and cleared).
+        assert_eq!(engine.take_fallback_t_for_generation(gen + 1), None);
+        // Matching generation returns the token exactly once, never looping.
+        engine.inner.lock().unwrap().fallback_t_token = Some((gen, "persisted_good_token".into()));
+        assert_eq!(engine.take_fallback_t_for_generation(gen).as_deref(), Some("persisted_good_token"));
+        assert_eq!(engine.take_fallback_t_for_generation(gen), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webkit_subframe_policy_allows_turnstile_frames_and_blocks_cleartext_http() {
+        extern "C" {
+            fn lindo_macos_test_subframe_navigation_policy() -> i32;
+        }
+        assert_eq!(
+            unsafe { lindo_macos_test_subframe_navigation_policy() },
+            0,
+            "macOS WebKit subframe policy must allow Turnstile about:srcdoc/blob:https:// frames while blocking http://"
+        );
     }
 }

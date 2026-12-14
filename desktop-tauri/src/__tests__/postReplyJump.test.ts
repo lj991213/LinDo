@@ -361,4 +361,100 @@ describe("Post-reply jump & middle-gap anchor fixes (#147)", () => {
     expect(appSrc).toContain("resolveFallbackReplyTailFloor(activeDetailRef.current, activeSummary)");
     expect(appSrc).toContain("mergePublishedTailPosts(prev, fetchedTail, post, mergePostPreservingBadges)");
   });
+
+  it.each([
+    { label: "opened from top (targetFloor=null)", targetFloor: null as number | null, resumeScrollTop: undefined as number | undefined },
+    { label: "opened at initial floor #2", targetFloor: 2, resumeScrollTop: undefined as number | undefined },
+    { label: "resumed from saved tab scrollTop=120", targetFloor: 2, resumeScrollTop: 120 },
+  ])("does not yank scrollTop back when a live reply increments lastFloor ($label)", ({ targetFloor, resumeScrollTop }) => {
+    const baseDetail = makePaginatedDetail(15, 15);
+    const baseSummary: TopicSummary = {
+      ...SAMPLE_SUMMARY,
+      postsCount: 15,
+      replyCount: 14,
+      highestPostNumber: 15,
+    };
+
+    const scrollIntoViewSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      activeContainer = document.createElement("div");
+      document.body.appendChild(activeContainer);
+      activeRoot = createRoot(activeContainer);
+
+      const renderPane = (detail: TopicDetailModel, summary: TopicSummary) => {
+        act(() => {
+          activeRoot!.render(
+            React.createElement(TopicReaderPane, {
+              summary,
+              detail,
+              isLoading: false,
+              errorMessage: null,
+              targetFloor,
+              resumeScrollTop,
+              highlightTargetFloor: false,
+              focusTargetFooter: false,
+              targetJumpNonce: 1,
+              onlyOpFilter: false,
+              isAuthorized: true,
+              currentUser: {
+                userId: 99,
+                username: "me",
+                displayName: "Me",
+                avatarTemplate: "",
+                trustLevel: 2,
+              },
+              showBackButton: false,
+              onBack: () => {},
+              onRefresh: () => {},
+              onToggleOnlyOp: () => {},
+              onAppendPosts: () => {},
+              onOpenComposer: () => {},
+              onInspectUser: () => {},
+              onOpenImageLightbox: () => {},
+              onNavigateTopicLink: () => {},
+              onRequestGuestLogin: () => {},
+              onTriggerVerify: () => {},
+              onFloorSeen: () => {},
+            })
+          );
+        });
+      };
+
+      renderPane(baseDetail, baseSummary);
+      const scroller = activeContainer.querySelector<HTMLElement>(".lindo-reader-scroll");
+      expect(scroller).not.toBeNull();
+      const initialAlignCalls = scrollIntoViewSpy.mock.calls.length;
+
+      // User reads down to scrollTop=1800 over time
+      scroller!.scrollTop = 1800;
+
+      // A live reply arrives (#16), bumping postsCount & highestPostNumber -> lastFloor 15 -> 16
+      const nextDetail: TopicDetailModel = {
+        ...baseDetail,
+        postsCount: 16,
+        highestPostNumber: 16,
+        streamIds: [...baseDetail.streamIds, 1016],
+        posts: [...baseDetail.posts, makePost(1016, 16)],
+      };
+      const nextSummary: TopicSummary = {
+        ...baseSummary,
+        postsCount: 16,
+        replyCount: 15,
+        highestPostNumber: 16,
+      };
+
+      renderPane(nextDetail, nextSummary);
+
+      // Must preserve the user's current reading position (never jump to 0, #2, or old resumeScrollTop=120)
+      expect(scroller!.scrollTop).toBe(1800);
+      expect(scrollIntoViewSpy.mock.calls.length).toBe(initialAlignCalls);
+      // Floor badge total still reflects the new lastFloor = 16
+      expect(activeContainer.textContent).toContain("/ 16 楼");
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
 });

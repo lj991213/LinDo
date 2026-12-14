@@ -95,12 +95,13 @@ export function CopyFeature({id}:{id: Destination["id"]}) {
   </>;
 }
 
-export function FeatureFrame({title,close,children,id,compact=false}:{compact?:boolean;title:string;close:()=>void;children:ReactNode;id?:Destination["id"]}) {
+export function FeatureFrame({title,heading,subtitle,close,children,id,compact=false}:{compact?:boolean;title:string;heading?:string;subtitle?:string;close:()=>void;children:ReactNode;id?:Destination["id"]}) {
   const dialog=useRef<HTMLDialogElement>(null);
   const backdropDown=useRef(false);
   useEffect(()=>{
     const node=dialog.current;
     node?.showModal?.();
+    node?.focus?.();
     return ()=>node?.close?.();
   },[]);
   const isBackdropHit=(e:ReactMouseEvent<HTMLDialogElement>)=>{
@@ -111,7 +112,8 @@ export function FeatureFrame({title,close,children,id,compact=false}:{compact?:b
     }
     return true;
   };
-  return createPortal(<dialog ref={dialog} aria-label={title} onCancel={e=>{e.preventDefault();close();}}
+  const visibleTitle = heading ?? (id ? title.split(" → ").at(-1) : title);
+  return createPortal(<dialog ref={dialog} tabIndex={-1} aria-label={title} onCancel={e=>{e.preventDefault();close();}}
     onMouseDown={e=>{backdropDown.current=isBackdropHit(e);}}
     onClick={e=>{
       e.stopPropagation();
@@ -122,10 +124,13 @@ export function FeatureFrame({title,close,children,id,compact=false}:{compact?:b
       if((rect.width===0&&rect.height===0)||fromBackdrop)close();
     }}
     className={"lindo-settings-confirm" + (id === "shortcuts" ? " lindo-feature-wide" : "")}>
-    <div className="lindo-settings-confirm-body"><header className="mb-3 flex items-center gap-1">
-      <strong className="min-w-0 grow text-[17px]">{id ? title.split(" → ").at(-1) : title}</strong>
-      {id && <CopyFeature id={id}/>}
-      {!compact && <button type="button" aria-label="关闭" className="lindo-interactive lindo-feature-icon" onClick={close}><I.Close size={17}/></button>}
+    <div className="lindo-settings-confirm-body"><header className={subtitle ? "mb-3.5" : "mb-3 flex items-center gap-1"}>
+      <div className="flex items-center gap-1">
+        <strong className="min-w-0 grow text-[15.5px] font-semibold">{visibleTitle}</strong>
+        {id && <CopyFeature id={id}/>}
+        {!compact && <button type="button" aria-label="关闭" className="lindo-interactive lindo-feature-icon" onClick={close}><I.Close size={17}/></button>}
+      </div>
+      {subtitle && <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--ink-tertiary)" }}>{subtitle}</p>}
     </header>{children}</div>
   </dialog>,document.body);
 }
@@ -167,7 +172,10 @@ export function DiagnosticExportButton({authorized, user, onChat, notify, label,
         notify("已导出 " + report.path.split(/[/\\]/).pop());
       }
     } catch (err) {
-      if (mounted.current) {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err || "");
+      if (!saved && msg.trim().toUpperCase() === "CANCELLED") {
+        // User dismissed native Save File dialog; close cleanly without error toast or sending.
+      } else if (mounted.current) {
         notify(!saved ? "导出失败" : err instanceof DiagnosticSendError ? err.notice : "已导出，未发送");
       }
     } finally {
@@ -181,7 +189,7 @@ export function DiagnosticExportButton({authorized, user, onChat, notify, label,
       setShare(canSend);
       setShow(true);
     }}><I.Download size={16}/>{label}</button>
-    {show && <FeatureFrame title="导出日志？" compact close={close}>
+    {show && <FeatureFrame title="导出日志？" heading="导出诊断日志" subtitle="已自动过滤 Cookie、Token 与隐私字段" compact close={close}>
       <DiagnosticTimeRange hours={hours} onChange={setHours} disabled={busy}/>
       {canSend && <label className="lindo-settings-check">
         <input type="checkbox" checked={share} disabled={busy} onChange={e => setShare(e.target.checked)}/>

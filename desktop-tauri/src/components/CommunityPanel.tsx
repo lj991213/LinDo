@@ -25,6 +25,9 @@ type Props = {
   onClose: () => void;
   onSaved?: (profile: UserAccountPreferencesSnapshot) => void;
   onWeb: (url: string) => void;
+  onVerify?: () => void;
+  verifyNeeded?: boolean;
+  lastVerifiedAtMs?: number | null;
 };
 const titles = { chat: "社区聊天", apps: "应用广场", wiki: "社区 Wiki", profile: "个人资料与站点偏好" };
 const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : "操作未完成，请稍后重试");

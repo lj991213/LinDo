@@ -2,21 +2,30 @@ package do_.linux.lindo.ui
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.test.*
 import coil3.compose.LocalAsyncImagePreviewHandler
 import do_.linux.lindo.Issue9SafetyTest
 import do_.linux.lindo.core.network.*
+import do_.linux.lindo.ui.components.LocalSiteVerificationRestoreVersion
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
- * Offline replay of chat delivery at the WebView boundary. Assert the safety invariants,
- * but record transient UI symptoms instead of requiring a known bug for the test to pass.
+ * Offline replay of chat delivery at the WebView boundary.
  * Set LINDO_PREVIEW_DIR to an existing directory for before/after screenshots.
  */
 @OptIn(ExperimentalTestApi::class, coil3.annotation.ExperimentalCoilApi::class)
@@ -45,6 +54,7 @@ class ChatDeliveryUiTest {
         val oldUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
         val state = CommunityPanelState("alice")
         val calls = CopyOnWriteArrayList<String>()
+        val openedUrls = CopyOnWriteArrayList<String>()
         val sendBlocked = scenario == Scenario.SEND_CHALLENGE || scenario == Scenario.ATTACHED_SEND_CHALLENGE
         val withFile = scenario != Scenario.SEND_CHALLENGE && scenario != Scenario.LATE_MESSAGE
         val late = scenario == Scenario.LATE_MESSAGE
@@ -60,12 +70,19 @@ class ChatDeliveryUiTest {
             PlatformMediaPicker.launchPicker = { _, done -> done("demo.txt", "text/plain", byteArrayOf(1)) }
             PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ ->
                 calls.add("UPLOAD")
-                if (scenario == Scenario.UPLOAD_CHALLENGE) challenge else 200 to file
+                if (scenario == Scenario.UPLOAD_CHALLENGE) {
+                    NetworkPolicyEngine.noteForegroundWriteChallenge()
+                    NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                    challenge
+                } else {
+                    200 to file
+                }
             }
-            auth.webViewHttpExecutor = { url, method, form, _ ->
+            auth.webViewHttpExecutor = { url, method, form, headers ->
                 when (method) {
                     "GET" -> {
                         check("/chat/api/channels/7/messages" in url)
+                        assertEquals("https://linux.do/chat/c/-/7", headers["Referer"])
                         calls.add("GET")
                         val sent = "POST" in calls && !sendBlocked
                         val history = buildList {
@@ -77,11 +94,13 @@ class ChatDeliveryUiTest {
                     }
                     "POST" -> {
                         check(url.endsWith("/chat/7.json"))
+                        assertEquals("https://linux.do/chat/c/-/7", headers["Referer"])
                         calls.add("POST")
                         assertEquals("示例", form?.get("message"))
                         val expectedId = if (withFile && scenario != Scenario.UPLOAD_CHALLENGE) "71" else null
                         assertEquals(expectedId, form?.get("upload_ids[]"))
                         if (sendBlocked) {
+                            NetworkPolicyEngine.noteForegroundWriteChallenge()
                             NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
                             challenge
                         } else {
@@ -99,7 +118,9 @@ class ChatDeliveryUiTest {
                     LocalPalette provides palette, LocalLinDoAnimations provides false,
                     LocalInspectionMode provides true, LocalAsyncImagePreviewHandler provides fixturePortraits
                 ) {
-                    MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) { CommunityPanel(state) {} }
+                    MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                        CommunityPanel(state) { openedUrls.add(it) }
+                    }
                 }
             }
             awaitText("起始消息")
@@ -113,11 +134,17 @@ class ChatDeliveryUiTest {
                     assertNull(state.attachments[7])
                     savePreview("chat-upload-403")
                     val enabled = onAllNodes(hasContentDescription("发送") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
-                    if (enabled) {
-                        onNodeWithContentDescription("发送").performClick()
-                        waitForIdle()
-                        savePreview("chat-upload-403-after-click")
-                    }
+                    assertFalse(enabled, "Send must stay disabled while an upload failure banner is active")
+                    assertTrue(visible("去验证"), "Upload challenge must expose a 去验证 button inside chat")
+                    onAllNodesWithText("去验证").onFirst().performClick()
+                    waitForIdle()
+                    assertTrue(openedUrls.contains("https://linux.do/challenge#lindo-verify"))
+                    onNodeWithContentDescription("关闭上传提示").performClick()
+                    waitForIdle()
+                    assertTrue(
+                        onAllNodes(hasContentDescription("发送") and isEnabled()).fetchSemanticsNodes().isNotEmpty(),
+                        "Dismissing upload error must re-enable text-only sending"
+                    )
                     println("chat-probe $scenario enabled=$enabled calls=$calls")
                     return@runImageComposeUiTest
                 }
@@ -131,6 +158,10 @@ class ChatDeliveryUiTest {
                 if (withFile) assertEquals(71L, state.attachments[7]?.id)
                 savePreview("chat-$scenario")
                 val canVerify = visible("去验证")
+                assertTrue(canVerify, "Chat send 403 challenge must show 去验证 inside the chat notice bar")
+                onAllNodesWithText("去验证").onFirst().performClick()
+                waitForIdle()
+                assertTrue(openedUrls.contains("https://linux.do/challenge#lindo-verify"))
                 onNodeWithContentDescription("刷新聊天").performClick()
                 waitUntil(timeoutMillis = 6_000) { calls.last() == "GET" }
                 waitForIdle()
@@ -138,6 +169,11 @@ class ChatDeliveryUiTest {
                 assertEquals(if (withFile) 1 else 0, calls.count { it == "UPLOAD" })
                 assertEquals("示例", state.drafts[7])
                 if (withFile) assertEquals(71L, state.attachments[7]?.id)
+                assertTrue(
+                    NetworkPolicyEngine.verifyAttentionNeeded,
+                    "Foreground GET 200 refresh must NOT wipe verifyAttentionNeeded while write 403 challenge is unresolved"
+                )
+                assertTrue(visible("去验证"), "Persistent verify entry must remain visible after GET 200 refresh")
                 println("chat-probe $scenario canVerify=$canVerify calls=$calls")
                 return@runImageComposeUiTest
             }
@@ -148,6 +184,11 @@ class ChatDeliveryUiTest {
             runOnIdle { state.receive(7, 90, assertNotNull(chatEventMessage(7, data))) }
             waitForIdle()
             val before = visible("demo.txt")
+            assertEquals(
+                late || uploads.isNotEmpty(),
+                before,
+                "Live MessageBus arrival must reconcile late attachments and missing-upload echoes immediately before manual refresh"
+            )
             savePreview("chat-$scenario-before")
             onNodeWithContentDescription("刷新聊天").performClick()
             waitUntil(timeoutMillis = 6_000) { calls.last() == "GET" && visible("demo.txt") == (late || uploads.isNotEmpty()) }
@@ -155,6 +196,14 @@ class ChatDeliveryUiTest {
             assertEquals(if (withFile) 1 else 0, calls.count { it == "UPLOAD" })
             onAllNodesWithText("demo.txt").assertCountEquals(if (late || uploads.isNotEmpty()) 1 else 0)
             if (late) onAllNodesWithText("较早的附件").assertCountEquals(1)
+            if (late || uploads.isNotEmpty()) {
+                onNodeWithText("demo.txt").performClick()
+                waitForIdle()
+                assertTrue(
+                    openedUrls.contains("https://linux.do/uploads/default/original/1/abc.txt"),
+                    "Non-image attachment must open via in-app web callback, got $openedUrls"
+                )
+            }
             savePreview("chat-$scenario-after")
             println("chat-probe $scenario fileBefore=$before fileAfter=${visible("demo.txt")} calls=$calls")
         } finally {
@@ -163,4 +212,214 @@ class ChatDeliveryUiTest {
             fixture.reset()
         }
     }
+
+    @Test
+    fun attachWaitsForBriefPausedTransitionAfterFilePicker() = runImageComposeUiTest(width = 390, height = 728) {
+        val fixture = Issue9SafetyTest()
+        val auth = UserApiKeyAuthManager
+        val oldPicker = PlatformMediaPicker.launchPicker
+        val oldUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
+        val state = CommunityPanelState("alice")
+        var uploadCount = 0
+        fixture.setup()
+        try {
+            auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+            PlatformMediaPicker.launchPicker = { _, done ->
+                // Simulate Android ActivityResult arriving before Activity.onResume flips paused=false.
+                state.paused = true
+                done("demo.txt", "text/plain", byteArrayOf(1, 2, 3))
+                CoroutineScope(Dispatchers.Default).launch {
+                    delay(80)
+                    state.paused = false
+                }
+            }
+            PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ ->
+                uploadCount++
+                200 to file
+            }
+            auth.webViewHttpExecutor = { _, method, _, _ ->
+                if (method == "GET") 200 to """{"messages":[$first]}""" else 200 to """{"success":"OK"}"""
+            }
+            state.open("https://linux.do/chat/c/-/7")
+            val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+            setContent {
+                CompositionLocalProvider(
+                    LocalPalette provides palette, LocalLinDoAnimations provides false,
+                    LocalInspectionMode provides true, LocalAsyncImagePreviewHandler provides fixturePortraits
+                ) {
+                    MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) { CommunityPanel(state) {} }
+                }
+            }
+            waitUntil(timeoutMillis = 6_000) {
+                onAllNodesWithText("起始消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithContentDescription("聊天工具").performClick()
+            onNodeWithText("附加文件").performClick()
+            waitUntil(timeoutMillis = 6_000) { state.attachments[7]?.id == 71L }
+            assertEquals(1, uploadCount)
+            assertEquals("demo.txt", state.attachments[7]?.name)
+        } finally {
+            PlatformMediaPicker.webViewBinaryUploadExecutor = oldUpload
+            PlatformMediaPicker.launchPicker = oldPicker
+            fixture.reset()
+        }
+    }
+
+    @Test
+    fun verificationRestoreAfterBlockedAttachedSendPreservesDraftAndReusesAttachmentOnManualRetry() =
+        runImageComposeUiTest(width = 390, height = 728) {
+            val fixture = Issue9SafetyTest()
+            val auth = UserApiKeyAuthManager
+            val oldPicker = PlatformMediaPicker.launchPicker
+            val oldUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
+            val state = CommunityPanelState("alice")
+            val calls = CopyOnWriteArrayList<String>()
+            var blockNextSend = true
+            var restoreVersion by mutableIntStateOf(0)
+            fixture.setup()
+            try {
+                auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+                PlatformMediaPicker.launchPicker = { _, done -> done("demo.txt", "text/plain", byteArrayOf(1)) }
+                PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ ->
+                    calls.add("UPLOAD")
+                    200 to file
+                }
+                auth.webViewHttpExecutor = { url, method, form, _ ->
+                    when (method) {
+                        "GET" -> {
+                            calls.add("GET")
+                            200 to """{"messages":[$first]}"""
+                        }
+                        "POST" -> {
+                            check(url.endsWith("/chat/7.json"))
+                            assertEquals("示例", form?.get("message"))
+                            assertEquals("71", form?.get("upload_ids[]"))
+                            calls.add("POST")
+                            if (blockNextSend) {
+                                NetworkPolicyEngine.noteForegroundWriteChallenge()
+                                NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                                challenge
+                            } else {
+                                200 to """{"success":"OK","message_id":3}"""
+                            }
+                        }
+                        else -> error("Unexpected chat method: $method")
+                    }
+                }
+                state.open("https://linux.do/chat/c/-/7")
+                state.drafts[7] = "示例"
+                val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+                setContent {
+                    CompositionLocalProvider(
+                        LocalPalette provides palette,
+                        LocalLinDoAnimations provides false,
+                        LocalInspectionMode provides true,
+                        LocalAsyncImagePreviewHandler provides fixturePortraits,
+                        LocalSiteVerificationRestoreVersion provides restoreVersion
+                    ) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            CommunityPanel(state) {}
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("起始消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithContentDescription("聊天工具").performClick()
+                onNodeWithText("附加文件").performClick()
+                waitUntil(timeoutMillis = 6_000) { state.attachments[7]?.id == 71L }
+
+                onNodeWithContentDescription("发送").performClick()
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("需要完成站点验证", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(1, calls.count { it == "UPLOAD" })
+                assertEquals(1, calls.count { it == "POST" })
+                assertEquals("示例", state.drafts[7])
+                assertEquals(71L, state.attachments[7]?.id)
+
+                // Complete verification: notice clears, draft & attachment stay intact, and POST is NEVER auto-replayed
+                blockNextSend = false
+                NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
+                runOnIdle { restoreVersion = 1 }
+                waitForIdle()
+                assertEquals(1, calls.count { it == "POST" }, "Verification completion must never auto-replay blocked chat POST")
+                assertEquals(1, calls.count { it == "UPLOAD" })
+                assertEquals("示例", state.drafts[7])
+                assertEquals(71L, state.attachments[7]?.id)
+
+                // Explicit manual resend reuses upload_ids[]=71 without uploading again
+                onNodeWithContentDescription("发送").performClick()
+                waitUntil(timeoutMillis = 6_000) { state.drafts[7] == null && !state.writing }
+                assertEquals(2, calls.count { it == "POST" })
+                assertEquals(1, calls.count { it == "UPLOAD" }, "Manual resend after verification must reuse existing attachment id")
+                assertNull(state.attachments[7])
+            } finally {
+                PlatformMediaPicker.webViewBinaryUploadExecutor = oldUpload
+                PlatformMediaPicker.launchPicker = oldPicker
+                fixture.reset()
+            }
+        }
+
+    @Test
+    fun outOfWindowArrivalShowsRefreshPromptAndPausesAutoRead() =
+        runImageComposeUiTest(width = 390, height = 728) {
+            val fixture = Issue9SafetyTest()
+            val auth = UserApiKeyAuthManager
+            val state = CommunityPanelState("alice")
+            val calls = CopyOnWriteArrayList<String>()
+            var refreshed = false
+            val msg5 = """{"id":5,"message":"窗口消息五","user":{"username":"bob"},"created_at":"2026-01-01T01:05:00Z"}"""
+            val msg6 = """{"id":6,"message":"窗口消息六","user":{"username":"bob"},"created_at":"2026-01-01T01:06:00Z"}"""
+            fixture.setup()
+            try {
+                auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+                auth.webViewHttpExecutor = { _, method, _, _ ->
+                    calls.add(method)
+                    when (method) {
+                        "GET" -> {
+                            val list = if (refreshed) listOf(incoming, msg5, msg6) else listOf(msg5, msg6)
+                            200 to """{"messages":[${list.joinToString(",")}]}"""
+                        }
+                        "PUT" -> 200 to """{"success":"OK"}"""
+                        else -> error("Unexpected method: $method")
+                    }
+                }
+                state.channels = listOf(ChatChannel(7, "bob", direct = true, unread = 1, lastId = 6L))
+                state.open("https://linux.do/chat/c/-/7")
+                val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+                setContent {
+                    CompositionLocalProvider(
+                        LocalPalette provides palette,
+                        LocalLinDoAnimations provides false,
+                        LocalInspectionMode provides true,
+                        LocalAsyncImagePreviewHandler provides fixturePortraits
+                    ) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            CommunityPanel(state) {}
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("窗口消息六", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                // Deliver an arrival older than the loaded window (id=2 < oldest loaded id=5)
+                val data = Json.parseToJsonElement("""{"type":"channel","channel_id":7,"message":$incoming}""")
+                runOnIdle { state.receive(7, 90, assertNotNull(chatEventMessage(7, data))) }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("有新消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(0, calls.count { it == "PUT" }, "Auto-read must stay paused while an out-of-window gap is active")
+
+                // Tapping "有新消息" refreshes the window and reconciles the missing message
+                refreshed = true
+                onNodeWithText("有新消息").performClick()
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("较早的附件", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertTrue(onAllNodesWithText("有新消息", substring = true).fetchSemanticsNodes().isEmpty())
+            } finally {
+                fixture.reset()
+            }
+        }
 }

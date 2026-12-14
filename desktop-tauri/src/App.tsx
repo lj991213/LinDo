@@ -111,10 +111,11 @@ import {
   evaluatePendingFeedPoll,
   resolvePendingFeedApply,
 } from "./lib/pendingFeedState";
-import { diagLog, recordBreadcrumb, setUiSettingsCollector } from "./lib/diagnostics";
+import { diagLog, observeRuntimePerf, recordBreadcrumb, setUiSettingsCollector } from "./lib/diagnostics";
 import {
   measureDisplayRefresh,
   observeScrollActivity,
+  setModalMotionPaused,
   setWindowFocusedState,
 } from "./lib/scrollActivity";
 import { discourseMessageBus } from "./lib/messageBus";
@@ -1892,16 +1893,16 @@ export const App: React.FC = () => {
         return;
       }
       if (isSiteAttachmentUrl(trimmed)) {
-        setGlobalNotice("正在下载附件…");
+        setGlobalNotice("正在准备下载附件…");
         void downloadAndOpenSiteAttachment(trimmed)
           .then((res) => {
-            setGlobalNotice(
-              res.opened
-                ? `已保存到下载目录并打开：${res.fileName}`
-                : `已保存到下载目录并在文件夹中定位：${res.fileName}`
-            );
+            setGlobalNotice(`已保存并在文件夹中定位：${res.fileName}`);
           })
           .catch((err: unknown) => {
+            if (err instanceof SiteError && err.isCancelled) {
+              setGlobalNotice(null);
+              return;
+            }
             if (err instanceof SiteError && err.isAuthRequired) {
               if (!isAuthorized) {
                 requestGuestLogin(
@@ -2300,6 +2301,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const stopObservingScroll = observeScrollActivity();
     const stopMeasuringRefresh = measureDisplayRefresh();
+    const stopObservingPerf = observeRuntimePerf();
 
     let cancelled = false;
     const unsubs: Array<() => void> = [];
@@ -2439,6 +2441,7 @@ export const App: React.FC = () => {
       cancelled = true;
       stopObservingScroll();
       stopMeasuringRefresh();
+      stopObservingPerf();
       if (browserAuthWatchdogRef.current) {
         clearTimeout(browserAuthWatchdogRef.current);
         browserAuthWatchdogRef.current = null;
@@ -2456,6 +2459,26 @@ export const App: React.FC = () => {
       windowVisible: typeof document !== "undefined" ? !document.hidden : true,
     }).catch(() => {});
   }, [composerReq]);
+
+  // Automatically unmount background animated avatars / halos & suspend background blurs
+  // whenever any blocking overlay modal (composer, search, chat/community, profile, badges, auth, lightbox) is open.
+  const hasBlockingOverlay = Boolean(
+    composerReq ||
+      showGlobalSearch ||
+      community ||
+      inspectedUsername ||
+      showSiteBadgesModal ||
+      inspectedBadge ||
+      showAuthModal ||
+      showQrLoginModal ||
+      lightboxState
+  );
+  useEffect(() => {
+    setModalMotionPaused(hasBlockingOverlay, "app-overlay");
+    return () => {
+      setModalMotionPaused(false, "app-overlay");
+    };
+  }, [hasBlockingOverlay]);
 
   useEffect(() => {
     let lastTypingEmitAt = 0;
@@ -4801,6 +4824,7 @@ export const App: React.FC = () => {
       {community && !switchingBusy && (
         <CommunityPanel key={communityOwner} route={community} username={communityOwner}
           channels={channels} updates={chatUpdates} chatList={chatList} onClose={() => setCommunity(null)}
+          onVerify={handleReactiveVerify} verifyNeeded={cfAttentionNeeded} lastVerifiedAtMs={lastVerifiedAtMs}
           onSaved={profile => setCurrentUser(user => user?.username === communityOwner && user
             ? { ...user, displayName: profile.displayName, userTitle: profile.title } : user)}
           onWeb={url => {

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { fetchChatHistory, markChatRead, sendChatMessage } from "../lib/api";
-import { remainingUnread, type Channel, type Message, type Quote } from "../lib/communityTools";
+import { fetchChatHistory, markChatRead, sendChatMessage, SiteError } from "../lib/api";
+import { mergeChatArrival, remainingUnread, type Channel, type Message, type Quote } from "../lib/communityTools";
 import { useChatReads } from "../lib/chatUnread";
 import { AvatarWithFlair } from "./SecondaryScreens";
 import { useUiVisualMode } from "../lib/uiVisualMode";
@@ -25,6 +25,9 @@ type Props = {
   chatList?: ChatListState;
   onClose: () => void;
   onWeb: (url: string) => void;
+  onVerify?: () => void;
+  verifyNeeded?: boolean;
+  lastVerifiedAtMs?: number | null;
 };
 const base = "https://linux.do/chat";
 const filters = ["全部", "私聊", "频道", "未读"] as const;
@@ -66,7 +69,7 @@ function Empty({ title, hint, children }: { title: string; hint?: string; childr
   </div>;
 }
 
-export function ChatWorkspace({ username, initial, channels, chatList, updates, onWeb, onClose }: Props) {
+export function ChatWorkspace({ username, initial, channels, chatList, updates, onWeb, onClose, onVerify, verifyNeeded, lastVerifiedAtMs = null }: Props) {
   const [id, select] = useState(initial);
   const [filter, pick] = useState<typeof filters[number]>("全部");
   const [query, search] = useState("");
@@ -100,6 +103,14 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
   useLayoutEffect(() => {
     if (directory.current) directory.current.scrollTop = 0;
   }, [filter, query]);
+  const lastHandledVerifyAt = useRef<number | null>(lastVerifiedAtMs ?? null);
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAt.current) return;
+    lastHandledVerifyAt.current = lastVerifiedAtMs;
+    if (chatList?.failed && !chatList.paused && !chatList.deferred) {
+      chatList.retry();
+    }
+  }, [lastVerifiedAtMs, chatList]);
 
   return createPortal(
     <dialog className={"lindo-chat" + (mode.lightweight ? " lite" : "") + (id ? " has-room" : "")}
@@ -131,7 +142,8 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
           <div className="chat-channels" ref={directory}>
             {pending && chatList?.paused ? <Empty title="正在等待站点连接" hint="连接恢复后会自动更新会话"/> :
               pending ? <Skeleton label="正在加载会话"/> : chatList?.failed && !channels.length ?
-              <Empty title="暂时无法加载会话" hint={chatList.deferred || chatList.paused ? "站点恢复后会自动更新" : "请检查网络连接"}>
+              <Empty title="暂时无法加载会话" hint={verifyNeeded ? "需要完成站点验证后重新加载" : chatList.deferred || chatList.paused ? "站点恢复后会自动更新" : "请检查网络连接"}>
+                {verifyNeeded && onVerify && <button onClick={onVerify}>去验证</button>}
                 {!chatList.paused && !chatList.deferred && <button onClick={chatList.retry}>重新加载</button>}
               </Empty> : !channels.length ?
               <Empty title="暂时没有会话" hint="可在网页版发起私聊或加入频道">
@@ -160,7 +172,8 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
         {id ? <History key={id} id={id} username={username} room={current} version={updates?.[id]} chatList={chatList}
           file={files[id]} attach={file => setFiles(prev => ({...prev, [id]: file}))}
           draft={drafts[id] ?? ""} edit={v => setDrafts(old => ({ ...old, [id]: v }))}
-          receipts={receipts} obscured={confirm} reply={replies[id]} setReply={target => setReplies(old => ({ ...old, [id]: target }))} setBusy={setBusy}/> :
+          receipts={receipts} obscured={confirm} reply={replies[id]} setReply={target => setReplies(old => ({ ...old, [id]: target }))}
+          setBusy={setBusy} onWeb={onWeb} onVerify={onVerify} verifyNeeded={verifyNeeded} lastVerifiedAtMs={lastVerifiedAtMs}/> :
           <div className="chat-welcome"><Empty title="选择一个会话" hint="在左侧打开私聊或频道，查看聊天记录"/></div>}
       </div>
     </dialog>, document.body,
@@ -172,11 +185,13 @@ type RoomProps = {
   file?: ChatFile; attach: (file?: ChatFile) => void;
   id: number; username: string; room?: Channel; version?: number; chatList?: ChatListState; draft: string; edit: (v: string) => void;
   receipts: Receipts; obscured: boolean; reply?: Quote; setReply: (target?: Quote) => void; setBusy: (v: boolean) => void;
+  onWeb: (url: string) => void; onVerify?: () => void; verifyNeeded?: boolean; lastVerifiedAtMs?: number | null;
 };
 
-function History({ id, username, file, attach, room, version, draft, edit, receipts, obscured, reply, setReply, setBusy, chatList }: RoomProps) {
+function History({ id, username, file, attach, room, version, draft, edit, receipts, obscured, reply, setReply, setBusy, chatList, onWeb, onVerify, verifyNeeded, lastVerifiedAtMs = null }: RoomProps) {
   const [panel, setPanel] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadFailed, setUploadFailed] = useState(false);
   const [rows, setRows] = useState<Message[]>();
   const [more, setMore] = useState(false);
   const [seen, setSeen] = useState(version);
@@ -184,11 +199,48 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   const [note, notify] = useState("");
   const [scrolled, setScrolled] = useState(false);
   const [failed, setFailed] = useState<Task | null>(null);
+  const [verifyRequired, setVerifyRequired] = useState(false);
   const lock = useRef(false);
+  const historyBusy = useRef(false);
   const mounted = useRef(false);
+  const prevVerifyNeeded = useRef(Boolean(verifyNeeded));
+  useEffect(() => {
+    const prev = prevVerifyNeeded.current;
+    prevVerifyNeeded.current = Boolean(verifyNeeded);
+    if (prev && !verifyNeeded && verifyRequired) {
+      setVerifyRequired(false);
+      if (rows) {
+        notify("");
+        setFailed(null);
+      } else {
+        void perform("initial");
+      }
+    }
+  }, [verifyNeeded, verifyRequired, rows]);
+  const lastHandledVerifyAt = useRef<number | null>(lastVerifiedAtMs ?? null);
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAt.current) return;
+    lastHandledVerifyAt.current = lastVerifiedAtMs;
+    if (verifyRequired) {
+      setVerifyRequired(false);
+      if (rows) {
+        notify("");
+        setFailed(null);
+      } else {
+        void perform("initial");
+      }
+    } else if (!rows && failed === "initial") {
+      void perform("initial");
+    }
+    if (uploadFailed) {
+      setUploadFailed(false);
+    }
+  }, [lastVerifiedAtMs, verifyRequired, rows, failed, uploadFailed]);
   const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const anchor = useRef<number | undefined>(undefined);
+  const rowsRef = useRef<Message[] | undefined>(rows);
+  rowsRef.current = rows;
   const incoming = rows && seen !== version;
   const cursor = useRef(seen);
   const listen = chatList?.listen;
@@ -246,10 +298,17 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     if (!ready || paused) return;
     return listen?.(id, (message, seq, previous) => {
       const el = list.current;
-      if (lock.current || cursor.current !== previous || (el && el.scrollHeight - el.scrollTop - el.clientHeight > 45)) return;
+      if (historyBusy.current || cursor.current !== previous || (el && el.scrollHeight - el.scrollTop - el.clientHeight > 45)) return;
+      const current = rowsRef.current;
+      if (!current) return;
+      const merged = mergeChatArrival(current, message);
+      // If completeness cannot be confirmed (e.g. message older than loaded window), do NOT advance cursor/seen
+      // so the "有新消息" refresh prompt appears and automatic markChatRead stays paused until reconciled.
+      if (!merged) return;
       cursor.current = seq;
       setSeen(seq);
-      setRows(old => old && message.id > (old.at(-1)?.id || 0) ? [...old, message] : old);
+      rowsRef.current = merged;
+      setRows(merged);
     });
   }, [ready, paused, id, listen]);
   const bottom = () => {
@@ -277,17 +336,21 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   async function perform(action: Task) {
     const write = action === "send" || action === "read";
     if (lock.current || uploading || (write && !rows)) return;
+    if (action === "send" && uploadFailed) return;
     if (paused) {
       setTask(null);
       setFailed(action);
+      setVerifyRequired(false);
       notify("站点连接恢复后请重试");
       return;
     }
     if (action === "send" && !draft.trim() && !file) return;
     lock.current = true;
+    historyBusy.current = !write;
     if (write) setBusy(true);
     setTask(action);
     setFailed(null);
+    setVerifyRequired(false);
     notify("");
     try {
       if (action === "read") {
@@ -301,8 +364,13 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
         const text = draft.trim();
         const messageId = await sendChatMessage(id, text, reply?.id, file?.id);
         if (!mounted.current) return;
-        setRows(old => [...(old || []).filter(r => r.id !== messageId),
-          { id: messageId, author: username, date: new Date().toISOString(), text, quote: reply, attachments:file ? [file] : [] }]);
+        const localEcho: Message = { id: messageId, author: username, date: new Date().toISOString(), text, quote: reply, attachments: file ? [file] : [] };
+        setRows(old => {
+          const current = old || [];
+          const next = current.some(r => r.id === messageId) ? current : [...current, localEcho].sort((a, b) => a.id - b.id);
+          rowsRef.current = next;
+          return next;
+        });
         attach();
         setReply();
         edit("");
@@ -315,11 +383,15 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
           const batch = page.filter(m => m.id < before);
           anchor.current = list.current?.scrollHeight;
           setMore(page.length >= 30 && batch.length > 0);
-          setRows([...batch, ...(rows || [])]);
+          const next = [...batch, ...(rows || [])];
+          rowsRef.current = next;
+          setRows(next);
         } else {
           const overlap = rows?.findIndex(m => m.id === page[0]?.id) ?? -1;
           if (overlap < 0) setMore(page.length >= 30);
-          setRows(rows && overlap >= 0 ? [...rows.slice(0, overlap), ...page] : page);
+          const next = rows && overlap >= 0 ? [...rows.slice(0, overlap), ...page] : page;
+          rowsRef.current = next;
+          setRows(next);
           cursor.current = version;
           setSeen(version);
         }
@@ -327,11 +399,14 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     } catch (e) {
       if (mounted.current) {
         setFailed(action);
+        const needsVerify = e instanceof SiteError && (e.isVerification || e.isChallenge429);
+        setVerifyRequired(needsVerify);
         const reason = e instanceof Error && e.message ? e.message : "操作未完成";
         notify((action === "send" ? "未确认发送，草稿已保留。请先刷新核对。" : "") + reason);
       }
     } finally {
       lock.current = false;
+      historyBusy.current = false;
       if (mounted.current) {
         if (write) setBusy(false);
         setTask(null);
@@ -356,13 +431,17 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     {(task === "latest" || task === "read") && <div role="status" className="chat-updating">{task === "read" ? "正在标记已读…" : "正在更新…"}</div>}
     <div className="chat-thread">
       {!rows ? (task ? <Skeleton label="正在加载聊天记录"/> :
-        <Empty title="聊天记录加载失败" hint={note}><button onClick={() => perform("initial")}>重新加载</button></Empty>) :
+        <Empty title="聊天记录加载失败" hint={note}>
+          {(verifyRequired || verifyNeeded) && onVerify && <button onClick={onVerify}>去验证</button>}
+          <button onClick={() => perform("initial")}>重新加载</button>
+        </Empty>) :
         rows.length === 0 ? <Empty title="还没有消息" hint="发一条消息开始聊天"/> :
         <div ref={list} className="chat-log" onScroll={scroll} tabIndex={0}>
           {more && <button className="chat-older" disabled={!!task} onClick={() => perform("earlier")}>
             {task === "earlier" ? "正在加载…" : "查看更早的消息"}
           </button>}
-          {rows.map((m, i) => <MessageRow key={m.id} message={m} prior={rows[i-1]}
+          {rows.map((m, i) => <MessageRow key={m.id} message={m} prior={rows[i-1]} onWeb={onWeb}
+            onVerify={onVerify} onNotify={notify}
             highlighted={highlight === m.id} jump={m.quote && rows.some(row => row.id === m.quote!.id) ? () => {
               const target = m.quote!.id;
               list.current?.querySelector('[data-message="' + target + '"]')?.scrollIntoView({block:"nearest"});
@@ -377,10 +456,15 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     </div>
     {rows && note && <div className="chat-note" role="status">
       <span>{note}</span>
+      {(verifyRequired || verifyNeeded) && onVerify && <button className="chat-verify-btn" onClick={onVerify}>去验证</button>}
       {failed && <button onClick={() => perform(failed === "earlier" ? "earlier" : "latest")}>{failed === "earlier" ? "重试" : "刷新"}</button>}
-      <button className="icon" aria-label="关闭提示" onClick={() => notify("")}><I.Close size={14}/></button>
+      <button className="icon" aria-label="关闭提示" onClick={() => { notify(""); setVerifyRequired(false); }}><I.Close size={14}/></button>
     </div>}
-    {paused && rows && !note && <div className="chat-note" role="status">正在等待站点连接，草稿会保留</div>}
+    {rows && !note && verifyNeeded && onVerify && <div className="chat-note" role="status">
+      <span>当前会话需要完成站点验证后才能发送消息</span>
+      <button className="chat-verify-btn" onClick={onVerify}>去验证</button>
+    </div>}
+    {paused && rows && !note && !verifyNeeded && <div className="chat-note" role="status">正在等待站点连接，草稿会保留</div>}
     <footer>
       {reply && <div className="chat-reply"><QuoteBlock quote={reply}/>
         <button className="icon" disabled={task === "send"} aria-label="取消回复" onClick={() => setReply()}><I.Close size={17}/></button>
@@ -389,13 +473,14 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
         draft={draft} edit={edit} file={file} attach={attach} disabled={!!task} paused={paused}
         panel={panel} setPanel={setPanel} uploading={uploading}
         setUploading={value => { setUploading(value); setBusy(value); }}
+        onUploadErrorChange={setUploadFailed} onVerify={onVerify} verifyNeeded={verifyNeeded}
         keyDown={e => {
           if (e.key !== "Enter" || e.shiftKey || e.repeat || isImeComposingEvent(e.nativeEvent)) return;
           e.preventDefault();
-          if (!task && rows) void perform("send");
+          if (!task && rows && !uploadFailed) void perform("send");
         }}/>
       <button className="primary lindo-reader-glass" aria-label={task === "send" ? "发送中" : "发送"} title="发送"
-        disabled={paused || !!task || !rows || uploading || (!draft.trim() && !file)} onClick={() => perform("send")}>
+        disabled={paused || !!task || !rows || uploading || uploadFailed || (!draft.trim() && !file)} onClick={() => perform("send")}>
         {task === "send" ? "…" : <I.Send size={19}/>}
       </button>
       <small>Enter 发送，Shift + Enter 换行</small>
@@ -407,8 +492,9 @@ function QuoteBlock({quote}: {quote: Quote}) {
   return <blockquote><strong>{quote.author}</strong><span>{quote.text}</span></blockquote>;
 }
 
-function MessageRow({ message, prior, self, room, onReply, highlighted, jump }: {
-  highlighted: boolean; jump?: () => void;
+function MessageRow({ message, prior, self, room, onReply, highlighted, jump, onWeb, onVerify, onNotify }: {
+  highlighted: boolean; jump?: () => void; onWeb: (url: string) => void;
+  onVerify?: () => void; onNotify?: (text: string) => void;
   message: Message; prior?: Message; self: boolean; room?: Channel; onReply: () => void;
 }) {
   const day = localTime(message.date, "day");
@@ -423,8 +509,12 @@ function MessageRow({ message, prior, self, room, onReply, highlighted, jump }: 
       <div className="chat-bubble">
         {!self && !grouped && !room?.peer && <strong>{message.author}</strong>}
         {message.quote && (jump ? <button className="chat-reference" aria-label="定位原消息" onClick={jump}><QuoteBlock quote={message.quote}/></button> : <QuoteBlock quote={message.quote}/>)}
-        {message.attachments?.map(file => <FileLink key={file.id} file={file}/>)}
-        <p><ChatBody text={message.text}/><time dateTime={message.date}>{localTime(message.date, "time")}</time></p>
+        {message.attachments?.map(file => <FileLink key={file.id} file={file} onWeb={onWeb} onVerify={onVerify} onNotify={onNotify}/>)}
+        {message.text ? (
+          <p><ChatBody text={message.text} onWeb={onWeb}/><time dateTime={message.date}>{localTime(message.date, "time")}</time></p>
+        ) : (
+          <p className="chat-time-only"><time dateTime={message.date}>{localTime(message.date, "time")}</time></p>
+        )}
       </div>
       <button className="chat-respond icon" title="回复" aria-label={"回复 " + message.author} onClick={onReply}>
         <I.Reply size={16}/>

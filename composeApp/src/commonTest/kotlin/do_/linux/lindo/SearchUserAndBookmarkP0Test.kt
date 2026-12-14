@@ -87,10 +87,12 @@ class SearchUserAndBookmarkP0Test {
         assertEquals(listOf("wpd", "wpd_dev"), merged.map { it.username })
 
         var userEndpoint429 = false
+        val userSearchBgHeaders = mutableListOf<String?>()
         UserApiKeyAuthManager.requireBrowserTransportOnly = true
-        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, headers ->
             when {
                 url.contains("/u/search/users.json") -> {
+                    userSearchBgHeaders += headers["Discourse-Background"]
                     if (userEndpoint429) {
                         429 to """{"errors":["too many requests"]}"""
                     } else {
@@ -104,10 +106,11 @@ class SearchUserAndBookmarkP0Test {
             }
         }
 
-        // Parallel user lookup enriches /search.json even when /search.json returns users: []
+        // Parallel user lookup enriches /search.json as Discourse-Background: true so it never triggers foreground verify
         val page = LinuxDoRepository.searchCommunityPage("@wpd", page = 1)
         assertEquals(1, page.items.size)
         assertEquals(listOf("wpd"), page.users.map { it.username })
+        assertEquals("true", userSearchBgHeaders.firstOrNull())
 
         // Dedicated directory lookup
         val dirUsers = LinuxDoRepository.searchDirectoryUsers("@wpd", limit = 15)

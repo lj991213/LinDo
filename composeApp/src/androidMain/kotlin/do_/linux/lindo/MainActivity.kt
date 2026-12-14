@@ -1344,7 +1344,6 @@ class MainActivity : ComponentActivity() {
             var oversize = false
             val readResult = runCatching {
                 val cr = contentResolver
-                val mime = cr.getType(uri) ?: "image/png"
                 var displayName = "upload_${System.currentTimeMillis()}"
                 var reportedSize = -1L
                 cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
@@ -1360,6 +1359,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                val inferredExt = displayName.substringAfterLast('.', "").lowercase()
+                val mime = cr.getType(uri)?.takeIf { it.isNotBlank() && it != "*/*" }
+                    ?: inferredExt.takeIf { it.isNotEmpty() }?.let {
+                        android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it)
+                    }
+                    ?: "application/octet-stream"
                 if (reportedSize > maxUploadBytes) {
                     oversize = true
                     return@runCatching Triple(displayName, mime, ByteArray(0))
@@ -3925,11 +3930,14 @@ class MainActivity : ComponentActivity() {
                         return@withContext
                     }
                     dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                    if (!isRead) {
+                        NetworkPolicyEngine.noteForegroundWriteChallenge()
+                    }
                     ScreenTrackEngine.pauseAndDropForSiteVerification()
                     val read = AndroidForumRead.fromRequest(url, method, headers)
                     val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
-                    val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
-                    if (page != null && (topic != null || read?.topic != null || verificationPage?.first != requestAccount)) {
+                    val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl() ?: if (!isRead) "https://linux.do/" else null
+                    if (page != null && (topic != null || read?.topic != null || !isRead || verificationPage?.first != requestAccount)) {
                         verificationPage = requestAccount to page
                     }
                     NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
@@ -4268,6 +4276,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val uploadType = kotlin.coroutines.coroutineContext[do_.linux.lindo.core.network.ActiveUploadTypeContext]
+            ?.uploadType?.takeIf { it.isNotBlank() } ?: "composer"
+        val uploadTypeQuoted = JSONObject.quote(uploadType)
         val reqId = UUID.randomUUID().toString()
         val reqIdQuoted = JSONObject.quote(reqId)
         val deferred = CompletableDeferred<Pair<Int, String>>()
@@ -4488,7 +4499,8 @@ class MainActivity : ComponentActivity() {
                             const blob = new Blob(chunks, { type: ${JSONObject.quote(mimeType)} });
                             function buildFormData() {
                                 const fd = new FormData();
-                                fd.append('type', 'composer');
+                                fd.append('upload_type', $uploadTypeQuoted);
+                                fd.append('type', $uploadTypeQuoted);
                                 fd.append('synchronous', 'true');
                                 fd.append('files[]', blob, ${JSONObject.quote(fileName)});
                                 return fd;
@@ -4624,6 +4636,7 @@ class MainActivity : ComponentActivity() {
                     if (requestAccount != UserApiKeyAuthManager.sessionGeneration || NetworkRecoveryPolicy.androidVerifying) return@withContext
                     if (verificationWindowAtDispatch != lastCompletedVerificationWindow) return@withContext
                     dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                    NetworkPolicyEngine.noteForegroundWriteChallenge()
                     ScreenTrackEngine.pauseAndDropForSiteVerification()
                     if (verificationPage?.first != requestAccount) {
                         verificationPage = requestAccount to "https://linux.do/"

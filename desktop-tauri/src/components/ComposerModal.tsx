@@ -6,6 +6,7 @@ import { expandForumTemplate } from "../lib/composerTemplates";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isImeComposingEvent } from "../lib/imeGuard";
 import { useImeSearchInput } from "../lib/imeSearch";
+import { setModalMotionPaused } from "../lib/scrollActivity";
 import {
   LinDoIcons,
   resolveOfficialCategoryVisual,
@@ -487,8 +488,11 @@ const ComposerPreviewPane = React.memo<{
       } ${isDrawer ? "px-4 py-3 pb-10" : "px-6 py-5 pb-20"}`}
       style={
         viewMode === "SPLIT"
-          ? { backgroundColor: "color-mix(in srgb, var(--subtle-surface) 38%, transparent)" }
-          : undefined
+          ? {
+              backgroundColor: "color-mix(in srgb, var(--subtle-surface) 38%, transparent)",
+              contain: "layout style paint",
+            }
+          : { contain: "layout style paint" }
       }
     >
       {previewHtml ? (
@@ -1334,7 +1338,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     if (request.action === "NEW_TOPIC") return "new_topic";
     if (request.action === "EDIT") return `edit_${request.postId || 0}`;
     return `reply_${request.topicId || 0}`;
-  }, [request, localDraftKey]);
+  }, [request.action, request.topicId, request.postId, request.draftKeyOverride, localDraftKey]);
 
   // Filter strictly to postable categories (aligned 1:1 with ComposerPickers.kt!)
   const postableTopCategories = useMemo(() => {
@@ -1408,7 +1412,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     if (request.action === "NEW_TOPIC") return "new_topic";
     if (request.topicId) return `topic_${request.topicId}`;
     return null;
-  }, [request]);
+  }, [request.action, request.topicId]);
 
   const [activePicker, setActivePicker] = useState<ComposerPickerKind>("NONE");
 
@@ -1483,8 +1487,9 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const uploadQueue = useRef<Promise<void>>(Promise.resolve());
   const uploadPaused = useRef(false);
   const verifiedAtUploadBlock = useRef<number | null>(null);
+  const autoResumedUploadVerifyAt = useRef<number | null>(null);
   const currentVerification = useRef(lastVerifiedAtMs);
-  useEffect(() => { currentVerification.current = lastVerifiedAtMs; }, [lastVerifiedAtMs]);
+  currentVerification.current = lastVerifiedAtMs;
   const [uploadProgressLabel, setUploadProgressLabel] = useState<string>("");
   const [activeUploadKind, setActiveUploadKind] = useState<"image" | "attachment" | null>(null);
   const [isDragActive, setIsDragActive] = useState(false);
@@ -1618,11 +1623,31 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     void saveCurrentLocal().catch(() => {});
   }, [request.action, submitting, clearFailure, saveCurrentLocal]);
 
-  // Revoke locally created preview blob URLs when composer closes
+  // Pause background backdrop-filter blurs & infinite avatar animations on macOS WebKit
+  // while the composer is open, and revoke locally created preview blob URLs on close.
   useEffect(() => {
     mounted.current = true;
+    const rootEl = typeof document !== "undefined" ? document.documentElement : null;
+    if (rootEl) {
+      const count = Number(rootEl.dataset.lindoComposerCount || "0") + 1;
+      rootEl.dataset.lindoComposerCount = String(count);
+      rootEl.classList.add("lindo-composer-open");
+    }
+    setModalMotionPaused(true, "composer");
     return () => {
       mounted.current = false;
+      if (rootEl) {
+        const next = Math.max(0, Number(rootEl.dataset.lindoComposerCount || "1") - 1);
+        if (next === 0) {
+          delete rootEl.dataset.lindoComposerCount;
+          rootEl.classList.remove("lindo-composer-open");
+          setModalMotionPaused(false, "composer");
+        } else {
+          rootEl.dataset.lindoComposerCount = String(next);
+        }
+      } else {
+        setModalMotionPaused(false, "composer");
+      }
       if (scrollSyncRafRef.current !== 0) {
         cancelAnimationFrame(scrollSyncRafRef.current);
         scrollSyncRafRef.current = 0;
@@ -1637,6 +1662,17 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       createdBlobUrlsRef.current.clear();
     };
   }, []);
+
+  // Keep uncontrolled-sync textarea DOM value aligned with programmatic `raw` mutations
+  // (toolbar snippets, upload insertion, quote append, cloud draft hydrate) while never
+  // touching `el.value` mid-IME composition.
+  useLayoutEffect(() => {
+    const el = bodyTextareaRef.current;
+    if (!el || isBodyComposingRef.current) return;
+    if (el.value !== raw) {
+      el.value = raw;
+    }
+  }, [raw, viewMode, loadingRawEdit]);
 
   useLayoutEffect(() => {
     if (!appendQuote?.text || appendQuote.nonce === lastAppendedNonceRef.current) return;
@@ -2766,6 +2802,27 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     },
     [uploadBatch]
   );
+
+  // One-shot auto-resume for 403/429-challenged uploads once verification passes.
+  // Safe because challenged uploads were rejected at Cloudflare edge before Discourse
+  // received the file, and this NEVER auto-publishes the reply/topic itself.
+  useEffect(() => {
+    if (
+      !lastVerifiedAtMs ||
+      !blockedUploads.length ||
+      !uploadPaused.current ||
+      uploading ||
+      lastVerifiedAtMs === verifiedAtUploadBlock.current ||
+      autoResumedUploadVerifyAt.current === lastVerifiedAtMs
+    ) {
+      return;
+    }
+    autoResumedUploadVerifyAt.current = lastVerifiedAtMs;
+    uploadPaused.current = false;
+    const pendingFiles = blockedUploads;
+    setBlockedUploads([]);
+    void uploadPreparedFiles(pendingFiles);
+  }, [lastVerifiedAtMs, blockedUploads, uploading, uploadPreparedFiles]);
 
   // Listen for native OS file drag-and-drop (Finder / Desktop / Explorer) via Tauri 2 webview dragDropEvent
   useEffect(() => {
@@ -4038,7 +4095,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           activeUploadKind={activeUploadKind}
           uploadProgressLabel={uploadProgressLabel}
           showBodyError={showBodyError}
-          bodyErrorMsg={bodyErrorMsg}
+          bodyErrorMsg={showBodyError ? bodyErrorMsg : null}
           imageInputRef={imageInputRef}
           attachmentInputRef={attachmentInputRef}
           onImageFileChange={handleImageFileChange}
@@ -5036,37 +5093,139 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         </div>
       )}
 
-      {blockedUploads.length > 0 && (
-        <div className="shrink-0 px-5 py-2 text-[12.5px]" role="status">
-          {lastVerifiedAtMs === verifiedAtUploadBlock.current ? "上传附件需要站点确认" : "站点确认已完成"}
-          {` · ${blockedUploads.length} 个附件待上传`}
-          {lastVerifiedAtMs === verifiedAtUploadBlock.current ? (
-            <button type="button" className="ml-3 underline" onClick={onTriggerVerify}>去验证</button>
-          ) : (
-            <button type="button" className="ml-3 underline" disabled={uploading} onClick={() => {
-              if (!uploadPaused.current) return;
-              uploadPaused.current = false;
-              setBlockedUploads([]);
-              void uploadPreparedFiles(blockedUploads);
-            }}>继续上传</button>
-          )}
-          <button type="button" className="ml-3 underline" onClick={() => { uploadPaused.current = false; setBlockedUploads([]); }}>移除待传附件</button>
-        </div>
-      )}
+      {blockedUploads.length > 0 && (() => {
+        const waitingVerify = lastVerifiedAtMs === verifiedAtUploadBlock.current;
+        return (
+          <div
+            className="lindo-hairline-b flex shrink-0 flex-wrap items-center justify-between gap-2.5 px-6 py-2 text-[12px]"
+            role="status"
+            style={{
+              backgroundColor: waitingVerify
+                ? "color-mix(in srgb, var(--brand-gold) 10%, var(--subtle-surface))"
+                : "color-mix(in srgb, var(--accent) 10%, var(--subtle-surface))",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {waitingVerify ? (
+                <LinDoIcons.ShieldCheck
+                  size={15}
+                  className="shrink-0"
+                  style={{ color: "var(--brand-gold)" }}
+                />
+              ) : (
+                <LinDoIcons.CheckCircle
+                  size={15}
+                  className="shrink-0"
+                  style={{ color: "var(--accent)" }}
+                />
+              )}
+              <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
+                {waitingVerify ? "上传附件需要站点确认" : "站点确认已完成"}
+              </span>
+              <span
+                className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums"
+                style={{
+                  backgroundColor: "var(--tonal-pill)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                {`${blockedUploads.length} 个附件待上传`}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {waitingVerify ? (
+                <button
+                  type="button"
+                  onClick={onTriggerVerify}
+                  className="lindo-interactive rounded-full px-3 py-1 font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  去验证
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => {
+                    if (!uploadPaused.current) return;
+                    uploadPaused.current = false;
+                    setBlockedUploads([]);
+                    void uploadPreparedFiles(blockedUploads);
+                  }}
+                  className="lindo-interactive rounded-full px-3 py-1 font-semibold cursor-pointer disabled:opacity-55"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  继续上传
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => { uploadPaused.current = false; setBlockedUploads([]); }}
+                className="lindo-interactive rounded-full px-2.5 py-1 font-medium cursor-pointer"
+                style={{
+                  backgroundColor: "var(--card-surface)",
+                  border: "0.5px solid var(--hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                移除待传附件
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 提交错误反馈条 */}
       {submitError && (
         <div
-          className="shrink-0 px-5 py-2 text-[12.5px]"
+          className="lindo-hairline-b flex shrink-0 flex-wrap items-center justify-between gap-2.5 px-6 py-2 text-[12px]"
+          role="alert"
           style={{
             backgroundColor: "var(--error-bg)",
-            borderBottom: "0.5px solid var(--error-border)",
             color: "var(--error-fg)",
           }}
         >
-          {submitError}
-          {rawReadFailed && <button type="button" className="ml-3 underline" onClick={() => setRawRetry((n) => n + 1)}>重新读取原帖</button>}
-          {submitNeedsVerification && <button type="button" className="ml-3 underline" onClick={onTriggerVerify}>{forumRecoveryAction(submitError) ?? "去验证"}</button>}
+          <div className="flex min-w-0 items-center gap-2">
+            <LinDoIcons.AlertTriangle size={14.5} className="shrink-0" />
+            <span className="min-w-0 break-words font-medium">{submitError}</span>
+          </div>
+          {(rawReadFailed || submitNeedsVerification) && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {rawReadFailed && (
+                <button
+                  type="button"
+                  onClick={() => setRawRetry((n) => n + 1)}
+                  className="lindo-interactive rounded-full px-3 py-1 font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--card-surface)",
+                    border: "0.5px solid var(--error-border)",
+                    color: "var(--error-fg)",
+                  }}
+                >
+                  重新读取原帖
+                </button>
+              )}
+              {submitNeedsVerification && (
+                <button
+                  type="button"
+                  onClick={onTriggerVerify}
+                  className="lindo-interactive rounded-full px-3 py-1 font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  {forumRecoveryAction(submitError) ?? "去验证"}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -5106,26 +5265,32 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 aria-autocomplete="list"
                 aria-controls={showMentions ? mentionListId : undefined}
                 aria-activedescendant={showMentions && inlineSuggest.items.length > 0 ? mentionListId + "-" + inlineSuggest.active : undefined}
-                onBlur={() => {
+                onBlur={(e) => {
+                  const wasComposing = isBodyComposingRef.current;
                   isBodyComposingRef.current = false;
-                  setIsBodyComposing(false);
+                  if (wasComposing) {
+                    const finalVal = e.currentTarget.value;
+                    if (finalVal !== rawRef.current) {
+                      rawRef.current = finalVal;
+                      setRaw(finalVal);
+                    }
+                    setIsBodyComposing(false);
+                  }
                   if (inlineSuggestRef.current !== null) setInlineSuggest(null);
                   flushLocalDraftOnBlur();
                 }}
                 onCompositionStart={() => {
+                  // Track IME via ref only to avoid a full ComposerModal re-render at the start of every CJK word.
                   isBodyComposingRef.current = true;
-                  setIsBodyComposing(true);
                 }}
                 onCompositionEnd={(e) => {
                   const finalVal = e.currentTarget.value;
                   isBodyComposingRef.current = false;
-                  setIsBodyComposing(false);
                   editedText.current = true;
                   clearedBodyCategory.current = finalVal.trim() ? null : categoryId;
-                  if (finalVal !== rawRef.current) {
-                    rawRef.current = finalVal;
-                    setRaw(finalVal);
-                  }
+                  rawRef.current = finalVal;
+                  setRaw(finalVal);
+                  setIsBodyComposing((prev) => (prev ? false : prev));
                   syncInlineSuggestForText(finalVal, e.currentTarget.selectionStart ?? finalVal.length);
                 }}
                 onSelect={(event) => {
@@ -5137,20 +5302,21 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                   }
                 }}
                 readOnly={rawReadFailed || submitting}
-                value={raw}
-                onChange={(e) => {
+                defaultValue={raw}
+                onInput={(e) => {
                   if (firstTypedAtRef.current === null) {
                     firstTypedAtRef.current = Date.now();
                   }
-                  const val = e.target.value;
+                  const el = e.currentTarget;
+                  const val = el.value;
                   editedText.current = true;
                   clearedBodyCategory.current = val.trim() ? null : categoryId;
                   rawRef.current = val;
-                  setRaw(val);
                   if (isBodyComposingRef.current) {
                     return;
                   }
-                  const caret = e.target.selectionStart ?? val.length;
+                  setRaw(val);
+                  const caret = el.selectionStart ?? val.length;
                   syncInlineSuggestForText(val, caret);
                 }}
                 onScroll={() => {
@@ -5362,7 +5528,11 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 className={`lindo-scroll h-full resize-none bg-transparent text-[15px] leading-[1.78] outline-none select-text ${
                   viewMode === "SPLIT" ? "w-1/2 lindo-hairline-r" : "w-full"
                 } ${isDrawer ? "px-4 py-3 pb-10" : "px-6 py-5 pb-20"}`}
-                style={{ color: "var(--ink-body)" }}
+                style={{
+                  color: "var(--ink-body)",
+                  contain: "layout style paint",
+                  transform: "translateZ(0)",
+                }}
               />
             )}
 

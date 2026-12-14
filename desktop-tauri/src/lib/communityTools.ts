@@ -5,18 +5,76 @@ export type Channel = {
   peer?: string; avatar?: string; threadUnread?: number; cursor?: number; memberRead?: number;
 };
 export type Quote = { id: number; text: string; author: string };
-export type ChatFile = { id: number; name: string; url: string };
+export type ChatFile = { id: number; name: string; url: string; thumbnailUrl?: string; isImage?: boolean };
 export type Message = Quote & { date: string; avatar?: string; quote?: Quote; attachments?: ChatFile[] };
 
-export function chatFile(id: unknown, name: unknown, raw: unknown): ChatFile | undefined {
-  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || typeof raw !== "string") return;
-  const url = raw.startsWith("//") ? "https:" + raw : raw.startsWith("/") ? "https://linux.do" + raw : raw;
-  if (!/^https:\/\/(?:linux\.do|cdn\d*\.ldstatic\.com)\/(?:uploads|original|optimized|secure-uploads)\/[^\s\\#]+$/.test(url)) return;
+const CHAT_IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif)(?:\?|$)/i;
+const CHAT_UPLOAD_URL = /^https:\/\/(?:linux\.do|(?:[a-z0-9-]+\.)*ldstatic\.com)\/(?:uploads|original|optimized|secure-uploads)\/[^\s\\#]+$/;
+
+function normalizeChatUploadUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  let url = trimmed;
+  if (/^upload:\/\//i.test(trimmed)) {
+    const token = trimmed.slice("upload://".length).replace(/^\/+/, "");
+    if (!token) return;
+    url = "https://linux.do/uploads/short-url/" + token;
+  } else if (trimmed.startsWith("//")) {
+    url = "https:" + trimmed;
+  } else if (trimmed.startsWith("/")) {
+    url = "https://linux.do" + trimmed;
+  }
+  if (!CHAT_UPLOAD_URL.test(url)) return;
   try {
     const path = decodeURIComponent(url.split("?")[0]);
     if (path.includes("\\") || path.split("/").some(p => p === "." || p === "..")) return;
   } catch { return; }
-  return {id, name: String(name || "附件").slice(0, 160), url};
+  return url;
+}
+
+export function isChatImageFile(file: ChatFile): boolean {
+  return Boolean(file.isImage || CHAT_IMAGE_EXT.test(file.url) || CHAT_IMAGE_EXT.test(file.name));
+}
+
+export function chatFile(
+  id: unknown,
+  name: unknown,
+  raw: unknown,
+  meta?: { thumbnailUrl?: unknown; extension?: unknown; width?: unknown; height?: unknown; isImage?: boolean }
+): ChatFile | undefined {
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return;
+  const url = normalizeChatUploadUrl(raw);
+  if (!url) return;
+  const safeName = String(name || "附件").slice(0, 160);
+  const thumbnailUrl = normalizeChatUploadUrl(meta?.thumbnailUrl);
+  const ext = typeof meta?.extension === "string" ? meta.extension.trim().replace(/^\./, "").toLowerCase() : "";
+  const w = Number(meta?.width || 0);
+  const h = Number(meta?.height || 0);
+  const isImageHint = Boolean(
+    meta?.isImage ||
+    (w > 0 && h > 0) ||
+    (ext && /^(png|jpe?g|webp|gif|avif)$/.test(ext))
+  );
+  return {
+    id,
+    name: safeName,
+    url,
+    ...(thumbnailUrl ? { thumbnailUrl } : {}),
+    ...(isImageHint ? { isImage: true } : {}),
+  };
+}
+
+export function mergeChatArrival(existing: Message[], incoming: Message): Message[] | null {
+  const idx = existing.findIndex(m => m.id === incoming.id);
+  if (idx >= 0) {
+    const next = existing.slice();
+    next[idx] = incoming;
+    return next;
+  }
+  const oldest = existing[0]?.id;
+  if (oldest != null && incoming.id < oldest) return null;
+  return [...existing, incoming].sort((a, b) => a.id - b.id);
 }
 export type ChatRead = { through: number; row?: Channel };
 
@@ -31,7 +89,7 @@ export function remainingUnread(row: Channel, receipt?: ChatRead) {
 
 function avatar(value: unknown) {
   if (typeof value !== "string") return;
-  return /^(?:(?:https:)?\/\/(?:linux\.do|cdn\d*\.ldstatic\.com))?\/(?:user_avatar\/linux\.do|letter_avatar|letter_avatar_proxy)\/[^\\\s]+$|^https:\/\/avatars\.discourse-cdn\.com\/[^\\\s]+$/.test(value.trim()) ? value.trim() : undefined;
+  return /^(?:(?:https:)?\/\/(?:linux\.do|(?:[a-z0-9-]+\.)*ldstatic\.com))?\/(?:user_avatar\/linux\.do|letter_avatar|letter_avatar_proxy)\/[^\\\s]+$|^https:\/\/avatars\.discourse-cdn\.com\/[^\\\s]+$/.test(value.trim()) ? value.trim() : undefined;
 }
 
 export function channelRows(data: any, ownerId?: number): Channel[] {
@@ -90,7 +148,12 @@ export function messageRows(data: any, channel: number): Message[] {
       ? { id: ref.id, author: String(ref.user?.username || "原消息"), text: String(ref.excerpt || "查看原消息").slice(0,180) }
       : undefined;
     const attachments = Array.isArray(m.uploads) ? m.uploads.flatMap((u: any) =>
-      chatFile(u?.id, u?.original_filename, u?.url) ?? []) : [];
+      chatFile(u?.id, u?.original_filename, u?.url || u?.short_path || u?.short_url, {
+        thumbnailUrl: u?.thumbnail?.url,
+        extension: u?.extension,
+        width: u?.width,
+        height: u?.height,
+      }) ?? []) : [];
     rows.set(m.id, {
       ...(attachments.length ? { attachments } : {}),
       avatar: avatar(m.user?.avatar_template), quote,

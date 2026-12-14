@@ -5,14 +5,27 @@ export function DiagnosticTimeRange({ hours, onChange, disabled }: {
   onChange: (value: DiagnosticHours) => void;
   disabled?: boolean;
 }) {
-  return <label className="lindo-diagnostic-range">
-    时间范围
-    <select aria-label="时间范围" value={hours} disabled={disabled}
-      onChange={event => {
-        const choice = DIAGNOSTIC_RANGES.find(([value]) => value === Number(event.currentTarget.value));
-        if (choice) onChange(choice[0]);
-      }}>
-      {DIAGNOSTIC_RANGES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-    </select>
-  </label>;
+  return (
+    <div className="lindo-diagnostic-range">
+      <span className="lindo-diagnostic-range-label">时间范围</span>
+      <div className="lindo-diagnostic-range-grid" role="radiogroup" aria-label="时间范围">
+        {DIAGNOSTIC_RANGES.map(([value, label]) => {
+          const active = hours === value;
+          return (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              disabled={disabled}
+              onClick={() => onChange(value)}
+              className={"lindo-interactive lindo-diagnostic-range-chip" + (active ? " is-active" : "")}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 }

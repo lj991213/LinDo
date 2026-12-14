@@ -270,6 +270,8 @@ class SessionRetentionRegressionTest {
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader/bookmarks.json?page=0"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/topics/private-messages/reader.json"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/unread.json"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/search.json?q=lindo&page=1"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/search/query.json?term=lindo"))
         assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/latest.json?no_definitions=true"))
         assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/t/3065931.json?track_visit=true"))
         assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader.json"))

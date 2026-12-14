@@ -260,7 +260,8 @@ html.lindo-reduce-motion .lindo-reader-header-track {
     transparent 100%
   );
   will-change: transform;
-  animation: lindo-shimmer-sweep 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  /* Cap infinite skeleton shimmer to ~29fps so 120/144Hz monitors reserve GPU bandwidth for scrolling/pointer */
+  animation: lindo-shimmer-sweep 1.65s steps(48, end) infinite;
 }
 
 /* Linux.do exclusive site visual rules (@neo square avatar, blue/gold breathing glow, official text-clipped holographic title) */
@@ -297,18 +298,22 @@ html.lindo-reduce-motion .lindo-reader-header-track {
 }
 .lindo-avatar-halo-blue {
   box-shadow: 0 0 9px 1.5px rgba(0, 174, 255, 0.52), 0 0 3.5px 0.5px rgba(0, 174, 255, 0.34);
-  animation: lindo-avatar-glow-pulse 3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  /* 24fps stepped breathing halo: visually smooth on ambient glow while cutting 120/144Hz GPU wakeups by 5x */
+  animation: lindo-avatar-glow-pulse 3s steps(72, end) infinite;
 }
 .lindo-avatar-halo-gold {
   box-shadow: 0 0 9px 1.5px rgba(245, 191, 3, 0.52), 0 0 3.5px 0.5px rgba(245, 191, 3, 0.34);
-  animation: lindo-avatar-glow-pulse 5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: lindo-avatar-glow-pulse 5s steps(120, end) infinite;
 }
 
-/* Hide animated GIF/WebP overlays via visibility (zero layout/render-tree rebuild!) & pause breathing halos during active 144Hz scroll or split-pane slide */
+/* Hide animated GIF/WebP overlays via visibility during transient 144Hz scroll/slide (zero layout rebuild),
+   and use display: none when composer/modals are open or window is inactive so WebKit actually stops ImageDecoder threads. */
 html.lindo-scrolling .lindo-avatar-anim,
 html.lindo-pane-animating .lindo-avatar-anim {
   visibility: hidden !important;
 }
+html.lindo-composer-open .lindo-avatar-anim,
+html.lindo-modal-motion-paused .lindo-avatar-anim,
 html.lindo-reduce-motion .lindo-avatar-anim,
 html.lindo-page-hidden .lindo-avatar-anim,
 html.lindo-window-inactive .lindo-avatar-anim {
@@ -321,6 +326,18 @@ html.lindo-page-hidden .lindo-shimmer::after,
 html.lindo-page-hidden .lindo-spin-concentric {
   animation-play-state: paused;
 }
+html.lindo-composer-open .lindo-avatar-halo,
+html.lindo-composer-open .lindo-shimmer::after,
+html.lindo-composer-open .lindo-cooked img.lindo-img-loading,
+html.lindo-composer-open .lindo-spin-concentric,
+html.lindo-composer-open .lindo-std-spinner,
+html.lindo-composer-open .lindo-mascot-sway,
+html.lindo-modal-motion-paused .lindo-avatar-halo,
+html.lindo-modal-motion-paused .lindo-shimmer::after,
+html.lindo-modal-motion-paused .lindo-cooked img.lindo-img-loading,
+html.lindo-modal-motion-paused .lindo-spin-concentric,
+html.lindo-modal-motion-paused .lindo-std-spinner,
+html.lindo-modal-motion-paused .lindo-mascot-sway,
 html.lindo-window-inactive .lindo-avatar-halo,
 html.lindo-window-inactive .lindo-shimmer::after,
 html.lindo-window-inactive .lindo-cooked img.lindo-img-loading,
@@ -469,6 +486,32 @@ html.lindo-theme-switching *::after {
   color: var(--ink-secondary);
   cursor: default;
 }
+
+/* While ComposerModal or any blocking overlay modal is open, suspend background backdrop-filter blur readbacks
+   on obscured chrome so macOS 120Hz WKWebView never recomposites 16px GPU blurs behind overlays. */
+html.lindo-composer-open .lindo-feed-header,
+html.lindo-composer-open .lindo-glass-pill,
+html.lindo-composer-open .lindo-glass-rail,
+html.lindo-composer-open .lindo-reader-glass,
+html.lindo-composer-open .lindo-floating-refresh-btn,
+html.lindo-modal-motion-paused .lindo-feed-header,
+html.lindo-modal-motion-paused .lindo-glass-pill,
+html.lindo-modal-motion-paused .lindo-glass-rail,
+html.lindo-modal-motion-paused .lindo-reader-glass,
+html.lindo-modal-motion-paused .lindo-floating-refresh-btn {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html.lindo-composer-open .lindo-glass-rail,
+html.lindo-modal-motion-paused .lindo-glass-rail { background: var(--nav-bar-surface); }
+html.lindo-composer-open .lindo-feed-header,
+html.lindo-modal-motion-paused .lindo-feed-header { background: var(--feed-surface); }
+html.lindo-composer-open .lindo-glass-pill,
+html.lindo-composer-open .lindo-reader-glass,
+html.lindo-composer-open .lindo-floating-refresh-btn,
+html.lindo-modal-motion-paused .lindo-glass-pill,
+html.lindo-modal-motion-paused .lindo-reader-glass,
+html.lindo-modal-motion-paused .lindo-floating-refresh-btn { background: var(--card-surface); }
 
 @media (prefers-reduced-transparency: reduce) {
   .lindo-feed-header, .lindo-glass-pill, .lindo-glass-rail, .lindo-reader-glass, .lindo-floating-refresh-btn {
@@ -1056,7 +1099,8 @@ img.lindo-excerpt-img[data-lindo-icon-error="1"],
   background-size: 85% 100%;
   background-position: 50% 0;
   background-repeat: no-repeat;
-  animation: lindo-img-skeleton-shimmer 1.8s ease-in-out infinite;
+  /* Cap decorative image skeleton pulse to ~27fps while keeping scroll/gesture native 120/144Hz */
+  animation: lindo-img-skeleton-shimmer 1.8s steps(48, end) infinite;
   color: transparent;
 }
 
@@ -2322,7 +2366,8 @@ html.lindo-theme-lightweight .lindo-floor-flash {
 }
 img.lindo-mascot-sway {
   transform-origin: 50% 85%;
-  animation: lindo-mascot-sway 0.52s ease-in-out infinite alternate;
+  /* Cap mascot idle sway to ~30fps to reduce decorative compositor churn on 120/144Hz panels */
+  animation: lindo-mascot-sway 0.52s steps(16, end) infinite alternate;
 }
 html.lindo-reduce-motion .lindo-std-spinner,
 html.lindo-page-hidden .lindo-std-spinner,
@@ -2583,35 +2628,48 @@ html.lindo-theme-lightweight .lindo-floating-refresh-btn[data-dragging="true"] {
 dialog.lindo-settings-confirm {
   position: fixed;
   margin: auto;
-  width: min(348px, calc(100vw - 36px));
+  width: min(372px, calc(100vw - 36px));
   max-height: 86vh;
   overflow-y: auto;
   padding: 0;
-  border: 1px solid var(--hairline);
-  border-radius: 18px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 16px;
   color: var(--ink-primary);
   background: var(--card-surface);
-  box-shadow: 0 12px 42px rgb(0 0 0 / 18%);
+  box-shadow: 0 20px 56px rgb(0 0 0 / 32%);
+  outline: none;
 }
 .lindo-settings-confirm-body { padding: 20px; }
-dialog.lindo-settings-confirm::backdrop { background: rgb(0 0 0 / 48%); }
+dialog.lindo-settings-confirm::backdrop {
+  background: rgb(0 0 0 / 50%);
+  backdrop-filter: blur(2px);
+}
 .lindo-settings-check {
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 14px;
-  min-height: 42px;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  min-height: 38px;
+  margin-top: 8px;
+  padding: 6px 11px;
+  border-radius: 10px;
+  background: var(--subtle-surface);
+  border: 0.5px solid var(--hairline);
   cursor: pointer;
 }
 .lindo-settings-check input {
   appearance: none;
   display: grid;
   place-items: center;
-  width: 17px;
-  height: 17px;
-  border: 1.5px solid var(--ink-secondary);
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border: 1.5px solid var(--ink-tertiary);
   border-radius: 5px;
+  background: var(--card-surface);
   cursor: inherit;
+  transition: background-color 120ms, border-color 120ms;
 }
 .lindo-settings-check input:checked {
   border-color: var(--publish-btn-bg);
@@ -2619,8 +2677,8 @@ dialog.lindo-settings-confirm::backdrop { background: rgb(0 0 0 / 48%); }
 }
 .lindo-settings-check input:checked::after {
   content: "";
-  width: 6px;
-  height: 10px;
+  width: 5px;
+  height: 9px;
   margin-top: -2px;
   border: solid var(--publish-btn-fg);
   border-width: 0 2px 2px 0;
@@ -2629,25 +2687,25 @@ dialog.lindo-settings-confirm::backdrop { background: rgb(0 0 0 / 48%); }
 .lindo-settings-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin-top: 18px;
+  gap: 8px;
+  margin-top: 16px;
 }
 .lindo-settings-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 40px;
-  padding: 7px 12px;
-  font-size: 14px;
-  line-height: 1.4;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 1.35;
   font-weight: 500;
-  border: 1px solid var(--hairline);
-  border-radius: 9px;
+  border: 0.5px solid var(--hairline);
+  border-radius: 10px;
   color: var(--ink-primary);
-  background: color-mix(in srgb, var(--ink-primary) 7%, var(--card-surface));
+  background: var(--subtle-surface);
   cursor: pointer;
-  transition: filter 120ms, opacity 120ms;
+  transition: filter 120ms, opacity 120ms, background-color 120ms;
 }
 .lindo-settings-button.is-primary {
   border-color: transparent;
@@ -2656,47 +2714,70 @@ dialog.lindo-settings-confirm::backdrop { background: rgb(0 0 0 / 48%); }
   font-weight: 600;
 }
 .lindo-settings-button.is-danger {
+  border-color: transparent;
   color: white;
-  background: #b42318;
+  background: #dc2626;
   font-weight: 600;
 }
-.lindo-settings-button:enabled:hover { filter: brightness(0.94); }
-.lindo-settings-button:enabled:active { opacity: 0.8; }
-.lindo-settings-button:disabled { opacity: 0.65; cursor: progress; }
-.lindo-settings-button:focus-visible, .lindo-settings-check input:focus-visible {
-  outline: 2px solid var(--ink-primary);
-  outline-offset: 3px;
+.lindo-settings-button:enabled:hover { filter: brightness(0.95); }
+.lindo-settings-button:enabled:active { opacity: 0.82; }
+.lindo-settings-button:disabled { opacity: 0.6; cursor: progress; }
+.lindo-settings-button:focus-visible,
+.lindo-settings-check input:focus-visible,
+.lindo-diagnostic-range-chip:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 2px;
 }
 .lindo-diagnostic-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .lindo-diagnostic-actions .lindo-settings-button {
   min-height: 30px;
-  padding: 4px 8px;
-  font-size: 13px;
-  gap: 4px;
-  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  gap: 5px;
+  border-radius: 8px;
 }
 .lindo-diagnostic-range {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 42px;
-  margin-block: 8px 4px;
-  font-size: 14px;
+  flex-direction: column;
+  gap: 8px;
+  margin-block: 4px 4px;
 }
-.lindo-diagnostic-range select {
-  cursor: pointer;
-  padding: 5px 8px;
-  min-width: 114px;
-  font-size: 13px;
-  border: 1px solid var(--hairline);
+.lindo-diagnostic-range-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+.lindo-diagnostic-range-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.lindo-diagnostic-range-chip {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
   background: var(--subtle-surface);
-  color: var(--ink-primary);
-  border-radius: 7px;
+  border: 0.5px solid var(--hairline);
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms, border-color 120ms;
 }
-.lindo-diagnostic-range option { color: var(--ink-primary); background: var(--card-surface); }
+.lindo-diagnostic-range-chip.is-active {
+  background: var(--active-chip-bg);
+  color: var(--active-chip-text);
+  border-color: transparent;
+  font-weight: 600;
+}
+.lindo-diagnostic-range-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 html.lindo-theme-lightweight dialog.lindo-settings-confirm { border-radius: 6px !important; }
 html.lindo-theme-lightweight .lindo-settings-button,
+html.lindo-theme-lightweight .lindo-settings-check,
+html.lindo-theme-lightweight .lindo-diagnostic-range-chip,
 html.lindo-theme-lightweight .lindo-settings-check input { border-radius: 4px !important; }
 
 /* Shared by the editor picker and the settings dialogs opened from a post. */

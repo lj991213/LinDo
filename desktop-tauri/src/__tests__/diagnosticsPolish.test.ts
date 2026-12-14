@@ -20,6 +20,7 @@ import { AppErrorBoundary } from "../components/AppErrorBoundary";
 import {
   buildDiagReport,
   clearDiagEntries,
+  collectClientMemorySummary,
   DESKTOP_APP_VERSION,
   diagLog,
   exportDiagLogToFile,
@@ -27,10 +28,12 @@ import {
   getDiagBreadcrumbs,
   getDiagEntries,
   getEffectiveDesktopAppVersion,
+  observeRuntimePerf,
   recordBreadcrumb,
   redactDiagText,
   resetBreadcrumbsCacheForTest,
   resetRuntimeAppVersionForTest,
+  resetRuntimePerfStatsForTest,
   resolveRuntimeAppVersion,
   sanitizeDiagText,
   setUiSettingsCollector,
@@ -155,10 +158,12 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
         .click();
       await Promise.resolve();
     });
-    const rangeSelect = activeContainer!.querySelector<HTMLSelectElement>('select[aria-label="时间范围"]')!;
+    const rangeGroup = activeContainer!.querySelector('[role="radiogroup"][aria-label="时间范围"]')!;
+    const oneHourBtn = [...rangeGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (btn) => btn.textContent === "近 1 小时"
+    )!;
     act(() => {
-      rangeSelect.value = "1";
-      rangeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      oneHourBtn.click();
     });
     await act(async () => {
       activeContainer!.querySelector<HTMLButtonElement>('[data-testid="crash-export-confirm"]')!.click();
@@ -381,5 +386,40 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
 
     const diagSrc = fs.readFileSync(path.resolve(__dirname, "../lib/diagnostics.ts"), "utf8");
     expect(diagSrc).toContain(`export const DESKTOP_APP_VERSION = "${DESKTOP_APP_VERSION}";`);
+  });
+
+  it("reports active animAvatars/halos DOM counts and longtask jank counters in client telemetry", () => {
+    resetRuntimePerfStatsForTest();
+    const origPO = (globalThis as any).PerformanceObserver;
+    const capturedCbs: Array<(list: { getEntries: () => Array<{ duration: number }> }) => void> = [];
+    class StubPerformanceObserver {
+      static supportedEntryTypes = ["longtask"];
+      constructor(cb: any) {
+        capturedCbs.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    }
+    (globalThis as any).PerformanceObserver = StubPerformanceObserver;
+    const animImg = document.createElement("img");
+    animImg.className = "lindo-avatar-anim";
+    const haloSpan = document.createElement("span");
+    haloSpan.className = "lindo-avatar-halo";
+    document.body.appendChild(animImg);
+    document.body.appendChild(haloSpan);
+    try {
+      const stop = observeRuntimePerf();
+      expect(capturedCbs).toHaveLength(1);
+      capturedCbs[0]({ getEntries: () => [{ duration: 75 }, { duration: 140 }, { duration: 12 }] });
+      const summary = collectClientMemorySummary();
+      expect(summary).toContain("animAvatars=1,halos=1");
+      expect(summary).toContain("longTasks=2(max=140ms,total=215ms)");
+      stop();
+    } finally {
+      animImg.remove();
+      haloSpan.remove();
+      resetRuntimePerfStatsForTest();
+      (globalThis as any).PerformanceObserver = origPO;
+    }
   });
 });

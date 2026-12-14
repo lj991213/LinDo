@@ -477,10 +477,13 @@ internal object MacBrowserTransport {
         }.getOrNull()
     }
     /** Keep uploads on the same browser session as reads and writes; never replay a timed-out POST. */
-    private suspend fun upload(name: String, mime: String, bytes: ByteArray): Pair<Int, String>? = withContext(Dispatchers.IO) {
+    private suspend fun upload(name: String, mime: String, bytes: ByteArray): Pair<Int, String>? {
+        val uploadType = kotlin.coroutines.coroutineContext[ActiveUploadTypeContext]
+            ?.uploadType?.takeIf { it.isNotBlank() } ?: "composer"
+        return withContext(Dispatchers.IO) {
         val web = readySession()
         val config = buildJsonObject {
-            put("name", name); put("mime", mime)
+            put("name", name); put("mime", mime); put("uploadType", uploadType)
             put("data", java.util.Base64.getEncoder().encodeToString(bytes))
         }
         try {
@@ -493,7 +496,7 @@ internal object MacBrowserTransport {
                 if(!token)return {status:422,body:'{"errors":["请先完成登录"]}'};
                 const decoded=atob(c.data), data=new Uint8Array(decoded.length);
                 for(let i=0;i<decoded.length;i++)data[i]=decoded.charCodeAt(i);
-                const form=new FormData();form.append('type','composer');form.append('synchronous','true');
+                const form=new FormData();form.append('upload_type',c.uploadType);form.append('type',c.uploadType);form.append('synchronous','true');
                 form.append('files[]',new Blob([data],{type:c.mime}),c.name);
                 const r=await fetch('/uploads.json',{method:'POST',credentials:'include',headers:{'X-CSRF-Token':token,'X-Requested-With':'XMLHttpRequest'},body:form,signal:AbortSignal.timeout(90000)});
                 return {status:r.status,body:await r.text(),challenge:r.headers.get('cf-mitigated'),retryAfter:r.headers.get('Retry-After')};
@@ -506,5 +509,6 @@ internal object MacBrowserTransport {
             }
             status to responseBody
         } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+    }
     }
 }

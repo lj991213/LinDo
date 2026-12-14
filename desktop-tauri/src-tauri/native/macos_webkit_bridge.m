@@ -45,6 +45,23 @@ __attribute__((visibility("default"))) int lindo_macos_process_memory(
     return (kr == KERN_SUCCESS) ? 0 : -1;
 }
 
+__attribute__((visibility("default"))) int lindo_macos_process_cpu_ms(
+    uint64_t *user_ms,
+    uint64_t *sys_ms
+) {
+    if (user_ms) *user_ms = 0;
+    if (sys_ms) *sys_ms = 0;
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return -1;
+    if (user_ms) {
+        *user_ms = (uint64_t)ru.ru_utime.tv_sec * 1000ULL + (uint64_t)(ru.ru_utime.tv_usec / 1000);
+    }
+    if (sys_ms) {
+        *sys_ms = (uint64_t)ru.ru_stime.tv_sec * 1000ULL + (uint64_t)(ru.ru_stime.tv_usec / 1000);
+    }
+    return 0;
+}
+
 extern int lindo_ech_verify_leaf_der(const uint8_t *der_ptr, size_t der_len, const char *host_utf8);
 
 static uint16_t gWebKitEchProxyPort;
@@ -169,6 +186,66 @@ __attribute__((visibility("default"))) void lindo_macos_protect_main_webview(voi
 static BOOL lindoIsProtectedNavigation(NSURL *url) {
     return [url.scheme.lowercaseString isEqualToString:@"https"] ||
         [url.absoluteString isEqualToString:@"about:blank"];
+}
+
+// Subframes (such as Cloudflare Turnstile verification iframes) legitimately use
+// about:srcdoc, about:blank, blob:https://, blob:null/ (opaque-origin sandboxed
+// iframes created under an HTTPS parent), data:, and javascript: URLs while
+// WKContentRuleList still blocks cleartext http:// resources. Block http://,
+// blob:http://, file://, etc.
+static BOOL lindoIsProtectedSubframeNavigation(NSURL *url) {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    NSString *abs = url.absoluteString.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"https"]) return YES;
+    if ([abs isEqualToString:@"about:blank"] ||
+        [abs hasPrefix:@"about:blank#"] ||
+        [abs hasPrefix:@"about:blank?"] ||
+        [abs isEqualToString:@"about:srcdoc"] ||
+        [abs hasPrefix:@"about:srcdoc#"] ||
+        [abs hasPrefix:@"about:srcdoc?"]) return YES;
+    if ([scheme isEqualToString:@"blob"]) {
+        return [abs hasPrefix:@"blob:https://"] || [abs hasPrefix:@"blob:null/"];
+    }
+    if ([scheme isEqualToString:@"data"] || [scheme isEqualToString:@"javascript"]) return YES;
+    return NO;
+}
+
+__attribute__((visibility("default"))) int lindo_macos_test_subframe_navigation_policy(void) {
+    @autoreleasepool {
+        // Turnstile & secure iframe URLs must be allowed in subframes
+        NSArray<NSString *> *allowSub = @[
+            @"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/1/0x4/auto/fbE/new/normal?lang=auto",
+            @"about:blank",
+            @"about:blank#turnstile",
+            @"about:srcdoc",
+            @"blob:https://challenges.cloudflare.com/12345678-1234-1234-1234-1234567890ab",
+            @"blob:null/12345678-1234-1234-1234-1234567890ab",
+            @"data:text/html;charset=utf-8,<html></html>",
+            @"javascript:false",
+        ];
+        for (NSString *s in allowSub) {
+            if (!lindoIsProtectedSubframeNavigation([NSURL URLWithString:s])) return 1;
+        }
+        // Cleartext HTTP & local/external schemes must remain blocked even in subframes
+        NSArray<NSString *> *blockSub = @[
+            @"http://linux.do/",
+            @"blob:http://evil.example/uuid",
+            @"file:///etc/passwd",
+            @"ftp://example.com/file",
+            @"customscheme://launch",
+        ];
+        for (NSString *s in blockSub) {
+            if (lindoIsProtectedSubframeNavigation([NSURL URLWithString:s])) return 2;
+        }
+        // Main-frame policy stays strictly https: or about:blank
+        if (!lindoIsProtectedNavigation([NSURL URLWithString:@"https://linux.do/"])) return 3;
+        if (!lindoIsProtectedNavigation([NSURL URLWithString:@"about:blank"])) return 4;
+        if (lindoIsProtectedNavigation([NSURL URLWithString:@"about:srcdoc"])) return 5;
+        if (lindoIsProtectedNavigation([NSURL URLWithString:@"blob:https://linux.do/abc"])) return 6;
+        if (lindoIsProtectedNavigation([NSURL URLWithString:@"http://linux.do/"])) return 7;
+        return 0;
+    }
 }
 
 static void lindoCancelProtectedRequest(WKWebView *view) {
@@ -1485,7 +1562,7 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decision {
     if (action.targetFrame && !action.targetFrame.isMainFrame) {
-        decision(lindoIsProtectedNavigation(action.request.URL) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        decision(lindoIsProtectedSubframeNavigation(action.request.URL) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
         return;
     }
     NSURL *url = action.request.URL;
@@ -2003,6 +2080,10 @@ static void lindoNotifyBridgeRequestCompleted(long long request) {
     }
 }
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decision {
+    if (action.targetFrame && !action.targetFrame.isMainFrame) {
+        decision(lindoIsProtectedSubframeNavigation(action.request.URL) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        return;
+    }
     NSURL *url = action.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     if ([scheme isEqualToString:@"discourse"] || [scheme isEqualToString:@"lindo"]) {
@@ -2395,15 +2476,13 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                     }
                     dispatch_group_notify(delGroup, dispatch_get_main_queue(), ^{
                         purgeSharedStorageAuthCookies(NO);
-                        if (deletedAny) {
-                            // Read-back barrier so WebKit Networking XPC flushes cookie store updates before caller dispatches fetch()
-                            [store getAllCookies:^(NSArray<NSHTTPCookie *> *after) {
-                                (void)after;
-                                sendReply(callback, request, @{}, nil);
-                            }];
-                        } else {
+                        (void)deletedAny;
+                        // ALWAYS run a read-back barrier after setCookies so WebKit Networking XPC flushes
+                        // newly inserted `_t` / `_forum_session` cookies before any navigation or fetch() starts.
+                        [store getAllCookies:^(NSArray<NSHTTPCookie *> *after) {
+                            (void)after;
                             sendReply(callback, request, @{}, nil);
-                        }
+                        }];
                     });
                 }];
             });
@@ -2803,6 +2882,40 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             }, nil);
         } else {
             sendReply(callback, request, nil, @"Unknown native bridge command");
+        }
+    });
+}
+
+typedef void (*LindoSavePanelCallback)(void *ctx, const char *path);
+
+__attribute__((visibility("default"))) void lindo_macos_pick_save_path(
+    const char *suggested_name,
+    const char *initial_dir,
+    LindoSavePanelCallback callback,
+    void *ctx
+) {
+    if (!callback) return;
+    NSString *name = suggested_name ? [NSString stringWithUTF8String:suggested_name] : @"download";
+    NSString *dir = initial_dir ? [NSString stringWithUTF8String:initial_dir] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.canCreateDirectories = YES;
+        panel.nameFieldStringValue = name.length ? name : @"download";
+        if (dir.length) {
+            panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+        }
+        void (^finish)(NSModalResponse) = ^(NSModalResponse result) {
+            if (result == NSModalResponseOK && panel.URL.isFileURL && panel.URL.path.length) {
+                callback(ctx, panel.URL.path.UTF8String);
+            } else {
+                callback(ctx, NULL);
+            }
+        };
+        NSWindow *parent = NSApp.keyWindow ?: NSApp.mainWindow;
+        if (parent && parent.isVisible) {
+            [panel beginSheetModalForWindow:parent completionHandler:finish];
+        } else {
+            [panel beginWithCompletionHandler:finish];
         }
     });
 }

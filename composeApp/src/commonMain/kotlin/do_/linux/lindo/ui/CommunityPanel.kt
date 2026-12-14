@@ -87,13 +87,28 @@ internal class CommunityPanelState(val owner: String) {
     var retryList by mutableStateOf<(suspend () -> Unit)?>(null)
     var search by mutableStateOf("")
     var filter by mutableStateOf("全部")
+    private var lastSnapshot: DirectChatSnapshot? = null
+    private var lastSnapshotAtMs: Long = 0L
+    fun cachedFreshSnapshot(
+        maxAgeMs: Long = 120_000L,
+        nowMs: Long = System.currentTimeMillis()
+    ): DirectChatSnapshot? {
+        val snap = lastSnapshot ?: return null
+        if (listFailed || page == CommunityPage.CHAT) return null
+        val age = nowMs - lastSnapshotAtMs
+        return if (age in 0 until maxAgeMs) snap else null
+    }
     suspend fun readChannels(userId: Int): DirectChatSnapshot? {
         if (lookingUp) return null
         lookingUp = true
         try {
             val result = LinuxDoRepository.fetchDirectChatSnapshot(userId, owner)
             listFailed = result == null
-            if (result != null) channels = result.channels
+            if (result != null) {
+                channels = result.channels
+                lastSnapshot = result
+                lastSnapshotAtMs = System.currentTimeMillis()
+            }
             return result
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled

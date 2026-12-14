@@ -240,7 +240,9 @@ class CloudflareAlignmentRegressionTest {
     @Test
     fun smartDohPreservesReachableSoftRouterFakeIpAndHealsUnreachableStaleFakeIp() {
         SmartDohDns.clearCache()
+        val prevProxyForHost = SmartDohDns.proxyForHost
         SmartDohDns.vpnOrProxyDetector = { false }
+        SmartDohDns.proxyForHost = { false }
         val observed = mutableListOf<Pair<String, String>>()
         val fakeAddr = InetAddress.getByName("198.18.9.172")
         val cleanAddr = InetAddress.getByName("104.21.32.10")
@@ -268,11 +270,20 @@ class CloudflareAlignmentRegressionTest {
             val healed = SmartDohDns.lookup("cdn.ldstatic.com")
             assertEquals(listOf(cleanAddr), healed)
             assertEquals(1, observed.size, "Unreachable stale Fake-IP must not trigger Fake-IP observation")
+
+            // 4. Configured system HTTP proxy for host bypasses DoH/Fake-IP filtering cleanly and restores host-proxy delegation
+            SmartDohDns.clearCache()
+            SmartDohDns.proxyForHost = { host -> host == "cdn.ldstatic.com" }
+            SmartDohDns.systemLookupOverride = { listOf(fakeAddr) }
+            val proxied = SmartDohDns.lookup("cdn.ldstatic.com")
+            assertEquals(listOf(fakeAddr), proxied)
+            assertEquals(1, observed.size, "Configured HTTP proxy path must delegate directly without firing Fake-IP heuristic")
         } finally {
             SmartDohDns.fakeIpReachabilityProber = null
             SmartDohDns.systemLookupOverride = null
             SmartDohDns.onFakeIpObserved = null
             SmartDohDns.vpnOrProxyDetector = null
+            SmartDohDns.proxyForHost = prevProxyForHost
             SmartDohDns.clearCache()
         }
     }

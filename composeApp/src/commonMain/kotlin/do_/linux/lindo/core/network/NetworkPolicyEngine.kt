@@ -482,9 +482,19 @@ class AdaptiveTokenBucket(
     fun total429s(): Int = total429Count
 
     @Synchronized
+    private fun effectiveBurst(): Double {
+        if (total429Count == 0 || rate >= initialRate) return maxBurst
+        val scaled = maxBurst * (rate / initialRate.coerceAtLeast(0.1))
+        return max(2.0, min(maxBurst, scaled))
+    }
+
+    @Synchronized
+    fun currentMaxBurst(): Double = effectiveBurst()
+
+    @Synchronized
     fun reserveDelayMs(nowMs: Long = System.currentTimeMillis(), cost: Double = 1.0): Long {
         val elapsedSec = ((nowMs - lastRefillMs).coerceAtLeast(0L)) / 1000.0
-        tokens = min(maxBurst, tokens + elapsedSec * rate)
+        tokens = min(effectiveBurst(), tokens + elapsedSec * rate)
         lastRefillMs = nowMs
         tokens -= cost
         return if (tokens >= 0.0) {
@@ -753,6 +763,12 @@ class ActiveCallDeadlineContext(
     val manualRetryKey: String? = null
 ) : AbstractCoroutineContextElement(ActiveCallDeadlineContext) {
     companion object Key : CoroutineContext.Key<ActiveCallDeadlineContext>
+}
+
+class ActiveUploadTypeContext(
+    val uploadType: String
+) : AbstractCoroutineContextElement(ActiveUploadTypeContext) {
+    companion object Key : CoroutineContext.Key<ActiveUploadTypeContext>
 }
 
 /**
@@ -1444,7 +1460,7 @@ object NetworkPolicyEngine {
     val verifyCoordinator = VerifyCoordinator()
     val cf429Classifier = Cf429AdaptiveClassifier()
     val slidingWindowPacer = SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
-    val apiTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.8, maxRate = 2.0, maxBurst = 6.0)
+    val apiTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.5, maxRate = 2.0, maxBurst = 6.0)
     val mediaTokenBucket = AdaptiveTokenBucket(initialRate = 5.0, minRate = 1.2, maxRate = 6.5, maxBurst = 6.0)
     val priorityGate = PriorityGate(maxInflight = 3, maxLowInflight = 1)
     val timeoutBlackholeDetector = TimeoutBlackholeDetector()
@@ -1620,12 +1636,23 @@ object NetworkPolicyEngine {
         }
     }
 
+    @Volatile
+    private var foregroundWriteChallengePending: Boolean = false
+
+    fun noteForegroundWriteChallenge() {
+        foregroundWriteChallengePending = true
+    }
+
+    fun hasUnresolvedForegroundWriteChallenge(): Boolean = foregroundWriteChallengePending
+
     fun clearVerifyAttentionAndSnooze() {
         val hadAttentionOrSnooze = verifyAttentionNeeded ||
             synchronized(snoozeLock) { userDismissedUntilMs > 0L } ||
-            pendingInteractiveVerifyFromBackground
+            pendingInteractiveVerifyFromBackground ||
+            foregroundWriteChallengePending
         clearUserDismissedVerify()
         pendingInteractiveVerifyFromBackground = false
+        foregroundWriteChallengePending = false
         updateVerifyAttentionNeeded(false)
         if (!verifyCoordinator.isActive()) {
             if (hadAttentionOrSnooze) {

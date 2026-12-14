@@ -184,7 +184,7 @@ describe("Pending review lifecycle, approval notifications, and tag query parity
     expect(requestedUrls[1]).not.toContain("selected_tag_ids%5B%5D=");
   });
 
-  it("keeps challenged attachments in the composer for explicit retry after verification", async () => {
+  it("auto-resumes challenged attachments once after verification completes without auto-publishing or looping", async () => {
     let attempts = 0;
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd !== "site_upload") return jsonResponse({});
@@ -209,9 +209,8 @@ describe("Pending review lifecycle, approval notifications, and tag query parity
     await act(async () => { button("去验证")!.click(); });
     expect(onVerify).toHaveBeenCalledOnce();
     expect(button("继续上传")).toBeUndefined();
+    // Completing verification advances lastVerifiedAtMs -> automatically resumes the paused upload ONCE.
     await act(async () => { root!.render(render(100)); });
-    expect(attempts).toBe(1);
-    await act(async () => { button("继续上传")!.click(); });
     expect(attempts).toBe(2);
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "site_upload").map(([,args]) => args.dataBase64)).toEqual(["AQID", "AQID"]);
     expect(el.querySelector("textarea")?.value).toContain("upload://fixture.png");
@@ -219,7 +218,35 @@ describe("Pending review lifecycle, approval notifications, and tag query parity
     expect(published).not.toHaveBeenCalled();
   });
 
-  it.each(["a.png", "b.png"])("pauses the upload batch at %s and retains pending files on close", async (blockedFile) => {
+  it("stops cleanly without looping when auto-resumed upload hits a second challenge", async () => {
+    let attempts = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd !== "site_upload") return jsonResponse({});
+      attempts += 1;
+      return { ...jsonResponse({}, 403), isChallenge: true };
+    });
+    const render = (verifiedAt: number | null) => React.createElement(ComposerModal, {
+      request: {action: "REPLY", topicId: 12}, categories: [], onTopicEdited: vi.fn(), onPublished: vi.fn(),
+      onClose: vi.fn(), onTriggerVerify: vi.fn(), lastVerifiedAtMs: verifiedAt,
+    });
+    const el = mount(render(null));
+    const button = (text: string) => Array.from(el.querySelectorAll("button")).find(b => b.textContent === text);
+    const input = el.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File(["test"], "loop.png", {type: "image/png"});
+    Object.defineProperty(file, "arrayBuffer", {value: async () => new Uint8Array([9, 8]).buffer});
+    Object.defineProperty(input, "files", {value: [file]});
+    await act(async () => { input.dispatchEvent(new Event("change", {bubbles:true})); });
+    expect(attempts).toBe(1);
+    // First verification passes -> auto-resumes once, hits 2nd challenge, then stops and asks to verify again
+    await act(async () => { root!.render(render(100)); });
+    expect(attempts).toBe(2);
+    expect(button("去验证")).toBeDefined();
+    // Re-rendering with same lastVerifiedAtMs must not loop
+    await act(async () => { root!.render(render(100)); });
+    expect(attempts).toBe(2);
+  });
+
+  it.each(["a.png", "b.png"])("pauses the upload batch at %s, retains pending files on close, and auto-resumes once after verification", async (blockedFile) => {
     const sent: string[] = [];
     let verified = false;
     const onClose = vi.fn();
@@ -260,11 +287,6 @@ describe("Pending review lifecycle, approval notifications, and tag query parity
     expect(el.textContent).toContain(pendingLabel);
     verified = true;
     await act(async () => { root!.render(render()); });
-    await act(async () => {
-      const resume = button("继续上传");
-      resume.click();
-      resume.click();
-    });
     expect(sent).toEqual([...names.slice(0, blockedIndex + 1), ...names.slice(blockedIndex)]);
     expect(el.textContent).not.toContain("个附件待上传");
   });
