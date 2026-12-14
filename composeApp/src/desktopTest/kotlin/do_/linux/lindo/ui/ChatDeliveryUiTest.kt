@@ -1,12 +1,16 @@
 package do_.linux.lindo.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.dp
 import coil3.compose.LocalAsyncImagePreviewHandler
 import do_.linux.lindo.Issue9SafetyTest
 import do_.linux.lindo.core.network.*
@@ -360,6 +364,136 @@ class ChatDeliveryUiTest {
                 fixture.reset()
             }
         }
+
+    private fun withScrollableChat(
+        block: ComposeUiTest.(CommunityPanelState, (Int) -> Unit, List<String>) -> Unit
+    ) = runImageComposeUiTest(width = 390, height = 728) {
+        val fixture = Issue9SafetyTest()
+        val auth = UserApiKeyAuthManager
+        val state = CommunityPanelState("alice")
+        var keyboard by mutableIntStateOf(0)
+        val sent = CopyOnWriteArrayList<String>()
+        val history = (11..40).joinToString(",") { id ->
+            val quote = if (id == 40) ""","in_reply_to":{"id":15,"excerpt":"定位第十五条"}""" else ""
+            """{"id":$id,"message":"历史消息$id","user":{"username":"bob"},"created_at":"2026-02-01T01:00:00Z"$quote}"""
+        }
+        fixture.setup()
+        try {
+            auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+            auth.webViewHttpExecutor = { url, method, form, _ ->
+                when (method) {
+                    "GET" -> {
+                        val page = if ("target_message_id=11" in url) first else history
+                        200 to """{"messages":[$page]}"""
+                    }
+                    "POST" -> {
+                        sent.add(checkNotNull(form?.get("message")))
+                        200 to """{"success":"OK","message_id":${40 + sent.size}}"""
+                    }
+                    else -> error("Unexpected method: $method")
+                }
+            }
+            state.open("https://linux.do/chat/c/-/7")
+            val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+            setContent {
+                CompositionLocalProvider(
+                    LocalPalette provides palette, LocalLinDoAnimations provides false,
+                    LocalInspectionMode provides true, LocalAsyncImagePreviewHandler provides fixturePortraits
+                ) {
+                    MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                        // Apply the same bottom constraint as the full-screen page's animated IME inset.
+                        Box(Modifier.padding(bottom = keyboard.dp)) { CommunityPanel(state) {} }
+                    }
+                }
+            }
+            waitUntil(timeoutMillis = 6_000) { onAllNodesWithText("历史消息40").fetchSemanticsNodes().isNotEmpty() }
+            block(state, { height -> runOnIdle { keyboard = height } }, sent)
+        } finally {
+            fixture.reset()
+        }
+    }
+
+    @Test
+    fun sentMessageStaysAboveComposerAsKeyboardResizes() = withScrollableChat { state, resize, sent ->
+        val input = onNodeWithContentDescription("输入消息")
+        fun send(text: String) {
+            input.performTextInput(text)
+            onNodeWithContentDescription("发送").performClick()
+            waitUntil(timeoutMillis = 6_000) { state.drafts[7] == null }
+            waitForIdle()
+        }
+        fun checkBottom(text: String) {
+            onNodeWithText("回到最新").assertDoesNotExist()
+            onNodeWithText("有新消息").assertDoesNotExist()
+            val bubble = onNodeWithText(text).assertIsDisplayed().fetchSemanticsNode()
+            val bottom = bubble.positionInRoot.y + bubble.size.height
+            val viewport = onNode(hasScrollToIndexAction()).fetchSemanticsNode().boundsInRoot
+            assertTrue(bottom > viewport.top && bottom <= viewport.bottom, "bubble bottom=$bottom, list=$viewport")
+            assertTrue(viewport.bottom <= input.fetchSemanticsNode().boundsInRoot.top)
+        }
+        send("第一条")
+        checkBottom("第一条")
+        val separator = onNodeWithText("今天").fetchSemanticsNode().boundsInRoot
+        assertTrue(separator.bottom < onNodeWithText("第一条").fetchSemanticsNode().boundsInRoot.top)
+        for (height in listOf(96, 224, 320)) {
+            resize(height)
+            waitForIdle()
+            if (height == 96) savePreview("chat-keyboard")
+            checkBottom("第一条")
+        }
+        val long = (1..20).joinToString("\n") { "第${it}行" }
+        send(long)
+        checkBottom(long)
+        savePreview("chat-long-message")
+        onNode(hasScrollToIndexAction()).performScrollToKey(20L)
+        onNodeWithText("回到最新").assertIsDisplayed()
+        send("连续发送")
+        checkBottom("连续发送")
+        assertEquals(listOf("第一条", long, "连续发送"), sent.toList())
+    }
+
+    @Test
+    fun directoryKeepsPositionAcrossRoomAndResetsForNewFilter() = withScrollableChat { state, _, _ ->
+        runOnIdle {
+            state.channels = (1..40).map { ChatChannel(it, "会话第${it}条", direct = true, unread = 0, preview = "最近消息") }
+            state.back()
+        }
+        onNode(hasScrollToIndexAction()).performScrollToKey(23)
+        val row = onNodeWithText("会话第26条")
+        val before = row.fetchSemanticsNode().positionInRoot.y
+        savePreview("directory-before")
+        row.performClick()
+        waitUntil(timeoutMillis = 6_000) { onAllNodesWithText("历史消息40").fetchSemanticsNodes().isNotEmpty() }
+        savePreview("directory-detail")
+        runOnIdle { state.back() }
+        savePreview("directory-after")
+        val after = row.assertIsDisplayed().fetchSemanticsNode().positionInRoot.y
+        if (System.getenv("LINDO_PREVIEW_DIR") != null) println("return-position directory $before $after")
+        assertEquals(before, after)
+        onNodeWithText("私聊").performClick()
+        onNodeWithText("会话第1条").assertIsDisplayed()
+    }
+
+    @Test
+    fun readingHistoryPreservesPositionUntilExplicitJump() = withScrollableChat { state, resize, _ ->
+        resize(300)
+        onNodeWithText("定位第十五条").performClick()
+        onNodeWithText("历史消息15").assertIsDisplayed()
+        onNodeWithText("回到最新").performClick()
+        onNodeWithText("历史消息40").assertIsDisplayed()
+        onNode(hasScrollToIndexAction()).performScrollToKey("older")
+        val anchor = onNodeWithText("历史消息12")
+        savePreview("hist-before")
+        val before = anchor.fetchSemanticsNode().positionInRoot.y
+        onNodeWithText("查看更早的消息").performClick()
+        waitUntil(timeoutMillis = 6_000) { onAllNodesWithText("起始消息").fetchSemanticsNodes().isNotEmpty() }
+        savePreview("hist-after")
+        assertEquals(before, anchor.fetchSemanticsNode().positionInRoot.y)
+        runOnIdle { state.receive(7, 90, ChatMessage(41, "bob", "对方的新消息", "2026-01-01T01:00:00Z")) }
+        onNodeWithText("有新消息").assertIsDisplayed()
+        assertEquals(before, anchor.fetchSemanticsNode().positionInRoot.y)
+        onNodeWithText("对方的新消息").assertDoesNotExist()
+    }
 
     @Test
     fun outOfWindowArrivalShowsRefreshPromptAndPausesAutoRead() =

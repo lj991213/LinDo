@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getVersion as getTauriAppVersion } from "@tauri-apps/api/app";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.62-beta.9";
+export const DESKTOP_APP_VERSION = "1.1.62";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";

@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,7 +72,8 @@ internal fun PinnedTopicsSheet(
     macTitleBarInset: Dp = 0.dp,
     splitFraction: Float = 0.40f,
     isReaderPaneCollapsed: Boolean = false,
-    knownTopics: List<TopicSummary> = emptyList()
+    knownTopics: List<TopicSummary> = emptyList(),
+    listState: LazyListState = rememberLazyListState()
 ) {
     val palette = LocalPalette.current
     LaunchedEffect(Unit) {
@@ -290,6 +293,7 @@ internal fun PinnedTopicsSheet(
                     }
                 } else {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),

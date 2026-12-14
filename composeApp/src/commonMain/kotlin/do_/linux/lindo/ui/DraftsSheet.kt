@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -58,11 +60,16 @@ internal fun mergeCloudAndLocalDraftLists(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun UserDraftsSheet(onDismiss: () -> Unit, onOpen: (CloudDraftItem) -> Unit, accountUsername: String? = null) {
+internal fun UserDraftsSheet(
+    onDismiss: () -> Unit, onOpen: (CloudDraftItem) -> Unit, accountUsername: String? = null,
+    listState: LazyListState = rememberLazyListState()
+) {
     val palette = LocalPalette.current
     val scope = rememberCoroutineScope()
     val owner = accountUsername ?: UserApiKeyAuthManager.currentUser?.username.orEmpty()
     var drafts by remember(owner) { mutableStateOf(LocalComposerDrafts.all(owner).filter { it.hasContent }.map { it.toCloudItem() }) }
+    // A short local-only list would clamp a returning cloud draft's position before sync.
+    val resuming = remember(listState) { !listState.isAtStart() }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
@@ -126,8 +133,8 @@ internal fun UserDraftsSheet(onDismiss: () -> Unit, onOpen: (CloudDraftItem) -> 
         )
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
             error?.let { LinDoLoadFailure(it, { reload++ }) }
-            if (loading && drafts.isEmpty()) Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { LinDoLoadingIndicator(label = LinDoComposerCopy.LOADING_DRAFTS.text) }
-            else LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(vertical = 8.dp)) {
+            if (loading && (resuming || drafts.isEmpty())) Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { LinDoLoadingIndicator(label = LinDoComposerCopy.LOADING_DRAFTS.text) }
+            else LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, contentPadding = PaddingValues(vertical = 8.dp)) {
                 if (drafts.isEmpty() && error == null) item { LinDoEmptyState(LinDoComposerCopy.EMPTY_DRAFTS.text) }
                 items(drafts, key = { it.draftKey }) { draft ->
                     val kindLabel = resolveDraftKindLabel(draft)

@@ -146,14 +146,17 @@ class CommunityCustomizationTest {
             val saved = requireNotNull(tabs.view(1))
             assertTrue(saved.firstIndex > 2 && saved.offset > 0)
             val savedFloor = tabs.floor(1)
+            savePreview("reader-before")
             edt { active.value = 1 }
             waitForIdle()
             assertEquals(0, tabs.view(2)?.firstIndex)
+            savePreview("reader-detail")
             edt {
                 resume.value = saved
                 active.value = 0
             }
             waitForIdle()
+            savePreview("reader-after")
             assertEquals(saved.firstIndex, tabs.view(1)?.firstIndex)
             assertEquals(saved.offset, tabs.view(1)?.offset)
             assertEquals(savedFloor, tabs.floor(1))

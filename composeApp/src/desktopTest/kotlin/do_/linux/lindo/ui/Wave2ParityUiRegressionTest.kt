@@ -187,6 +187,7 @@ class Wave2ParityUiRegressionTest {
             }
 
             var showSearch by mutableStateOf(false)
+            val discover = DiscoverList()
             val inspectedUsers = CopyOnWriteArrayList<String>()
             val selectedTags = CopyOnWriteArrayList<String>()
 
@@ -194,6 +195,7 @@ class Wave2ParityUiRegressionTest {
                 TestTheme {
                     if (!showSearch) {
                         CommunityDiscoverScreen(
+                            browse = discover,
                             hotTopics = initialHot,
                             isAuthorized = true,
                             onSelectCategory = {},
@@ -241,6 +243,10 @@ class Wave2ParityUiRegressionTest {
             }
             assertEquals(listOf("alice_dev"), inspectedUsers.toList())
             assertEquals(listOf("kotlin-multiplatform"), selectedTags.toList())
+
+            showSearch = false
+            waitForText("本周最热架构实践")
+            edt { onNodeWithText("本周最热架构实践").assertIsDisplayed() }
         }
 
     @Test
@@ -279,6 +285,9 @@ class Wave2ParityUiRegressionTest {
         waitForText("移动搜索结果 1")
         edt {
             onNode(hasScrollToNodeAction()).performScrollToNode(hasText("移动搜索结果 16"))
+        }
+        savePreview("search-before")
+        edt {
             onNodeWithText("移动搜索结果 16").performClick()
         }
         waitUntil(timeoutMillis = 5000) { saved != null }
@@ -289,6 +298,7 @@ class Wave2ParityUiRegressionTest {
         val beforeReopen = calls
         open = true
         waitForText("移动搜索结果 16")
+        savePreview("search-after")
         val read = androidx.compose.ui.test.SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "已浏览")
         edt {
             onNode(hasText("移动搜索结果 16") and read).assertIsDisplayed()

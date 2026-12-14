@@ -91,6 +91,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -2244,11 +2245,9 @@ internal fun LinDoApp(
     var mobileDetailReturnSheet by remember { mutableStateOf<MobileDetailReturnSheet?>(null) }
     var messagesSubTab by remember { mutableStateOf(MessagesSubTab.NOTIFICATIONS) }
     var messagesCategoryFilter by remember { mutableStateOf(NotificationCategoryFilter.ALL) }
-    val messagesNotifListState = rememberLazyListState()
     var messagesExternalRefreshNonce by remember { mutableIntStateOf(0) }
     var isLoadingMessagesScreen by remember { mutableStateOf(false) }
     var messagesScreenFailed by remember { mutableStateOf(false) }
-    val messagesPmListState = rememberLazyListState()
     val readerComposerExitInterceptor = remember { ComposerExitInterceptor() }
 
     // 全局官方功能抽屉状态
@@ -2347,6 +2346,11 @@ internal fun LinDoApp(
         activeTopicSummary?.let { openTabs?.open(it) }
     }
     val feedListState = rememberLazyListState()
+    val listSession = UserApiKeyAuthManager.sessionGeneration
+    val messageLists = remember(listSession, searchOwner) { MessageLists(community.owner) }
+    val discoverList = remember(listSession, searchOwner) { DiscoverList() }
+    val profileList = remember(listSession, searchOwner) { LazyListState() }
+    val homePinnedExpanded = remember(listSession, searchOwner) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val rootKeyboardController = LocalSoftwareKeyboardController.current
     val rootFocusManager = LocalFocusManager.current
@@ -2786,7 +2790,7 @@ internal fun LinDoApp(
             applyConfirmedFloorToSummary(item, confirmed)
         }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(discoverList) {
         val prevFloorListener = LinuxDoRepository.onTopicReadFloorConfirmed
         LinuxDoRepository.onTopicReadFloorConfirmed = { topicId, confirmedFloor ->
             prevFloorListener?.invoke(topicId, confirmedFloor)
@@ -2797,6 +2801,9 @@ internal fun LinDoApp(
                     if (it.id == topicId) applyConfirmedFloorToSummary(it, updatedFloor) else it
                 }
                 discoverHotTopics = discoverHotTopics.map {
+                    if (it.id == topicId) applyConfirmedFloorToSummary(it, updatedFloor) else it
+                }
+                discoverList.weekly.value = discoverList.weekly.value.map {
                     if (it.id == topicId) applyConfirmedFloorToSummary(it, updatedFloor) else it
                 }
                 pendingFeedSnapshot = pendingFeedSnapshot.mapTopics {
@@ -3941,12 +3948,14 @@ internal fun LinDoApp(
 
     fun refreshDiscoverHotTopics() {
         if (isLoadingDiscoverHot) return
+        val period = discoverList.hotPeriod.value
         scope.launch {
             isLoadingDiscoverHot = true
             try {
-                val hot = LinuxDoRepository.fetchDiscoverHotTopics(limit = 10)
-                if (hot.isNotEmpty()) {
-                    discoverHotTopics = normalizeReadTopics(hot)
+                val hot = LinuxDoRepository.fetchDiscoverHotTopics(limit = 10, period = period)
+                if (hot.isNotEmpty() && listSession == UserApiKeyAuthManager.sessionGeneration) {
+                    if (period == "weekly") discoverList.weekly.value = normalizeReadTopics(hot)
+                    else discoverHotTopics = normalizeReadTopics(hot)
                 }
             } finally {
                 isLoadingDiscoverHot = false
@@ -5142,6 +5151,7 @@ internal fun LinDoApp(
                     when (tab) {
                         MainTab.DISCOVER -> {
                             CommunityDiscoverScreen(
+                                browse = discoverList,
                                 hotTopics = discoverHotTopics.ifEmpty { topics.filterNot { it.pinned }.take(5) },
                                 isLoadingHot = isLoadingDiscoverHot,
                                 isAuthorized = isAuthorized,
@@ -5156,7 +5166,7 @@ internal fun LinDoApp(
                                 onOpenWebUrl = { openSmartUrl(it) }
                             )
                         }
-                        MainTab.MESSAGES -> {
+                        MainTab.MESSAGES -> key(messageLists) {
                             CommunityMessagesScreen(
                                 chatUnread = chatUnread,
                                 isAuthorized = isAuthorized,
@@ -5166,8 +5176,7 @@ internal fun LinDoApp(
                                 onSelectSubTab = { messagesSubTab = it },
                                 selectedCategoryFilter = messagesCategoryFilter,
                                 onSelectCategoryFilter = { messagesCategoryFilter = it },
-                                notifListState = messagesNotifListState,
-                                pmListState = messagesPmListState,
+                                lists = messageLists,
                                 externalRefreshNonce = messagesExternalRefreshNonce,
                                 onRefreshStateChanged = { loading, failed ->
                                     isLoadingMessagesScreen = loading
@@ -5212,6 +5221,7 @@ internal fun LinDoApp(
                         }
                         MainTab.PROFILE -> {
                             CommunityProfileScreen(
+                                listState = profileList,
                                 isDarkTheme = isDarkTheme,
                                 wideSplitEnabled = wideSplitEnabled,
                                 showWideLayoutOption = isAndroidRuntime && windowSupportsWide,
@@ -5590,6 +5600,7 @@ internal fun LinDoApp(
                                                             openTopicsBar = if (isWideLayout) null else topicBar,
                                                             topics = displayedTopics,
                                                             listState = feedListState,
+                                                            pinnedExpansion = homePinnedExpanded,
                                                             selectedTopicId = activeTopicSummary?.id,
                                                             selectedCategoryId = selectedCategoryId,
                                                             selectedTag = selectedTag,
@@ -5895,6 +5906,7 @@ internal fun LinDoApp(
                                                 topics = displayedTopics,
                                                 navigationDockHeight = navigationDockHeight,
                                                 listState = feedListState,
+                                                pinnedExpansion = homePinnedExpanded,
                                                 selectedTopicId = null,
                                                 selectedCategoryId = selectedCategoryId,
                                                 selectedTag = selectedTag,
@@ -6098,8 +6110,10 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showNotificationsSheet) {
-                    UserNotificationsSheet(
+                if (showNotificationsSheet || mobileDetailReturnSheet == MobileDetailReturnSheet.Notifications) {
+                    val browse = remember(listSession, searchOwner) { NotificationList(LinuxDoRepository.getCachedRecentNotificationsPage()) }
+                    if (showNotificationsSheet) UserNotificationsSheet(
+                        browse = browse,
                         globalUnreadCount = effectiveUnreadCount,
                         onDismiss = {
                             showNotificationsSheet = false
@@ -6140,11 +6154,12 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showActivitiesSheet) {
+                if (showActivitiesSheet || mobileDetailReturnSheet == MobileDetailReturnSheet.Activities) {
                     val uname = fullUserProfile?.username ?: currentUser?.username.orEmpty()
-                    UserActivitiesSheet(
+                    val browse = remember(listSession, searchOwner, uname) { ActivityList(activitiesInitialTab) }
+                    if (showActivitiesSheet) UserActivitiesSheet(
+                        browse = browse,
                         username = uname,
-                        initialTab = activitiesInitialTab,
                         onDismiss = { showActivitiesSheet = false },
                         onSelectActivity = { tid, title, postNum ->
                             showActivitiesSheet = false
@@ -6153,9 +6168,11 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showBookmarksSheet) {
+                if (showBookmarksSheet || mobileDetailReturnSheet == MobileDetailReturnSheet.Bookmarks) {
                     val uname = fullUserProfile?.username ?: currentUser?.username.orEmpty()
-                    UserBookmarksSheet(
+                    val browse = remember(listSession, searchOwner, uname) { MobilePage<UserActivityItem>() }
+                    if (showBookmarksSheet) UserBookmarksSheet(
+                        browse = browse,
                         username = uname,
                         onDismiss = { showBookmarksSheet = false },
                         onSelectBookmark = { tid, title, postNum ->
@@ -6165,9 +6182,11 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showPinnedTopicsSheet) {
+                if (showPinnedTopicsSheet || mobileDetailReturnSheet == MobileDetailReturnSheet.PinnedTopics) {
                     val wideAnchorLeftPane = isWideLayout && wideSplitEnabled && !isFeedPaneCollapsed
-                    PinnedTopicsSheet(
+                    val browse = remember(listSession, searchOwner) { LazyListState() }
+                    if (showPinnedTopicsSheet) PinnedTopicsSheet(
+                        listState = browse,
                         onDismiss = { showPinnedTopicsSheet = false },
                         onSelectTopic = { entry ->
                             showPinnedTopicsSheet = false
@@ -6188,8 +6207,10 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showReadHistorySheet) {
-                    UserReadHistorySheet(
+                if (showReadHistorySheet || mobileDetailReturnSheet == MobileDetailReturnSheet.ReadHistory) {
+                    val browse = remember(listSession, searchOwner) { HistoryList() }
+                    if (showReadHistorySheet) UserReadHistorySheet(
+                        browse = browse,
                         onDismiss = { showReadHistorySheet = false },
                         onSelectTopic = { topic ->
                             showReadHistorySheet = false
@@ -6198,8 +6219,10 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showCloudDraftsSheet) {
-                    UserCloudDraftsSheet(
+                if (showCloudDraftsSheet || mobileDetailReturnSheet == MobileDetailReturnSheet.CloudDrafts) {
+                    val browse = remember(listSession, searchOwner) { LazyListState() }
+                    if (showCloudDraftsSheet) UserCloudDraftsSheet(
+                        listState = browse,
                         onDismiss = { showCloudDraftsSheet = false },
                         onOpenDraftTopic = { draft ->
                             showCloudDraftsSheet = false
@@ -6252,9 +6275,11 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showFollowSheet) {
+                if (showFollowSheet || mobileDetailReturnSheet == MobileDetailReturnSheet.Follow) {
                     val uname = fullUserProfile?.username ?: currentUser?.username.orEmpty()
-                    UserFollowNetworkSheet(
+                    val browse = remember(listSession, searchOwner, uname) { FollowList() }
+                    if (showFollowSheet) UserFollowNetworkSheet(
+                        browse = browse,
                         username = uname,
                         onDismiss = { showFollowSheet = false },
                         onInspectUser = { targetUser -> inspectedUsername = targetUser },
@@ -6340,9 +6365,11 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showPrivateMessagesSheet && isAuthorized) {
+                if (isAuthorized && (showPrivateMessagesSheet || mobileDetailReturnSheet is MobileDetailReturnSheet.PrivateMessages)) {
                     val uname = fullUserProfile?.username ?: currentUser?.username.orEmpty()
-                    UserPrivateMessagesSheet(
+                    val browse = remember(listSession, searchOwner, uname) { MailboxList(pmStart?.takeIf { it.owner == uname }) }
+                    if (showPrivateMessagesSheet) UserPrivateMessagesSheet(
+                        browse = browse,
                         username = uname,
                         initialRecipient = pmInitialRecipient,
                         start = pmStart?.takeIf { it.owner == uname },
@@ -6433,8 +6460,11 @@ internal fun LinDoApp(
                     )
                 }
 
-                inspectedUsername?.let { uname ->
-                    PublicUserCardSheet(
+                val cardOwner = inspectedUsername ?: (mobileDetailReturnSheet as? MobileDetailReturnSheet.UserProfile)?.username
+                cardOwner?.let { uname ->
+                    val browse = remember(listSession, searchOwner, uname) { ProfileActivityList() }
+                    if (inspectedUsername != null) PublicUserCardSheet(
+                        browse = browse,
                         username = uname,
                         currentUsername = fullUserProfile?.username ?: currentUser?.username.orEmpty(),
                         onDismiss = {
@@ -8633,6 +8663,7 @@ internal fun CommunityHomeFeedPane(
     onSelectTopic: (TopicSummary) -> Unit,
     openTopicsBar: (@Composable (Int?) -> Unit)? = null,
     onOpenPinnedTopics: () -> Unit = {},
+    pinnedExpansion: androidx.compose.runtime.MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     onAvatarClick: () -> Unit
 ) {
     val palette = LocalPalette.current
@@ -8648,7 +8679,7 @@ internal fun CommunityHomeFeedPane(
     val regularTopics = remember(topics, pinnedTopics) {
         if (pinnedTopics.isEmpty()) topics else topics.filterNot { it.pinned }
     }
-    var pinnedExpanded by rememberSaveable { mutableStateOf(false) }
+    var pinnedExpanded by pinnedExpansion
     LaunchedEffect(pinnedTopics.size) {
         if (pinnedTopics.size <= 1 && pinnedExpanded) {
             pinnedExpanded = false
@@ -16802,6 +16833,7 @@ internal fun CommunityDiscoverScreen(
     isAuthorized: Boolean = true,
     isLoadingHot: Boolean = false,
     onRefreshHot: () -> Unit = {},
+    browse: DiscoverList = remember { DiscoverList() },
     onSelectCategory: (Int) -> Unit,
     onSelectTag: (String) -> Unit = {},
     onSelectTopic: (TopicSummary) -> Unit,
@@ -16814,21 +16846,22 @@ internal fun CommunityDiscoverScreen(
     val categoryRows = remember(catalogVer) {
         LinuxDoRepository.categories.chunked(2)
     }
-    var hotPeriod by remember { mutableStateOf("daily") }
-    var periodHotByKey by remember { mutableStateOf<Map<String, List<TopicSummary>>>(emptyMap()) }
+    var hotPeriod by browse.hotPeriod
+    var weekly by browse.weekly
     var loadingPeriodHot by remember { mutableStateOf(false) }
-    val displayedHotTopics = remember(hotPeriod, hotTopics, periodHotByKey) {
-        val selected = periodHotByKey[hotPeriod] ?: if (hotPeriod == "daily") hotTopics else emptyList()
-        selected.ifEmpty { hotTopics }.take(10)
-    }
+    val displayedHotTopics = (if (hotPeriod == "weekly") weekly.ifEmpty { hotTopics } else hotTopics).take(10)
     fun loadHotForPeriod(targetPeriod: String) {
-        hotPeriod = targetPeriod
+        if (targetPeriod == "daily" || weekly.isNotEmpty()) {
+            hotPeriod = targetPeriod
+            return
+        }
         loadingPeriodHot = true
         scope.launch {
             try {
                 val fetched = LinuxDoRepository.fetchDiscoverHotTopics(limit = 10, period = targetPeriod)
                 if (fetched.isNotEmpty()) {
-                    periodHotByKey = periodHotByKey + (targetPeriod to fetched)
+                    weekly = fetched
+                    hotPeriod = targetPeriod
                 }
             } finally {
                 loadingPeriodHot = false
@@ -16928,6 +16961,7 @@ internal fun CommunityDiscoverScreen(
                 val wideSidePad = ((maxWidth - 960.dp) / 2f).coerceAtLeast(0.dp)
                 val discoverSectionOrder = CommunityCustomization.preferences.discoverSectionOrder
                 LazyColumn(
+                    state = browse.list,
                     modifier = Modifier
                         .fillMaxSize()
                         .background(palette.cardSurface),
@@ -17002,10 +17036,7 @@ internal fun CommunityDiscoverScreen(
                         IconButton(
                             modifier = Modifier.size(30.dp).testTag("discover_hot_refresh_btn"),
                             enabled = !isLoadingHot && !loadingPeriodHot,
-                            onClick = {
-                                if (hotPeriod == "daily") onRefreshHot()
-                                loadHotForPeriod(hotPeriod)
-                            }
+                            onClick = onRefreshHot
                         ) {
                             LinDoRefreshActionIcon(
                                 isRefreshing = isLoadingHot || loadingPeriodHot,
@@ -17111,7 +17142,7 @@ internal fun CommunityDiscoverScreen(
                             DiscoverSection.CATEGORIES -> {
             // 1. 社区版块（与发布/回复版块选择器完全一致的双列细分割线网格 + 支持二级 Lv1~Lv3 直达）
             item(key = "discover_categories") {
-                var expandedParentId by remember { mutableStateOf<Int?>(null) }
+                var expandedParentId by browse.expandedParentId
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -17538,8 +17569,7 @@ internal fun CommunityMessagesScreen(
     onSelectSubTab: ((MessagesSubTab) -> Unit)? = null,
     selectedCategoryFilter: NotificationCategoryFilter? = null,
     onSelectCategoryFilter: ((NotificationCategoryFilter) -> Unit)? = null,
-    notifListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
-    pmListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
+    lists: MessageLists = remember(isAuthorized, username) { MessageLists(username.takeIf { isAuthorized }) },
     externalRefreshNonce: Int = 0,
     onRefreshStateChanged: ((loading: Boolean, failed: Boolean) -> Unit)? = null,
     onRequestLogin: () -> Unit,
@@ -17573,23 +17603,16 @@ internal fun CommunityMessagesScreen(
         internalCategoryFilter = target
         onSelectCategoryFilter?.invoke(target)
     }
-    val initialCachedNotifPage = remember {
-        if (isAuthorized) {
-            LinuxDoRepository.getCachedRecentNotificationsPage(
-                username.takeIf { it.isNotBlank() } ?: UserApiKeyAuthManager.currentUser?.username
-            )
-        } else {
-            LinuxDoRepository.NotificationFeedPage(emptyList(), null)
-        }
-    }
-    var notifications by remember { mutableStateOf(initialCachedNotifPage.items) }
-    var nextNotifPageUrl by remember { mutableStateOf(initialCachedNotifPage.nextPageUrl) }
-    var hasMoreNotifications by remember { mutableStateOf(initialCachedNotifPage.hasMore) }
+    val notifListState = lists.notifications.list
+    val pmListState = lists.inbox.list
+    var notifications by lists.notifications.items
+    var nextNotifPageUrl by lists.notifications.next
+    var hasMoreNotifications by lists.notifications.more
     var isLoadingMoreNotifications by remember { mutableStateOf(false) }
     var loadMoreNotifJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     val notifStateVer = LinuxDoRepository.notificationsStateVersion
-    LaunchedEffect(notifStateVer, isAuthorized) {
+    LaunchedEffect(lists, notifStateVer, isAuthorized) {
         if (!isAuthorized) return@LaunchedEffect
         val cached = LinuxDoRepository.getCachedRecentNotifications(
             username.takeIf { it.isNotBlank() } ?: UserApiKeyAuthManager.currentUser?.username
@@ -17599,19 +17622,18 @@ internal fun CommunityMessagesScreen(
         }
     }
 
-    var privateMessages by remember { mutableStateOf<List<TopicSummary>>(emptyList()) }
-    var pmPage by remember { mutableIntStateOf(0) }
-    var hasMorePm by remember { mutableStateOf(true) }
+    var privateMessages by lists.inbox.items
+    var pmPage by lists.inbox.page
+    var hasMorePm by lists.inbox.hasMore
     var isLoadingMorePm by remember { mutableStateOf(false) }
     var loadMorePmJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadMoreNotifError by remember { mutableStateOf(false) }
     var loadMorePmError by remember { mutableStateOf(false) }
 
     var loadError by remember { mutableStateOf<String?>(null) }
-    var reloadToken by remember { mutableIntStateOf(0) }
+    var reloadToken by remember(lists, subTab) { mutableIntStateOf(0) }
     var lastHandledExternalRefresh by remember { mutableIntStateOf(externalRefreshNonce) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
-    var lastLoadedMessagesUser by remember { mutableStateOf(username) }
     var isLoading by remember { mutableStateOf(false) }
     LaunchedEffect(externalRefreshNonce) {
         if (externalRefreshNonce != lastHandledExternalRefresh) {
@@ -17688,52 +17710,24 @@ internal fun CommunityMessagesScreen(
         }
     }
 
-    LaunchedEffect(isAuthorized, subTab, username, reloadToken) {
+    LaunchedEffect(lists, isAuthorized, subTab, username, reloadToken) {
         loadMoreNotifJob?.cancel()
         loadMorePmJob?.cancel()
         isLoadingMoreNotifications = false
         isLoadingMorePm = false
         loadMoreNotifError = false
         loadMorePmError = false
-        if (!isAuthorized) {
-            manualRecoveryRequested = false
-            notifications = emptyList()
-            nextNotifPageUrl = null
-            hasMoreNotifications = false
-            privateMessages = emptyList()
-            pmPage = 0
-            hasMorePm = true
+        if (!isAuthorized) return@LaunchedEffect
+        val activeList = when (subTab) {
+            MessagesSubTab.NOTIFICATIONS -> lists.notifications
+            MessagesSubTab.PRIVATE_MESSAGES -> lists.inbox
+            MessagesSubTab.CHAT -> return@LaunchedEffect
+        }
+        if (!manualRecoveryRequested && reloadToken == 0 && activeList.canResumeMessages()) {
             loadError = null
-            lastLoadedMessagesUser = ""
             return@LaunchedEffect
         }
-        if (username.isNotBlank() &&
-            lastLoadedMessagesUser.isNotBlank() &&
-            !username.equals(lastLoadedMessagesUser, ignoreCase = true)
-        ) {
-            val cachedPage = LinuxDoRepository.getCachedRecentNotificationsPage(username)
-            notifications = cachedPage.items
-            nextNotifPageUrl = cachedPage.nextPageUrl
-            hasMoreNotifications = cachedPage.hasMore
-            privateMessages = emptyList()
-            pmPage = 0
-            hasMorePm = true
-            loadError = null
-        } else if (notifications.isEmpty()) {
-            val cachedPage = LinuxDoRepository.getCachedRecentNotificationsPage(
-                username.takeIf { it.isNotBlank() } ?: UserApiKeyAuthManager.currentUser?.username
-            )
-            if (cachedPage.items.isNotEmpty()) {
-                notifications = cachedPage.items
-                nextNotifPageUrl = cachedPage.nextPageUrl
-                hasMoreNotifications = cachedPage.hasMore
-            }
-        }
-        if (username.isNotBlank()) {
-            lastLoadedMessagesUser = username
-        }
         val shouldPrepareRecovery = manualRecoveryRequested || loadError != null
-        val hadNotificationsBeforeFetch = notifications.isNotEmpty()
         manualRecoveryRequested = false
         isLoading = true
         loadError = null
@@ -17746,6 +17740,7 @@ internal fun CommunityMessagesScreen(
                 notifications = page.items
                 nextNotifPageUrl = page.nextPageUrl
                 hasMoreNotifications = page.hasMore
+                lists.notifications.loaded = true
                 onUnreadCountSynced(
                     NotificationReadCoordinator.resolveAuthoritativeUnreadCount(
                         pageZeroItems = page.items,
@@ -17753,9 +17748,7 @@ internal fun CommunityMessagesScreen(
                         pageSizeLimit = 60
                     )
                 )
-                if ((!hadNotificationsBeforeFetch || shouldPrepareRecovery) &&
-                    (notifListState.firstVisibleItemIndex != 0 || notifListState.firstVisibleItemScrollOffset != 0)
-                ) {
+                if (reloadToken != 0 && !notifListState.isAtStart()) {
                     notifListState.requestScrollToItem(0)
                 }
             } else if (subTab == MessagesSubTab.PRIVATE_MESSAGES) {
@@ -17763,12 +17756,12 @@ internal fun CommunityMessagesScreen(
                     LinuxDoRepository.fetchCurrentUserProfile()?.username.orEmpty()
                 }
                 if (effectiveUsername.isNotBlank()) {
-                    lastLoadedMessagesUser = effectiveUsername
                     val loadedPm = LinuxDoRepository.fetchPrivateMessages(effectiveUsername, sent = false, page = 0)
+                    lists.inbox.loaded = true
                     privateMessages = loadedPm
                     pmPage = 0
                     hasMorePm = loadedPm.size >= 20
-                    if (pmListState.firstVisibleItemIndex != 0 || pmListState.firstVisibleItemScrollOffset != 0) {
+                    if (reloadToken != 0 && !pmListState.isAtStart()) {
                         pmListState.requestScrollToItem(0)
                     }
                 }
@@ -17806,10 +17799,9 @@ internal fun CommunityMessagesScreen(
         }
     }
 
-    LaunchedEffect(categoryFilter, subTab) {
-        if (subTab == MessagesSubTab.NOTIFICATIONS &&
-            (notifListState.firstVisibleItemIndex != 0 || notifListState.firstVisibleItemScrollOffset != 0)
-        ) {
+    LaunchedEffect(lists, categoryFilter) {
+        if (categoryFilter != lists.filter) {
+            lists.filter = categoryFilter
             notifListState.requestScrollToItem(0)
         }
     }
@@ -17909,7 +17901,7 @@ internal fun CommunityMessagesScreen(
                             onWrite = { onManagePrivateMessages(PrivateMailboxStart(username, mode = PrivateMessagesViewMode.COMPOSER)) },
                             manageEnabled = !isLoading && !isLoadingMorePm,
                             onManage = {
-                                val canReuse = loadError == null && username.isNotBlank() && lastLoadedMessagesUser == username
+                                val canReuse = loadError == null && username.isNotBlank() && lists.inbox.loaded
                                 onManagePrivateMessages(PrivateMailboxStart(
                                     owner = username, inbox = privateMessages.takeIf { canReuse },
                                     page = pmPage, hasMore = hasMorePm,
@@ -17941,7 +17933,7 @@ internal fun CommunityMessagesScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(if (inGlassBar) Modifier else Modifier.background(palette.cardSurface))
-                        .horizontalScroll(rememberScrollState())
+                        .horizontalScroll(lists.filters)
                         .padding(horizontal = 12.dp)
                         .selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -24250,6 +24242,7 @@ internal fun GlobalSearchModalSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UserNotificationsSheet(
+    browse: NotificationList,
     globalUnreadCount: Int = 0,
     onDismiss: () -> Unit,
     onSelectNotification: (Int, String, Int?, Boolean) -> Unit,
@@ -24268,18 +24261,17 @@ private fun UserNotificationsSheet(
     var showMarkAllConfirm by remember { mutableStateOf(false) }
     var markingAll by remember { mutableStateOf(false) }
     var markAllError by remember { mutableStateOf<String?>(null) }
-    val initialCachedNotifPage = remember { LinuxDoRepository.getCachedRecentNotificationsPage() }
-    var notifications by remember { mutableStateOf(initialCachedNotifPage.items) }
-    var nextNotifPageUrl by remember { mutableStateOf(initialCachedNotifPage.nextPageUrl) }
-    var hasMore by remember { mutableStateOf(initialCachedNotifPage.hasMore) }
+    var notifications by browse.items
+    var nextNotifPageUrl by browse.next
+    var hasMore by browse.more
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
-    var isLoading by remember { mutableStateOf(true) }
-    var filterTab by remember { mutableStateOf(NotificationSheetFilterTab.ALL) }
+    var isLoading by remember { mutableStateOf(!browse.loaded) }
+    var filterTab by browse.tab
     var filterAutoFetches by remember(filterTab, reloadToken) { mutableIntStateOf(0) }
 
     val notifStateVer = LinuxDoRepository.notificationsStateVersion
@@ -24318,7 +24310,8 @@ private fun UserNotificationsSheet(
         }
     }
 
-    LaunchedEffect(reloadToken) {
+    LaunchedEffect(browse, reloadToken) {
+        if (browse.loaded && reloadToken == 0) return@LaunchedEffect
         loadMoreJob?.cancel()
         isLoadingMore = false
         loadMoreError = false
@@ -24334,6 +24327,7 @@ private fun UserNotificationsSheet(
             notifications = page.items
             nextNotifPageUrl = page.nextPageUrl
             hasMore = page.hasMore
+            browse.loaded = true
             onUnreadCountSynced(
                 NotificationReadCoordinator.resolveAuthoritativeUnreadCount(
                     pageZeroItems = page.items,
@@ -24417,7 +24411,10 @@ private fun UserNotificationsSheet(
                     selectedIndex = filterTab.ordinal,
                     fontSize = 14.sp
                 ) { idx ->
-                    NotificationSheetFilterTab.entries.getOrNull(idx)?.let { filterTab = it }
+                    NotificationSheetFilterTab.entries.getOrNull(idx)?.takeIf { it != filterTab }?.let {
+                        filterTab = it
+                        browse.list.requestScrollToItem(0)
+                    }
                 }
             }
 
@@ -24439,6 +24436,7 @@ private fun UserNotificationsSheet(
                 }
 
                 LazyColumn(
+                    state = browse.list,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
@@ -24619,7 +24617,7 @@ private fun UserActivitiesSheet(
     username: String,
     onDismiss: () -> Unit,
     onSelectActivity: (Int, String, Int?) -> Unit,
-    initialTab: UserActionFilterTab = UserActionFilterTab.ALL
+    browse: ActivityList
 ) {
     val palette = LocalPalette.current
     val scope = rememberCoroutineScope()
@@ -24627,20 +24625,20 @@ private fun UserActivitiesSheet(
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
-    var selectedFilter by remember(initialTab) { mutableStateOf(initialTab) }
+    var selectedFilter by browse.filter
     val filterCode = selectedFilter.apiFilter
-    var items by remember { mutableStateOf<List<UserActivityItem>>(emptyList()) }
-    var pendingItems by remember(username) { mutableStateOf<List<PendingPostItem>>(emptyList()) }
-    var expandedPendingId by remember(username) { mutableStateOf<Long?>(null) }
-    var actOffset by remember { mutableIntStateOf(0) }
-    var hasMore by remember { mutableStateOf(true) }
+    var items by browse.actions.items
+    var pendingItems by browse.pending
+    var expandedPendingId by browse.expanded
+    var actOffset by browse.actions.page
+    var hasMore by browse.actions.hasMore
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
-    var isLoading by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(!browse.actions.loaded) }
 
     fun loadMoreActivities() {
         if (selectedFilter == UserActionFilterTab.PENDING || isLoading || isLoadingMore || !hasMore) return
@@ -24666,7 +24664,8 @@ private fun UserActivitiesSheet(
         }
     }
 
-    LaunchedEffect(username, selectedFilter, reloadToken) {
+    LaunchedEffect(browse, username, selectedFilter, reloadToken) {
+        if (browse.actions.loaded && reloadToken == 0) return@LaunchedEffect
         loadMoreJob?.cancel()
         isLoadingMore = false
         loadMoreError = false
@@ -24688,6 +24687,7 @@ private fun UserActivitiesSheet(
                 actOffset = loaded.size
                 hasMore = loaded.size >= 20
             }
+            browse.actions.loaded = true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -24745,7 +24745,11 @@ private fun UserActivitiesSheet(
                 selectedIndex = selectedFilter.ordinal,
                 fontSize = 14.sp
             ) { idx ->
-                UserActionFilterTab.entries.getOrNull(idx)?.let { selectedFilter = it }
+                UserActionFilterTab.entries.getOrNull(idx)?.takeIf { it != selectedFilter }?.let {
+                    browse.actions.loaded = false
+                    browse.actions.list.requestScrollToItem(0)
+                    selectedFilter = it
+                }
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
@@ -24759,6 +24763,7 @@ private fun UserActivitiesSheet(
             }
         } else {
             LazyColumn(
+                state = browse.actions.list,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
@@ -24836,6 +24841,7 @@ private fun UserActivitiesSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UserBookmarksSheet(
+    browse: MobilePage<UserActivityItem>,
     username: String,
     onDismiss: () -> Unit,
     onSelectBookmark: (Int, String, Int?) -> Unit
@@ -24846,9 +24852,9 @@ private fun UserBookmarksSheet(
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
-    var items by remember { mutableStateOf<List<UserActivityItem>>(emptyList()) }
-    var bookmarkPage by remember { mutableIntStateOf(0) }
-    var hasMore by remember { mutableStateOf(true) }
+    var items by browse.items
+    var bookmarkPage by browse.page
+    var hasMore by browse.hasMore
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -24857,7 +24863,7 @@ private fun UserBookmarksSheet(
     var deletingIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
-    var isLoading by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(!browse.loaded) }
 
     fun loadMoreBookmarks() {
         if (isLoading || isLoadingMore || !hasMore) return
@@ -24886,7 +24892,8 @@ private fun UserBookmarksSheet(
         }
     }
 
-    LaunchedEffect(username, reloadToken) {
+    LaunchedEffect(browse, username, reloadToken) {
+        if (browse.loaded && reloadToken == 0) return@LaunchedEffect
         loadMoreJob?.cancel()
         isLoadingMore = false
         loadMoreError = false
@@ -24903,6 +24910,7 @@ private fun UserBookmarksSheet(
             items = loaded
             bookmarkPage = 0
             hasMore = loaded.size >= 20
+            browse.loaded = true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -24965,6 +24973,7 @@ private fun UserBookmarksSheet(
             }
         } else {
             LazyColumn(
+                state = browse.list,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
@@ -25215,6 +25224,7 @@ internal fun UserPrivateMessagesSheet(
     initialRecipient: String?,
     initialDraft: CloudDraftItem? = null,
     start: PrivateMailboxStart? = null,
+    browse: MailboxList = remember(username) { MailboxList(start?.takeIf { it.owner == username }) },
     onDismiss: () -> Unit,
     onSelectMessageTopic: (TopicSummary, PrivateMessagesViewMode) -> Unit
 ) {
@@ -25235,13 +25245,12 @@ internal fun UserPrivateMessagesSheet(
             if (openedDirectlyInComposer) PrivateMessagesViewMode.COMPOSER else entry?.mode ?: PrivateMessagesViewMode.INBOX
         )
     }
-    val seed = entry?.takeIf { it.mode == PrivateMessagesViewMode.INBOX && it.inbox != null }
-    var loadedBox by remember(username) { mutableStateOf(seed?.let { PrivateMessagesViewMode.INBOX }) }
+    var loadedBox by browse.loadedBox
     var loadedToken by remember(username) { mutableIntStateOf(0) }
     var returnBox by remember(username) { mutableStateOf(PrivateMessagesViewMode.INBOX) }
-    var messages by remember(username) { mutableStateOf(seed?.inbox.orEmpty()) }
-    var pmPage by remember(username) { mutableIntStateOf(seed?.page ?: 0) }
-    var hasMorePm by remember(username) { mutableStateOf(seed?.hasMore ?: false) }
+    var messages by browse.data.items
+    var pmPage by browse.data.page
+    var hasMorePm by browse.data.hasMore
     var isLoadingMorePm by remember { mutableStateOf(false) }
     var loadMorePmError by remember { mutableStateOf(false) }
     var loadMorePmJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -25340,6 +25349,7 @@ internal fun UserPrivateMessagesSheet(
         if (loadedBox == viewMode && loadedToken == reloadToken && loadError == null) return@LaunchedEffect
         val requestedBox = viewMode
         loadedBox = null
+        browse.data.list.requestScrollToItem(0)
         val shouldPrepareRecovery = manualRecoveryRequested
         manualRecoveryRequested = false
         isLoading = true
@@ -25612,6 +25622,7 @@ internal fun UserPrivateMessagesSheet(
                         })
                     }
                     LazyColumn(
+                        state = browse.data.list,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = PaddingValues(vertical = 4.dp)
                     ) {
@@ -25701,7 +25712,7 @@ internal fun UserPrivateMessagesSheet(
                         try {
                             LinuxDoRepository.archivePrivateMessage(message.id, archived = !movingToInbox)
                             messages = messages.filterNot { it.id == message.id }
-                            entry?.onMoved?.invoke(message, !movingToInbox)
+                            browse.onMoved?.invoke(message, !movingToInbox)
                             pendingArchive = null
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
@@ -25728,6 +25739,7 @@ internal fun UserPrivateMessagesSheet(
 @Composable
 internal fun PublicUserCardSheet(
     username: String,
+    browse: ProfileActivityList = remember(username) { ProfileActivityList() },
     currentUsername: String = "",
     onDismiss: () -> Unit,
     onSendPrivateMessage: (String) -> Unit,
@@ -25742,26 +25754,26 @@ internal fun PublicUserCardSheet(
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
-    var cardProfile by remember(username) { mutableStateOf<UserFullProfileSummary?>(null) }
-    var allActions by remember(username) { mutableStateOf<List<UserActivityItem>>(emptyList()) }
-    var topicActions by remember(username) { mutableStateOf<List<UserActivityItem>?>(null) }
-    var replyActions by remember(username) { mutableStateOf<List<UserActivityItem>?>(null) }
-    var hasMoreAll by remember(username) { mutableStateOf(true) }
-    var hasMoreTopics by remember(username) { mutableStateOf(true) }
-    var hasMoreReplies by remember(username) { mutableStateOf(true) }
+    var cardProfile by browse.cardProfile
+    var allActions by browse.allActions
+    var topicActions by browse.topicActions
+    var replyActions by browse.replyActions
+    var hasMoreAll by browse.hasMoreAll
+    var hasMoreTopics by browse.hasMoreTopics
+    var hasMoreReplies by browse.hasMoreReplies
     var isLoadingMoreActions by remember(username) { mutableStateOf(false) }
     var loadMoreActionsError by remember(username) { mutableStateOf(false) }
-    var profileBadges by remember(username) { mutableStateOf<List<GrantedBadge>?>(null) }
+    var profileBadges by browse.profileBadges
     var profileBadgeError by remember(username) { mutableStateOf(false) }
     var retryProfileBadges by remember(username) { mutableIntStateOf(0) }
     var manualRetryProfileBadges by remember(username) { mutableStateOf(false) }
-    var activeTab by remember(username) { mutableStateOf(PublicUserCardTab.ALL_ACTIVITY) }
+    var activeTab by browse.activeTab
     var tabLoading by remember(username) { mutableStateOf(false) }
     var loadError by remember(username) { mutableStateOf<String?>(null) }
     var reloadToken by remember(username) { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember(username) { mutableStateOf(false) }
-    var isLoading by remember(username) { mutableStateOf(true) }
-    var showProfileStats by remember(username) { mutableStateOf(false) }
+    var isLoading by remember(browse) { mutableStateOf(!browse.loaded) }
+    var showProfileStats by browse.showProfileStats
 
     fun loadMoreCardActions() {
         val currentHasMore = when (activeTab) {
@@ -25818,7 +25830,8 @@ internal fun PublicUserCardSheet(
         }
     }
 
-    LaunchedEffect(username, reloadToken) {
+    LaunchedEffect(browse, username, reloadToken) {
+        if (browse.loaded && reloadToken == 0) return@LaunchedEffect
         val shouldPrepareRecovery = manualRecoveryRequested || loadError != null
         manualRecoveryRequested = false
         isLoading = true
@@ -25832,6 +25845,7 @@ internal fun PublicUserCardSheet(
             val loadedAll = LinuxDoRepository.fetchUserActivities(username, offset = 0)
             allActions = loadedAll
             hasMoreAll = loadedAll.size >= 20
+            browse.loaded = true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -26022,6 +26036,7 @@ internal fun PublicUserCardSheet(
             )
         }
         LazyColumn(
+            state = browse.list,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
         ) {
@@ -26729,6 +26744,7 @@ internal fun PendingPostActivityRow(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UserReadHistorySheet(
+    browse: HistoryList,
     onDismiss: () -> Unit,
     onSelectTopic: (TopicSummary) -> Unit
 ) {
@@ -26738,18 +26754,18 @@ private fun UserReadHistorySheet(
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
-    var items by remember { mutableStateOf<List<TopicSummary>>(emptyList()) }
-    var historyPage by remember { mutableIntStateOf(0) }
-    var hasMore by remember { mutableStateOf(true) }
+    var items by browse.topics.items
+    var historyPage by browse.topics.page
+    var hasMore by browse.topics.hasMore
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
-    var isLoading by remember { mutableStateOf(true) }
-    var searchFieldValue by remember { mutableStateOf(TextFieldValue("")) }
-    var committedSearchQuery by remember { mutableStateOf("") }
-    var cloudSearchResults by remember { mutableStateOf<List<TopicSummary>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(!browse.topics.loaded) }
+    var searchFieldValue by browse.field
+    var committedSearchQuery by browse.query
+    var cloudSearchResults by browse.results
     var isSearchingCloud by remember { mutableStateOf(false) }
 
     val trimmedQuery = committedSearchQuery.trim()
@@ -26762,9 +26778,12 @@ private fun UserReadHistorySheet(
     }
 
     LaunchedEffect(trimmedQuery) {
+        if (browse.searched == trimmedQuery) return@LaunchedEffect
+        browse.searched = null
         val seenQuery = do_.linux.lindo.core.site.ReadingHistorySearch.buildSeenQuery(trimmedQuery)
         if (seenQuery == null) {
             cloudSearchResults = emptyList()
+            browse.searched = trimmedQuery
             isSearchingCloud = false
             return@LaunchedEffect
         }
@@ -26794,6 +26813,7 @@ private fun UserReadHistorySheet(
                     )
                 )
             }
+            browse.searched = trimmedQuery
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
@@ -26830,7 +26850,8 @@ private fun UserReadHistorySheet(
         }
     }
 
-    LaunchedEffect(Unit, reloadToken) {
+    LaunchedEffect(browse, reloadToken) {
+        if (browse.topics.loaded && reloadToken == 0) return@LaunchedEffect
         val shouldPrepareRecovery = manualRecoveryRequested || loadError != null
         manualRecoveryRequested = false
         isLoading = true
@@ -26843,6 +26864,7 @@ private fun UserReadHistorySheet(
             items = loaded
             historyPage = 0
             hasMore = loaded.size >= 20
+            browse.topics.loaded = true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -26901,11 +26923,18 @@ private fun UserReadHistorySheet(
                 tint = palette.inkTertiary,
                 modifier = Modifier.size(15.dp)
             )
-            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            // Reserve one line before the search field finishes measuring the restored text.
+            // A taller first viewport would clamp the last few pixels of a scrolled-to-end list.
+            val lineHeight = 20.sp
+            Box(
+                modifier = Modifier.weight(1f).heightIn(min = with(LocalDensity.current) { lineHeight.toDp() }),
+                contentAlignment = Alignment.CenterStart
+            ) {
                 if (searchFieldValue.text.isEmpty()) {
                     Text(
                         text = "搜索历史记录（标题、作者、分类、#ID）",
                         fontSize = 13.sp,
+                        lineHeight = lineHeight,
                         color = palette.inkTertiary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -26919,12 +26948,15 @@ private fun UserReadHistorySheet(
                         )
                         val normalized = ImeInputGuard.normalizeSingleLine(next)
                         searchFieldValue = normalized
-                        committedSearchQuery = ImeInputGuard.resolveCommittedQuery(committedSearchQuery, normalized)
+                        val next = ImeInputGuard.resolveCommittedQuery(committedSearchQuery, normalized)
+                        if (next != committedSearchQuery) browse.topics.list.requestScrollToItem(0)
+                        committedSearchQuery = next
                     },
                     singleLine = true,
                     textStyle = TextStyle(
                         color = palette.inkPrimary,
-                        fontSize = 13.5.sp
+                        fontSize = 13.5.sp,
+                        lineHeight = lineHeight
                     ),
                     cursorBrush = SolidColor(palette.brandGold),
                     modifier = Modifier.fillMaxWidth()
@@ -26949,6 +26981,7 @@ private fun UserReadHistorySheet(
                         .clickable {
                             searchFieldValue = TextFieldValue("")
                             committedSearchQuery = ""
+                            browse.topics.list.requestScrollToItem(0)
                         }
                 )
             }
@@ -26963,6 +26996,7 @@ private fun UserReadHistorySheet(
             }
         } else {
             LazyColumn(
+                state = browse.topics.list,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
@@ -27046,7 +27080,7 @@ private fun UserReadHistorySheet(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun UserCloudDraftsSheet(onDismiss: () -> Unit, onOpenDraftTopic: (CloudDraftItem) -> Unit) {
+private fun UserCloudDraftsSheet(listState: LazyListState, onDismiss: () -> Unit, onOpenDraftTopic: (CloudDraftItem) -> Unit) {
     val netRestoreVer = LocalLinDoNetworkRestoreVersion.current
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
@@ -27063,7 +27097,7 @@ private fun UserCloudDraftsSheet(onDismiss: () -> Unit, onOpenDraftTopic: (Cloud
         }
     }
     androidx.compose.runtime.key(restoreRemountKey) {
-        UserDraftsSheet(onDismiss, onOpenDraftTopic)
+        UserDraftsSheet(onDismiss, onOpenDraftTopic, listState = listState)
     }
 }
 
@@ -27534,6 +27568,7 @@ private fun NativeProfileInputRow(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UserFollowNetworkSheet(
+    browse: FollowList,
     username: String,
     onDismiss: () -> Unit,
     onInspectUser: (String) -> Unit,
@@ -27545,23 +27580,24 @@ private fun UserFollowNetworkSheet(
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
-    var activeTab by remember { mutableStateOf(FollowNetworkTab.FOLLOWING) }
-    var users by remember { mutableStateOf<List<FollowUserEntry>>(emptyList()) }
-    var feedItems by remember { mutableStateOf<List<UserActivityItem>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    var activeTab by browse.tab
+    var users by browse.users
+    var feedItems by browse.feed.items
+    var isLoading by remember { mutableStateOf(!browse.feed.loaded) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var followActionError by remember { mutableStateOf<String?>(null) }
     var togglingUsernames by remember { mutableStateOf<Set<String>>(emptySet()) }
     val currentUsername = UserApiKeyAuthManager.currentUser?.username.orEmpty()
     var isLoadingMoreFeed by remember { mutableStateOf(false) }
     var loadMoreFeedError by remember { mutableStateOf(false) }
-    var hasMoreFeed by remember { mutableStateOf(false) }
-    var feedPage by remember { mutableIntStateOf(0) }
+    var hasMoreFeed by browse.feed.hasMore
+    var feedPage by browse.feed.page
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
     var loadMoreFeedJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    LaunchedEffect(username, activeTab, reloadToken) {
+    LaunchedEffect(browse, username, activeTab, reloadToken) {
+        if (browse.feed.loaded && reloadToken == 0) return@LaunchedEffect
         loadMoreFeedJob?.cancel()
         isLoadingMoreFeed = false
         val shouldPrepareRecovery = manualRecoveryRequested || loadError != null
@@ -27584,6 +27620,7 @@ private fun UserFollowNetworkSheet(
                     followers = activeTab == FollowNetworkTab.FOLLOWERS
                 )
             }
+            browse.feed.loaded = true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -27674,7 +27711,11 @@ private fun UserFollowNetworkSheet(
                 selectedIndex = activeTab.ordinal,
                 fontSize = 14.sp
             ) { idx ->
-                FollowNetworkTab.entries.getOrNull(idx)?.let { activeTab = it }
+                FollowNetworkTab.entries.getOrNull(idx)?.takeIf { it != activeTab }?.let {
+                    browse.feed.loaded = false
+                    browse.feed.list.requestScrollToItem(0)
+                    activeTab = it
+                }
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
@@ -27708,6 +27749,7 @@ private fun UserFollowNetworkSheet(
             }
         } else if (activeTab == FollowNetworkTab.FEED) {
             LazyColumn(
+                state = browse.feed.list,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
@@ -28016,11 +28058,19 @@ private fun UserAccountPreferencesSheet(
 fun LinDoReadRegressionPreview(scene: String, cooked: String = "", onClose: () -> Unit, onOpenLink: (String) -> Unit) {
     when (DebugPreviewScene.fromKey(scene)) {
         DebugPreviewScene.SEARCH -> GlobalSearchModalSheet("linux", onClose, { _, _, _ -> })
-        DebugPreviewScene.BOOKMARKS -> UserBookmarksSheet(UserApiKeyAuthManager.currentUser?.username.orEmpty(), onClose, { _, _, _ -> })
-        DebugPreviewScene.NOTIFICATIONS -> UserNotificationsSheet(onDismiss = onClose, onSelectNotification = { _, _, _, _ -> })
-        DebugPreviewScene.DRAFTS -> UserCloudDraftsSheet(onClose, { _ -> })
-        DebugPreviewScene.HISTORY -> UserReadHistorySheet(onClose, {})
-        DebugPreviewScene.ACTIVITY -> UserActivitiesSheet(UserApiKeyAuthManager.currentUser?.username.orEmpty(), onClose, { _, _, _ -> })
+        DebugPreviewScene.BOOKMARKS -> UserBookmarksSheet(
+            remember { MobilePage() }, UserApiKeyAuthManager.currentUser?.username.orEmpty(), onClose, { _, _, _ -> }
+        )
+        DebugPreviewScene.NOTIFICATIONS -> UserNotificationsSheet(
+            remember { NotificationList(LinuxDoRepository.getCachedRecentNotificationsPage()) },
+            onDismiss = onClose, onSelectNotification = { _, _, _, _ -> }
+        )
+        DebugPreviewScene.DRAFTS -> UserCloudDraftsSheet(rememberLazyListState(), onClose, { _ -> })
+        DebugPreviewScene.HISTORY -> UserReadHistorySheet(remember { HistoryList() }, onClose, {})
+        DebugPreviewScene.ACTIVITY -> UserActivitiesSheet(
+            UserApiKeyAuthManager.currentUser?.username.orEmpty(), onClose, { _, _, _ -> },
+            remember { ActivityList(UserActionFilterTab.ALL) }
+        )
         DebugPreviewScene.MESSAGES -> UserPrivateMessagesSheet(
             username = UserApiKeyAuthManager.currentUser?.username.orEmpty(),
             initialRecipient = null,

@@ -68,6 +68,8 @@ private fun chatTime(iso: String, day: Boolean = false, summary: Boolean = false
 
 @Composable
 internal fun ChatPanel(state: CommunityPanelState, web: (String) -> Unit) {
+    // The directory leaves composition while a room is open. Only a real filter change resets it.
+    val directory = remember(state, state.search.trim(), state.filter) { LazyListState() }
     val id = state.channel
     val row = state.channels?.find { it.id == id }
     val base = CommunityPage.CHAT.web
@@ -80,7 +82,7 @@ internal fun ChatPanel(state: CommunityPanelState, web: (String) -> Unit) {
                     Icon(LinDoIcons.ExternalLink, null, Modifier.size(15.dp), LocalPalette.current.inkSecondary)
                 }
             }
-            ChatDirectory(state, web)
+            ChatDirectory(state, directory, web)
         } else {
             key(id) { ChatHistory(state, id, row, web) }
         }
@@ -192,7 +194,7 @@ private fun ChatChannel.hasUnread(state: CommunityPanelState): Boolean =
     state.remaining(this) > 0
 
 @Composable
-private fun ColumnScope.ChatDirectory(state: CommunityPanelState, web: (String) -> Unit) {
+private fun ColumnScope.ChatDirectory(state: CommunityPanelState, list: LazyListState, web: (String) -> Unit) {
     val openWeb = { web(CommunityPage.CHAT.web) }
     val openVerify = { web(CHAT_VERIFY_URL) }
     val p = LocalPalette.current
@@ -257,8 +259,6 @@ private fun ColumnScope.ChatDirectory(state: CommunityPanelState, web: (String) 
             filtered.isEmpty() && state.filter == "未读" -> ChatEmpty("没有未读消息", "你已经看完所有会话")
             filtered.isEmpty() -> ChatEmpty("还没有${state.filter}", "可在网页版开始聊天", "网页版聊天", openWeb)
             else -> {
-                val list = rememberLazyListState()
-                LaunchedEffect(query, state.filter) { list.scrollToItem(0) }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(), state = list,
                     contentPadding = PaddingValues(bottom = 16.dp)
@@ -483,6 +483,9 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
     }
 }
 
+// Reverse layout keeps index zero against the composer through IME and content resizes.
+private val LazyListState.atLatestMessage: Boolean get() = !canScrollBackward
+
 @Composable
 private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel: ChatChannel?, web: (String) -> Unit) {
     val p = LocalPalette.current
@@ -499,18 +502,7 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
     var lastVerifyRestoreVersion by remember { mutableIntStateOf(verifyRestoreVersion) }
     fun perform(action: ChatTask) {
         if (timeline.task != null) return
-        scope.launch {
-            // The "earlier" button may be the first visible item. Anchor the first message instead.
-            val anchor = if (action == ChatTask.EARLIER) list.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Long } else null
-            timeline.run(action)
-            if (anchor != null && timeline.lastFailure == null) {
-                val index = timeline.messages.indexOfFirst { it.id == anchor.key }
-                if (index >= 0) {
-                    withFrameNanos { }
-                    list.scrollToItem(index + 1, -anchor.offset)
-                }
-            }
-        }
+        scope.launch { timeline.run(action) }
     }
     LaunchedEffect(timeline) { timeline.run(ChatTask.OPEN) }
     LaunchedEffect(verifyRestoreVersion) {
@@ -539,7 +531,7 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
             val fetchingHistory = timeline.task == ChatTask.OPEN ||
                 timeline.task == ChatTask.REFRESH ||
                 timeline.task == ChatTask.EARLIER
-            if (event.channel == id && timeline.ready && !fetchingHistory && !list.canScrollForward &&
+            if (event.channel == id && timeline.ready && !fetchingHistory && list.atLatestMessage &&
                 timeline.seen == event.previous && !state.paused) {
                 val merged = mergeChatArrival(timeline.messages, event.message)
                 if (merged != null) {
@@ -554,7 +546,7 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
         }
     }
     LaunchedEffect(timeline.scrollToEnd) {
-        if (timeline.scrollToEnd > 0) list.scrollToItem(timeline.messages.size)
+        if (timeline.scrollToEnd > 0) list.scrollToItem(0)
     }
     VisibleReadReceipt(timeline, channel, list, incoming || menu || timeline.tool != null || timeline.uploading)
     LinDoPageTopBar(title, onBack = state::back, subtitle = channel?.let {
@@ -604,12 +596,12 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
             timeline.messages.isEmpty() -> ChatEmpty("还没有消息", "发一条消息开始聊天")
             else -> ChatMessages(timeline, list, channel, web) { perform(ChatTask.EARLIER) }
         }
-        val scrolled by remember { derivedStateOf { list.canScrollForward } }
+        val scrolled by remember(list) { derivedStateOf { !list.atLatestMessage } }
         if (incoming || scrolled && timeline.ready && timeline.messages.isNotEmpty()) {
             TextButton(
                 onClick = {
                     if (incoming) perform(ChatTask.REFRESH)
-                    else scope.launch { list.scrollToItem(timeline.messages.size) }
+                    else scope.launch { list.scrollToItem(0) }
                 },
                 enabled = enabled, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp).floatingGlass(p, CircleShape),
                 colors = ButtonDefaults.textButtonColors(contentColor = p.inkPrimary)
@@ -682,8 +674,8 @@ private fun VisibleReadReceipt(timeline: ChatTimeline, row: ChatChannel?, list: 
         maxOf(row.memberRead ?: 0, state.readThrough[id] ?: 0) >= latest || state.pendingReads[id] != null) return
     val atEnd by remember(list, latest) {
         derivedStateOf {
-            !list.isScrollInProgress && !list.canScrollForward && list.layoutInfo.viewportSize.height > 0 &&
-                list.layoutInfo.visibleItemsInfo.lastOrNull()?.key == latest
+            !list.isScrollInProgress && list.atLatestMessage && list.layoutInfo.viewportSize.height > 0 &&
+                list.layoutInfo.visibleItemsInfo.firstOrNull()?.key == latest
         }
     }
     if (!atEnd) return
@@ -718,10 +710,13 @@ private fun ChatMessages(
     older: () -> Unit
 ) {
     val p = LocalPalette.current
-    val rows = timeline.messages
+    // Keep the model chronological. Older pages extend the far end without moving visible keys.
+    val rows = remember(timeline.messages) { timeline.messages.asReversed() }
+    // Capture both together so the pager cannot vanish a measure before the older rows arrive.
+    val hasEarlier = timeline.more
     val scope = rememberCoroutineScope()
     var highlighted by remember { mutableStateOf<Long?>(null) }
-    val messageIndices = remember(rows) { rows.mapIndexed { i, msg -> msg.id to i + 1 }.toMap() }
+    val messageIndices = remember(rows) { rows.mapIndexed { i, msg -> msg.id to i }.toMap() }
     LaunchedEffect(highlighted) {
         if (highlighted != null) {
             delay(1100)
@@ -729,38 +724,42 @@ private fun ChatMessages(
         }
     }
     LazyColumn(Modifier.fillMaxSize().background(p.cardSurface), state = list,
+        reverseLayout = true, verticalArrangement = Arrangement.Top,
         contentPadding = PaddingValues(start = 14.dp, end = 16.dp, bottom = 16.dp)) {
-        item(key = "older") {
-            if (timeline.more) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                TextButton(older, enabled = timeline.task == null) {
-                    Text(if (timeline.task == ChatTask.EARLIER) "正在加载…" else "查看更早的消息", color = p.inkSecondary)
+        itemsIndexed(rows, key = { _, msg -> msg.id }) { index, msg ->
+            val prior = rows.getOrNull(index + 1)
+            val date = chatTime(msg.date, day = true)
+            val differentDay = date.isNotEmpty() && (prior == null || chatTime(prior.date, day = true) != date)
+            // A single placeable keeps the day separator above its bubble in reverse layout.
+            Column {
+                if (differentDay) Row(Modifier.fillMaxWidth().padding(top = 17.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    HorizontalDivider(Modifier.weight(1f), .5.dp, p.hairline)
+                    Text(date, Modifier.padding(horizontal = 12.dp), fontSize = 11.5.sp, lineHeight = 15.sp, color = p.inkTertiary)
+                    HorizontalDivider(Modifier.weight(1f), .5.dp, p.hairline)
+                }
+                val grouped = !differentDay && prior?.author == msg.author && runCatching {
+                    (Instant.parse(msg.date).epochSecond - Instant.parse(prior.date).epochSecond) in 0..300
+                }.getOrDefault(false)
+                val original = msg.quote?.let { messageIndices[it.id] }
+                ChatMessageRow(msg, timeline.state.owner.equals(msg.author, true), grouped, channel,
+                    highlighted == msg.id, openUrl, if (original == null) null else ({
+                        scope.launch {
+                            if (list.layoutInfo.visibleItemsInfo.none { it.index == original }) list.scrollToItem(original)
+                            highlighted = msg.quote?.id
+                        }
+                    })) {
+                    if (timeline.task != ChatTask.SEND) {
+                        timeline.state.replies[timeline.id] = msg.asQuote()
+                        timeline.editor.requestFocus()
+                    }
                 }
             }
         }
-        itemsIndexed(rows, key = { _, msg -> msg.id }) { index, msg ->
-            val prior = rows.getOrNull(index - 1)
-            val date = chatTime(msg.date, day = true)
-            val differentDay = date.isNotEmpty() && (prior == null || chatTime(prior.date, day = true) != date)
-            if (differentDay) Row(Modifier.fillMaxWidth().padding(top = 17.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                HorizontalDivider(Modifier.weight(1f), .5.dp, p.hairline)
-                Text(date, Modifier.padding(horizontal = 12.dp), fontSize = 11.5.sp, lineHeight = 15.sp, color = p.inkTertiary)
-                HorizontalDivider(Modifier.weight(1f), .5.dp, p.hairline)
-            }
-            val grouped = !differentDay && prior?.author == msg.author && runCatching {
-                (Instant.parse(msg.date).epochSecond - Instant.parse(prior.date).epochSecond) in 0..300
-            }.getOrDefault(false)
-            val original = msg.quote?.let { messageIndices[it.id] }
-            ChatMessageRow(msg, timeline.state.owner.equals(msg.author, true), grouped, channel,
-                highlighted == msg.id, openUrl, if (original == null) null else ({
-                    scope.launch {
-                        if (list.layoutInfo.visibleItemsInfo.none { it.index == original }) list.scrollToItem(original)
-                        highlighted = msg.quote?.id
-                    }
-                })) {
-                if (timeline.task != ChatTask.SEND) {
-                    timeline.state.replies[timeline.id] = msg.asQuote()
-                    timeline.editor.requestFocus()
+        if (hasEarlier) item(key = "older") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                TextButton(older, enabled = timeline.task == null) {
+                    Text(if (timeline.task == ChatTask.EARLIER) "正在加载…" else "查看更早的消息", color = p.inkSecondary)
                 }
             }
         }
