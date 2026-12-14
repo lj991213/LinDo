@@ -43,6 +43,22 @@ internal fun resolveDiscourseTopicUnread(
     )
 }
 
+internal fun isTopicUnreadInFeed(topic: TopicSummary): Boolean {
+    val visited = ScreenTrackEngine.isTopicVisitedLocally(topic.id)
+    val floor = maxOf(
+        ScreenTrackEngine.getLocalViewedMaxFloor(topic.id),
+        LinuxDoRepository.getServerConfirmedReadFloor(topic.id) ?: 0
+    )
+    return resolveDiscourseTopicUnread(
+        rawUnseen = topic.unseen,
+        rawUnreadPosts = topic.unreadPosts,
+        highestPostNumber = topic.highestPostNumber,
+        postsCount = topic.postsCount,
+        visitedLocally = visited,
+        effectiveReadFloor = floor
+    ).isUnread
+}
+
 @Composable
 internal fun rememberTopicUnreadInFeed(topic: TopicSummary): Boolean {
     return remember(
@@ -55,19 +71,7 @@ internal fun rememberTopicUnreadInFeed(topic: TopicSummary): Boolean {
         derivedStateOf {
             ScreenTrackEngine.localReadVersion
             LinuxDoRepository.readTopicsVersion
-            val visited = ScreenTrackEngine.isTopicVisitedLocally(topic.id)
-            val floor = maxOf(
-                ScreenTrackEngine.getLocalViewedMaxFloor(topic.id),
-                LinuxDoRepository.getServerConfirmedReadFloor(topic.id) ?: 0
-            )
-            resolveDiscourseTopicUnread(
-                rawUnseen = topic.unseen,
-                rawUnreadPosts = topic.unreadPosts,
-                highestPostNumber = topic.highestPostNumber,
-                postsCount = topic.postsCount,
-                visitedLocally = visited,
-                effectiveReadFloor = floor
-            ).isUnread
+            isTopicUnreadInFeed(topic)
         }
     }.value
 }

@@ -2,27 +2,14 @@
 // Run the shipped JS templates with real browser fetch and HTTPS. Only the
 // forum origin is substituted. Rust/Kotlin hosts and OS WebViews are not run.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash, X509Certificate } from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
-import os from "node:os";
 import path from "node:path";
 import { launchChrome } from "../network-chaos-lab/cdp-client.mjs";
 import { startChaosEdgeServer } from "../network-chaos-lab/chaos-edge.mjs";
 import { startKernelLink } from "./netns-lab.mjs";
 import { openLivePage } from "./live-smoke.mjs";
-
-function fixtureTls() {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(),"lindo-tls-"));
-  try {
-    const key = path.join(temp,"key.pem");
-    const cert = execFileSync("openssl", ["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
-      "-subj","/CN=localhost","-keyout",key], {stdio:["ignore","pipe","ignore"]});
-    const spki = new X509Certificate(cert).publicKey.export({type:"spki",format:"der"});
-    return {tls:{cert,key:fs.readFileSync(key)}, pin:createHash("sha256").update(spki).digest("base64")};
-  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
-}
+import { fixtureTls } from "./netns-tls.mjs";
 
 function extract(file, start, end) {
   const raw = fs.readFileSync(new URL("../../"+file,import.meta.url),"utf8");

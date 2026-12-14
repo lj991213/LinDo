@@ -690,7 +690,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertEquals("站点安全检查返回 HTTP 429，请稍后再试", error.message)
         assertEquals(3, posts.get())
         assertTrue(LinDoDiagnosticLogger.snapshotEntries().any { it.tag == "PostSubmit" &&
-            "targetDispatched=true, source=target, status=429, retryAfter=60" in it.summary })
+            "targetDispatched=true, source=target, status=429, effectiveRetryAfter=60" in it.summary })
         assertTrue(LinuxDoRepository.serverRateLimitUntilMs.value - System.currentTimeMillis() in 55_000L..60_000L)
     }
 
@@ -1152,6 +1152,48 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertEquals(403, executeViaBridgeSync(url)?.first)
         assertEquals(1, modalRequests.get())
         assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+    }
+
+    @Test
+    fun manualReloadRetainsChallengeUntilFreshClearanceSettles() {
+        seedLoggedInPrefsAndCookies(initialCf = "fixture_old")
+        val result = AtomicReference<VerificationDialogResult?>()
+        val loads = java.util.concurrent.atomic.AtomicInteger()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, request ->
+            when {
+                request.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && request.isForMainFrame -> {
+                    if (loads.incrementAndGet() == 1) challengeResp(429)
+                    else htmlResp(200, "OK",
+                        "<html><body data-discourse-setup><div id='main-outlet'>Forum</div></body></html>")
+                }
+                request.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { PlatformSessionRecovery.openEmbeddedVerifyModal!!.invoke(result::set) }
+        composeRule.waitUntil(12_000) {
+            LinDoDiagnosticLogger.snapshotEntries().any {
+                it.tag == "SiteVerify" && it.summary.contains("status=429, challenge=true")
+            }
+        }
+        // The pending card hides its children until it expands. Wait for the
+        // visible control so a tap cannot accidentally just expand the card.
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithTag(VerificationModalTestTags.REFRESH_BUTTON).fetchSemanticsNodes().size == 1
+        }
+        composeRule.onNodeWithTag(VerificationModalTestTags.REFRESH_BUTTON).performClick()
+        composeRule.waitUntil(10_000) { loads.get() == 2 }
+        assertEquals(null, result.get())
+        mainHandler.post {
+            MainActivity.currentWebViewCookieManager().setCookie(
+                "https://linux.do", "cf_clearance=fixture_after_reload; Path=/; Secure")
+        }
+        composeRule.waitUntil(16_000) { result.get() != null }
+        assertEquals(VerificationDialogResult.Passed, result.get())
+        assertEquals(2, loads.get())
+        composeRule.onNodeWithText("返回原页面").assertDoesNotExist()
     }
 
     @Test

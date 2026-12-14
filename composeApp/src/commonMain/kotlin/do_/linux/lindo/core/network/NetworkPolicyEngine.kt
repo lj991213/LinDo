@@ -398,6 +398,7 @@ class Cf429AdaptiveClassifier {
     private var backoffUntilMs = 0L
     private var operation: String? = null
     private var manualUntil = 0L
+    private var earlyRetryUsed = false
 
     @Synchronized
     fun markManualRetry(nowMs: Long = System.currentTimeMillis()) {
@@ -407,6 +408,8 @@ class Cf429AdaptiveClassifier {
     @Synchronized
     fun consumeRetry(target: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (target == null || target != operation || nowMs >= manualUntil) return false
+        if (nowMs < backoffUntilMs && earlyRetryUsed) return false
+        earlyRetryUsed = nowMs < backoffUntilMs
         manualUntil = 0L
         return true
     }
@@ -417,6 +420,7 @@ class Cf429AdaptiveClassifier {
             val repeat = manual && target != null && target == operation
             operation = target
             manualUntil = 0L
+            earlyRetryUsed = false
             if (!repeat) consecutiveHits = 0
             val wait = if (repeat) REPEAT_BACKOFF_MS else FIRST_BACKOFF_MS
             backoffUntilMs = nowMs + wait
@@ -449,6 +453,7 @@ class Cf429AdaptiveClassifier {
     fun reset() {
         operation = null
         manualUntil = 0L
+        earlyRetryUsed = false
         consecutiveHits = 0
         backoffUntilMs = 0L
     }

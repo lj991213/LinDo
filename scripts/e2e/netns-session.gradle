@@ -1,0 +1,28 @@
+// Opt-in init script. It leaves the APK, test source sets and app dependencies unchanged.
+gradle.projectsEvaluated {
+    def app = gradle.rootProject.findProject(':composeApp')
+    if (app == null) return
+    def tests = app.tasks.getByName('testDebugUnitTest')
+    def out = app.layout.buildDirectory.dir('netns-session').get().asFile
+    def compiler = app.configurations.getByName('kotlinCompilerClasspath')
+    app.tasks.register('compileNetworkSessionReplay', JavaExec) {
+        dependsOn tests.taskDependencies.getDependencies(tests)
+        classpath = compiler
+        mainClass = 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
+        doFirst {
+            def mainJar = tests.classpath.files.find { it.path.endsWith('bundleDebugClassesToRuntimeJar/classes.jar') }
+            if (!mainJar) throw new GradleException('Android debug runtime classes not found')
+            args '-no-stdlib', '-no-reflect', '-jvm-target', '17', '-cp', tests.classpath.filter { it.exists() }.asPath,
+                 '-Xfriend-paths=' + mainJar, '-d', out, app.rootProject.file('scripts/e2e/NetworkSessionReplay.kt')
+        }
+    }
+    app.tasks.register('replayNetworkSession', Exec) {
+        dependsOn 'compileNetworkSessionReplay'
+        workingDir app.rootDir
+        doFirst {
+            environment 'LINDO_REPLAY_CP', app.files(out, tests.classpath).asPath
+            environment 'LINDO_JAVA', new File(System.getProperty('java.home'), 'bin/java')
+        }
+        commandLine 'node', 'scripts/e2e/run-netns-session.mjs'
+    }
+}

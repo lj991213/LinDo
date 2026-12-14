@@ -6,6 +6,8 @@ package do_.linux.lindo.core.copy
 enum class LinDoMessagesCopy(override val text: String) : LinDoCopyEntry {
     // 消息中心与通知抽屉
     MESSAGES_TITLE("消息"),
+    LATEST_UNREAD("最新未读"),
+    BACK_TO_TOP("回到顶部"),
     NOTIFICATIONS_TITLE("通知"),
     MANAGE_PRIVATE_MESSAGES("管理私信"),
     MARK_ALL_AS_READ("全部标为已读"),

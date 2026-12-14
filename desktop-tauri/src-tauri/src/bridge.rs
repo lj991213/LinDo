@@ -557,6 +557,7 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
                         p === '/chat' || p === '/chat.json' || p.startsWith('/chat/') ||
                         p.startsWith('/my/') ||
                         p === '/unread.json' || p === '/new.json' || p === '/read.json' || p === '/posted.json' ||
+                        p === '/search.json' || p === '/search/query.json' || p === '/u/search/users.json' ||
                         p === '/session/current.json' ||
                         (p.startsWith('/u/') && (p.endsWith('/bookmarks.json') || p.includes('/preferences/') || p.endsWith('/emails.json')));
                 } catch (_) { return false; }
@@ -2091,6 +2092,8 @@ struct BridgeRuntime {
     rate_limit_epoch: u64,
     fg_challenge_until: Option<Instant>,
     fg_challenge_operation: Option<u64>,
+    early_retry_until: Option<Instant>,
+    uncertain_session: Option<([u8; 32], Instant)>,
     bg_challenge_until: Option<Instant>,
     media_cooldown_until: Option<Instant>,
     challenge_429_streak: u32,
@@ -2110,7 +2113,7 @@ impl BridgeRuntime {
         if !background { return false; }
         let Some(path) = url.strip_prefix("https://linux.do/") else { return false };
         let path = path.split(['?', '#']).next().unwrap_or_default();
-        if method == "POST" { return path == "topics/timings"; }
+        if method == "POST" { return matches!(path, "topics/timings" | "drafts.json"); }
         method == "GET" && (matches!(path,
             "latest.json" | "new.json" | "unread.json" | "session/current.json"
             | "notifications.json" | "chat/api/me/channels")
@@ -2130,6 +2133,41 @@ impl BridgeRuntime {
             else { return self.extend_rate_limit(now, wait); };
         let until = now + wait;
         *slot = Some(slot.map_or(until, |old| old.max(until)));
+    }
+
+    fn note_probe_fault(&mut self, evidence: &Value, now: Instant) -> bool {
+        let fault = &evidence["fault"];
+        let status = fault["status"].as_u64().unwrap_or_default();
+        let challenge = fault["challenge"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("challenge"))
+            || fault["htmlChallenge"] == true;
+        if status != 429 && !challenge { return false; }
+        let wait = server_wait_hint(fault, (now_epoch_ms() / 1000) as i64);
+        if let Some((ms, _)) = wait { self.record_wait(now, ms, true, false); }
+        if challenge {
+            self.pause_background(now + Duration::from_secs(30));
+        } else if wait.is_none() {
+            self.record_wait(now, 30_000, true, false);
+        }
+        true
+    }
+
+    fn pause_background(&mut self, until: Instant) {
+        self.bg_challenge_until = Some(self.bg_challenge_until.map_or(until, |old| old.max(until)));
+    }
+
+    fn writes_paused(&self, key: Option<[u8; 32]>, now: Instant) -> bool {
+        self.uncertain_session.is_some_and(|(owner, until)| key == Some(owner) && now < until)
+    }
+
+    // Called exactly once per logical request. A second click in the same
+    // challenge window cannot acquire a second early dispatch.
+    fn claim_retry(&mut self, now: Instant, operation: Option<u64>, requested: bool) -> bool {
+        if !requested || self.rate_limit_response(now).is_some() { return false; }
+        if self.fg_challenge_until.is_none_or(|until| now >= until) { return true; }
+        if operation.is_none() || operation != self.fg_challenge_operation ||
+            self.early_retry_until == self.fg_challenge_until { return false; }
+        self.early_retry_until = self.fg_challenge_until;
+        true
     }
 
     fn begin_expiry_check(&mut self, key: [u8; 32], now: Instant) -> bool {
@@ -2278,6 +2316,8 @@ impl BridgeEngine {
                 rate_limit_epoch: 0,
                 fg_challenge_until: None,
                 fg_challenge_operation: None,
+                early_retry_until: None,
+                uncertain_session: None,
                 bg_challenge_until: None,
                 media_cooldown_until: None,
                 challenge_429_streak: 0,
@@ -3799,11 +3839,11 @@ impl BridgeEngine {
         Ok((found_t.is_some(), cookies_val))
     }
 
-    async fn log_reply_session(&self, app: &AppHandle, generation: u64) {
+    async fn log_reply_session(&self, app: &AppHandle, generation: u64) -> Option<bool> {
         let baseline = self.inner.lock().unwrap().last_user_window.clone();
         let Some(baseline) = baseline.filter(|s| s.generation == generation) else {
             emit_diag(app, "INFO", "AUTH", "ReplySession", "回复即将发送，本账号还没有验证窗口记录", None);
-            return;
+            return Self::browser_session_token().await.map(|tokens| tokens.is_some());
         };
         let marker = native_call("evaluate", json!({"isolated":true,
             "script":"(() => {try { return sessionStorage.getItem('__lindoUserWindow'); } catch (_) { return null; }})()"}), 4).await;
@@ -3826,6 +3866,7 @@ impl BridgeEngine {
         emit_diag(app, "INFO", "AUTH", "ReplySession", "回复发送前的浏览器会话",
             Some(&format!("window={} tab={tab} accountGen={generation} _t={} _forum_session={} _rt={} cf_clearance={}",
             baseline.window, state("_t"), state("_forum_session"), state("_rt"), state("cf_clearance"))));
+        current.as_ref().map(|cookies| cookies.contains_key("_t"))
     }
 
     fn upsert_saved_account(
@@ -3905,7 +3946,7 @@ impl BridgeEngine {
         }
         if challenge {
             let until = now + Duration::from_secs(30);
-            rt.bg_challenge_until = Some(rt.bg_challenge_until.map_or(until, |old| old.max(until)));
+            rt.pause_background(until);
         }
     }
 
@@ -4070,6 +4111,11 @@ impl BridgeEngine {
         } else {
             compute_bridge_timeouts(!is_write, is_background, is_timings_req)
         };
+        // Optional polls and private reads must not fan out into a JS guest read,
+        // a native replay and a separate session confirmation on a single denial.
+        let single_auth_read = is_background || matches!(url.split('?').next().unwrap_or(url),
+            "https://linux.do/read.json" | "https://linux.do/search.json" |
+            "https://linux.do/search/query.json" | "https://linux.do/u/search/users.json");
         let build_script = |force_no_store: bool| -> String {
             build_http_bridge_script(
                 url,
@@ -4080,7 +4126,7 @@ impl BridgeEngine {
                 force_no_store,
                 &csrf_owner,
                 bridge_timeouts,
-                false,
+                single_auth_read,
             )
         };
 
@@ -4101,6 +4147,10 @@ impl BridgeEngine {
             && (url.starts_with("https://linux.do/session/current.json")
                 || url.starts_with("https://linux.do/notifications.json")
                 || url.starts_with("https://linux.do/chat/api/me/channels"));
+        let explicit_retry = self.inner.lock().unwrap().claim_retry(Instant::now(), operation, explicit_retry);
+        let guard_write = is_write && !in_verification && !url.contains("/session/otp/") &&
+            !url.contains("/user-api-key") && !is_logout_exempt_from_session_recovery(&method_upper, url);
+        if guard_write { self.check_write_session(session_gen)?; }
         let mut budget = AttemptBudget::for_request(idempotent);
         let mut call_deadline = CallDeadline::for_request(idempotent, is_background, Instant::now());
         let mut auth_replayed = false;
@@ -4265,8 +4315,14 @@ impl BridgeEngine {
                 }
                 // Bootstrap may have navigated since the request started. Bind the response to the document that sent it.
                 navigation = self.nav_nonce_seq.load(Ordering::Acquire);
-                if method_upper == "POST" && url == "https://linux.do/posts.json" && form.as_ref().is_some_and(|f| f.contains_key("topic_id")) {
-                    self.log_reply_session(app, session_gen).await;
+                if creating_post && is_logged_in && self.log_reply_session(app, session_gen).await == Some(false) {
+                    emit_diag(app, "WARN", "AUTH", "WriteSession", "浏览器缺少登录凭据，未提交内容",
+                        Some("local=true sent=false reason=browser_session_missing"));
+                    return Err("浏览器登录状态已丢失，本次操作未发送。请重新登录后重试".into());
+                }
+                if guard_write { self.check_write_session(session_gen)?; }
+                if let Some(response) = dispatch_backoff(&self.inner.lock().unwrap()) {
+                    return Ok(response);
                 }
                 native_call(
                     "evaluate",
@@ -4389,7 +4445,7 @@ impl BridgeEngine {
                 return Ok(local);
             }
             if idempotent
-                && !passive_auth_read
+                && !single_auth_read
                 && !auth_replayed
                 && is_logged_in
                 && !is_timings_req
@@ -4445,8 +4501,10 @@ impl BridgeEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if !in_verification
-            && !passive_auth_read
+            && !single_auth_read
             && !auth_replayed
+            && eval_res["status"].as_u64().is_some_and(|s| (200..300).contains(&s))
+            && eval_res["challenge"].as_str().is_none_or(str::is_empty)
             && is_logged_in
             && !logged_out_hdr.is_empty()
             && !is_logout_exempt_from_session_recovery(&method_upper, url)
@@ -4529,7 +4587,7 @@ impl BridgeEngine {
                 let is_action_only_write_429 =
                     is_write && !is_challenge && body.trim_start().starts_with('{');
                 let mut rt = self.inner.lock().unwrap();
-                if !is_timings_req && !is_action_only_write_429 {
+                if !is_timings_req && (is_background || !is_action_only_write_429) {
                     rt.record_wait(now, ms, is_background, false);
                 }
             }
@@ -4574,7 +4632,7 @@ impl BridgeEngine {
                 } else {
                     30
                 };
-                rt.bg_challenge_until = Some(now + Duration::from_secs(bg_cool_secs));
+                rt.pause_background(now + Duration::from_secs(bg_cool_secs));
             } else {
                 if !is_challenge_429 {
                     self.cf_authority
@@ -4739,6 +4797,11 @@ impl BridgeEngine {
         if !in_verification && is_logged_in && method_upper == "GET" && url == "https://linux.do/session/current.json" {
             if let Some((username, _)) = self.passive_identity(session_gen, request_navigation) {
                 if let Some(needed) = Self::session_login_hint(&eval_res, &username) {
+                    if !needed {
+                        let key = self.session_recovery_key(session_gen, request_navigation);
+                        let mut rt = self.inner.lock().unwrap();
+                        if rt.writes_paused(key, Instant::now()) { rt.uncertain_session = None; }
+                    }
                     let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": needed }));
                 }
             }
@@ -5115,6 +5178,7 @@ impl BridgeEngine {
     async fn observe_guest_session(&self, app: &AppHandle, generation: u64, navigation: u64, visible_page: bool) -> Option<ConfirmedGuestSession> {
         let identity = self.passive_identity(generation, navigation)?;
         let source = if visible_page { "site_window" } else { "background" };
+        let key = self.session_recovery_key(generation, navigation)?;
         let Some(browser_token) = Self::browser_session_token().await?.filter(|v| !v.is_empty()) else {
             // Browser cookie store has NO `_t` at all — never mistake a client-side cookie miss for an official logout!
             emit_diag(
@@ -5127,6 +5191,7 @@ impl BridgeEngine {
             );
             return None;
         };
+        if !visible_page && !self.passive_probe_allowed() { return None; }
         let confirm = include_str!("confirm-session-expiry.js");
         // Always pass `false` so confirm-session-expiry fetches BOTH a fresh `/session/current.json` AND a fresh `GET /`
         // document while `_t` is verified in the cookie store, never trusting a stale pre-seed Turnstile document.
@@ -5135,6 +5200,8 @@ impl BridgeEngine {
         let status = evidence["status"].as_u64().map(|code| code.to_string()).unwrap_or_else(|| "unknown".into());
         let session_guest = evidence["sessionGuest"].as_bool() == Some(true);
         let page_guest = evidence["pageGuest"].as_bool();
+        if self.session_recovery_key(generation, navigation) != Some(key) { return None; }
+        self.record_probe_outcome(app, key, &evidence);
         let page = match page_guest { Some(true) => "guest", Some(false) => "unconfirmed", None => "unchecked" };
         emit_diag(app, "INFO", "AUTH", "SessionCheck", "核对站点登录状态",
             Some(&format!("source={source} status={status} browserHasT=true sessionGuest={session_guest} page={page}")));
@@ -5163,6 +5230,9 @@ impl BridgeEngine {
                         return None;
                     };
                     let fb_evidence = native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.unwrap_or(Value::Null);
+                    if let Some(current) = self.session_recovery_key(generation, navigation) {
+                        self.record_probe_outcome(app, current, &fb_evidence);
+                    }
                     let fb_status = fb_evidence["status"].as_u64().map(|code| code.to_string()).unwrap_or_else(|| "unknown".into());
                     let fb_outcome = Self::classify_session_probe_outcome(
                         Some(&fb_browser_token),
@@ -5240,12 +5310,39 @@ impl BridgeEngine {
         Some(ConfirmedGuestSession { generation, navigation, identity, browser_token })
     }
 
+    fn passive_probe_allowed(&self) -> bool {
+        let rt = self.inner.lock().unwrap();
+        let now = Instant::now();
+        !rt.verifying && rt.request_backoff_for(now, None).is_none() && rt.background_backoff(now).is_none()
+    }
+
+    fn record_probe_outcome(&self, app: &AppHandle, key: [u8; 32], evidence: &Value) {
+        let now = Instant::now();
+        let mut rt = self.inner.lock().unwrap();
+        if evidence["sessionGuest"] == true && evidence["pageGuest"].is_null() {
+            rt.uncertain_session = Some((key, now + Duration::from_secs(30)));
+        } else if evidence["authenticated"] == true && rt.writes_paused(Some(key), now) {
+            rt.uncertain_session = None;
+        }
+        if !rt.note_probe_fault(evidence, now) { return; }
+        drop(rt);
+        let fault = &evidence["fault"];
+        let stage = if fault["stage"] == "home" { "home" } else { "session" };
+        let status = fault["status"].as_u64().unwrap_or_default();
+        if status == 429 { self.api_pacer.lock().unwrap().on_rate_limit(now); }
+        let header = fault["challenge"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("challenge"));
+        let html = fault["htmlChallenge"] == true;
+        let wait = server_wait_hint(fault, (now_epoch_ms() / 1000) as i64);
+        emit_diag(app, "WARN", "AUTH", "SessionCheck", "会话检查遇到限制，暂停后台请求",
+            Some(&format!("stage={stage} status={status} cfHeader={header} htmlChallenge={html} wait={wait:?}")));
+    }
+
     async fn confirm_passive_expiry(
         &self, app: &AppHandle, generation: u64, navigation: u64, key: [u8; 32], restore: bool,
     ) {
         let current = || self.session_recovery_key(generation, navigation) == Some(key)
             && !self.inner.lock().unwrap().verifying;
-        if !current() { return; }
+        if !current() || !self.passive_probe_allowed() { return; }
         let needs_seed = restore
             || Self::browser_session_token()
                 .await
@@ -5255,7 +5352,7 @@ impl BridgeEngine {
             if self.seed_session_verified(true).await.is_err() || !current() { return; }
             // Match Android's confirmation interval, outside all locks.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !current() || self.inner.lock().unwrap().request_backoff_for(Instant::now(), None).is_some() {
+            if !current() || !self.passive_probe_allowed() {
                 return;
             }
         }
@@ -5310,7 +5407,16 @@ impl BridgeEngine {
         let _ = app.emit("lindo://state-updated", ());
     }
 
+    fn check_write_session(&self, generation: u64) -> Result<(), String> {
+        let key = self.session_recovery_key(generation, self.nav_nonce_seq.load(Ordering::Acquire));
+        if self.inner.lock().unwrap().writes_paused(key, Instant::now()) {
+            return Err("登录状态暂时无法确认，本次操作未发送。请检查登录状态后重试".into());
+        }
+        Ok(())
+    }
+
     fn check_upload_runtime_guard(&self) -> Result<Option<SiteHttpResponse>, String> {
+        self.check_write_session(self.session_generation.load(Ordering::Acquire))?;
         let rt = self.inner.lock().unwrap();
         if rt.login_window_open {
             return Err("正在确认登录账号，请稍后再试".to_string());
@@ -8586,6 +8692,41 @@ mod tests {
         assert_eq!(original, key(1, "https://linux.do/t/42.json?track_visit=true"));
         assert_ne!(original, key(2, "https://linux.do/t/42.json"));
         assert_ne!(original, key(1, "https://linux.do/t/42.json?filter=summary"));
+    }
+
+    #[test]
+    fn session_probe_429s_pause_drafts_without_claiming_verification_or_shortening_wait() {
+        let engine = BridgeEngine::new(PersistedState::default());
+        let now = Instant::now();
+        let mut rt = engine.inner.lock().unwrap();
+        assert!(BridgeRuntime::is_passive_poll(true, "POST", "https://linux.do/drafts.json"));
+        assert!(!rt.note_probe_fault(&json!({"status":404,"sessionGuest":true}), now));
+        assert!(rt.note_probe_fault(&json!({"fault":{"status":429,"stage":"home","challenge":"challenge"}}), now));
+        assert!(rt.background_backoff(now).unwrap().is_challenge);
+        assert!(!rt.cf_attention_notified);
+        assert!(rt.request_backoff_for(now, None).is_none());
+        rt.pause_background(now + Duration::from_secs(10));
+        assert!(rt.background_backoff(now + Duration::from_secs(20)).is_some());
+        assert!(rt.note_probe_fault(&json!({"fault":{"status":429,"retryAfter":"0","rateLimitReset":"75"}}), now));
+        assert!(rt.background_backoff(now + Duration::from_secs(35)).is_some());
+        assert!(rt.background_backoff(now + Duration::from_secs(76)).is_none());
+        rt.uncertain_session = Some(([1; 32], now + Duration::from_secs(30)));
+        assert!(rt.writes_paused(Some([1; 32]), now));
+        assert!(!rt.writes_paused(Some([2; 32]), now));
+        assert!(!rt.writes_paused(Some([1; 32]), now + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn first_matching_explicit_retry_only_per_challenge() {
+        let engine = BridgeEngine::new(PersistedState::default());
+        let now = Instant::now();
+        engine.record_operation_challenge(true, None, false, now, Some(17), false);
+        let mut rt = engine.inner.lock().unwrap();
+        assert!(!rt.claim_retry(now, Some(17), false));
+        assert!(!rt.claim_retry(now, Some(18), true));
+        assert!(rt.claim_retry(now, Some(17), true));
+        assert!(!rt.claim_retry(now, Some(17), true));
+        assert!(rt.claim_retry(now + Duration::from_secs(31), Some(17), true));
     }
 
     #[test]

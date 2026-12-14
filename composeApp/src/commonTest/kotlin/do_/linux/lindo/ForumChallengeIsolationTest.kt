@@ -314,4 +314,80 @@ class ForumChallengeIsolationTest {
         assertTrue(full.contains("signed in"))
         assertTrue(full.contains("network-only sample"))
     }
+
+    @Test fun rejectedReplyThenChallengedHomeStopsDraftBurstWithoutLoggingOutOrResending() = runBlocking {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        auth.webViewHttpExecutor = { url, method, _, _ ->
+            val path = url.substringAfter("linux.do").substringBefore('?')
+            sent += "$method $path"
+            when (path) {
+                "/posts.json" -> 403 to """{"error_type":"not_logged_in","errors":["login required"]}"""
+                "/session/current.json" -> 404 to ""
+                else -> hit
+            }
+        }
+        assertFails { repo.createPost(1, "fixture") }
+        kotlinx.coroutines.withTimeout(8000L) {
+            while (!repo.isBackgroundChallengeCooldownActive()) kotlinx.coroutines.delay(20)
+        }
+        repeat(3) { assertFails { repo.saveCloudDraft("topic_1", 0, "fixture", topicId = 1) } }
+        assertEquals(listOf("POST /posts.json", "GET /session/current.json", "GET /session/current.json", "GET /"), sent.toList())
+        assertTrue(auth.isAuthorized())
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+        // Reaching the forum proves connectivity only. A private session is a separate fact.
+        repo.clearLocalChallengeRateLimitCooldown()
+        assertFailsWith<ApiMutationException> { repo.createPost(1, "fixture") }
+        assertFails { repo.saveCloudDraft("topic_1", 0, "fixture", topicId = 1) }
+        assertEquals(4, sent.size)
+        CookieSentinel.ingestRawCookieString("_t=rotated", domain = "linux.do", hostOnly = true)
+        auth.webViewHttpExecutor = { _, method, _, _ -> sent += "$method /drafts.json"; 200 to """{"draft_sequence":1}""" }
+        repo.saveCloudDraft("topic_1", 0, "fixture", topicId = 1)
+        assertEquals(5, sent.size)
+        assertTrue(LinDoDiagnosticLogger.buildExportReport().contains("sent=false reason=challenge"))
+    }
+
+    @Test fun backgroundChallengeStopsWritesEvenWithoutPriorAuthDenial() = runBlocking {
+        auth.webViewHttpExecutor = { url, _, _, _ -> calls += url; hit }
+        repo.confirmHomeSession()
+        repeat(3) { assertFails { repo.saveCloudDraft("topic_1", 0, "draft", topicId = 1) } }
+        assertEquals(1, calls.size)
+        assertNull(repo.backgroundDispatchPause("DELETE", "https://linux.do/session/alpha"))
+        assertFalse(repo.isRateLimitedNow())
+    }
+
+    @Test fun automaticRecoveryCannotSpendManualReadRetryOrRearmItWithinOnePause() = runBlocking {
+        val classifier = NetworkPolicyEngine.cf429Classifier
+        val key = challengeReadKey(auth.sessionGeneration, "GET", "https://linux.do/read.json")
+        classifier.challengeBackoff(System.currentTimeMillis(), key, false)
+        repo.noteForegroundChallenge429Cooldown(30_000L)
+        repo.prepareForManualRecovery(explicitRetry = false)
+        assertFalse(classifier.consumeRetry(key))
+        repo.prepareForManualRecovery()
+        assertTrue(classifier.consumeRetry(key))
+        repo.prepareForManualRecovery()
+        assertFalse(classifier.consumeRetry(key))
+    }
+
+    @Test fun reloadAfterChallengeRequiresStableNewClearanceAndDoesNotWaitForPageFinished() {
+        val policy = AndroidVerificationEnginePolicy
+        assertEquals(AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE,
+            policy.evaluateForumDocumentCompletion(false, false, false, false, reloadedAfterChallenge = true))
+        val tracker = AndroidVerificationEnginePolicy.ClearanceSettleTracker(setOf("old"), 0, 1250, 8000)
+        assertFalse(tracker.evaluate("old", 2000))
+        assertFalse(tracker.evaluate("new", 3100))
+        assertTrue(tracker.evaluate("new", 4500))
+        assertEquals("new", tracker.settledClearance)
+        assertTrue(tracker.evaluate("old", 8000))
+        assertNull(tracker.settledClearance)
+        assertEquals(AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.WAIT_FOR_PAGE_FINISH,
+            policy.evaluateForumDocumentCompletion(false, false, true, false))
+    }
+
+    @Test fun cachedAccountCannotSubmitWithoutBrowserCredentialsButApiKeyRemainsUsable() {
+        assertFailsWith<ApiMutationException> { repo.requireBrowserWriteCredential(false, false) }
+        repo.requireBrowserWriteCredential(false, true)
+        repo.requireBrowserWriteCredential(true, false)
+        assertTrue(auth.isAuthorized())
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+    }
 }

@@ -2299,6 +2299,7 @@ export const MessagesView: React.FC<{
   selectedTopicId?: number | null;
   pmRefreshNonce?: number;
   notifRefreshNonce?: number;
+  jumpNonce?: number;
   manualRefreshNonce?: number;
   onRefreshStateChange?: (state: { loading: boolean; failed: boolean }) => void;
   initialComposeRecipient?: string | null;
@@ -2330,6 +2331,7 @@ export const MessagesView: React.FC<{
   selectedTopicId,
   pmRefreshNonce = 0,
   notifRefreshNonce = 0,
+  jumpNonce = 0,
   manualRefreshNonce = 0,
   onRefreshStateChange,
   initialComposeRecipient,
@@ -2844,6 +2846,35 @@ export const MessagesView: React.FC<{
     return classifyNotificationCategory(n) === catFilter;
   });
 
+  const [scrolled, setScrolled] = useState(false);
+  const unreadIndex = subTab === "PM"
+    ? pmList.findIndex((pm) => pm.unseen || pm.unreadPosts > 0)
+    : filteredItems.findIndex((n) => !n.read);
+  const jumpToLatest = useCallback(() => {
+    const root = msgScrollRef.current;
+    if (!root) return;
+    const unread = root.querySelector<HTMLElement>("[data-msg-latest-unread]");
+    // Only scroll this pane. The adjacent reader and any draft keep their positions.
+    root.scrollTop = unread
+      ? Math.max(0, root.scrollTop + unread.getBoundingClientRect().top - root.getBoundingClientRect().top)
+      : 0;
+  }, []);
+  const lastJump = useRef(jumpNonce);
+  const pendingJump = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const list = [subTab, catFilter, pmBox, currentUser?.username].join("/");
+    if (lastJump.current !== jumpNonce) {
+      lastJump.current = jumpNonce;
+      pendingJump.current = list;
+    }
+    if (pendingJump.current !== list || !isAuthorized || subTab === "COMPOSE_PM" || loadError) {
+      pendingJump.current = null;
+    } else if (!loading) {
+      pendingJump.current = null;
+      jumpToLatest();
+    }
+  }, [jumpNonce, isAuthorized, subTab, catFilter, pmBox, currentUser?.username, loading, loadError, jumpToLatest]);
+
   const msgSelectedInList =
     selectedTopicId !== null &&
     subTab !== "COMPOSE_PM" &&
@@ -2901,6 +2932,16 @@ export const MessagesView: React.FC<{
           >
             {isAuthorized && subTab === "PM" && pmBox === "archive" ? "已归档" : "消息"}
           </h2>
+          {isAuthorized && subTab !== "COMPOSE_PM" && !loading && !loadError && (scrolled || unreadIndex > 0) && (
+            <button
+              type="button"
+              onClick={jumpToLatest}
+              className="lindo-no-drag lindo-interactive ml-2 mr-auto whitespace-nowrap rounded-lg px-2 py-1 text-[12px]"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {unreadIndex >= 0 ? "最新未读" : "回到顶部"}
+            </button>
+          )}
           <div className="lindo-no-drag flex items-center gap-1">
             {!isAuthorized ? (
               <button
@@ -3149,7 +3190,11 @@ export const MessagesView: React.FC<{
           </button>
         </div>
       ) : (
-        <div ref={msgScrollRef} className="lindo-scroll flex-1 min-h-0">
+        <div
+          ref={msgScrollRef}
+          className="lindo-scroll flex-1 min-h-0"
+          onScroll={(event) => setScrolled(event.currentTarget.scrollTop > 0)}
+        >
           <div className="lindo-feed-centered-track" style={centeredTrackStyle}>
           {subTab === "COMPOSE_PM" ? (
             <div className="space-y-3 p-4">
@@ -3745,7 +3790,7 @@ export const MessagesView: React.FC<{
               </div>
             ) : (
               <div>
-                {pmList.map((pm) => {
+                {pmList.map((pm, index) => {
                 const contact = pm.recipients[0] ?? pm.originalPoster;
                 const selected = selectedTopicId === pm.id;
                 const canArchiveToggle = pmBox === "inbox" || pmBox === "archive";
@@ -3753,6 +3798,7 @@ export const MessagesView: React.FC<{
                   <React.Fragment key={pm.id}>
                     <div
                       data-msg-topic-id={pm.id}
+                      data-msg-latest-unread={index === unreadIndex || undefined}
                       className="group relative flex w-full items-center"
                       style={{
                         backgroundColor: selected ? "var(--subtle-surface)" : "transparent",
@@ -3892,7 +3938,7 @@ export const MessagesView: React.FC<{
             </div>
           ) : (
             <div>
-              {filteredItems.map((n) => {
+              {filteredItems.map((n, index) => {
                 const selected = Boolean(n.topicId && selectedTopicId === n.topicId);
                 const useCommunityMark =
                   Boolean(n.isConsolidatedReplies) ||
@@ -3960,6 +4006,7 @@ export const MessagesView: React.FC<{
                     <button
                       type="button"
                       data-msg-topic-id={n.topicId || undefined}
+                      data-msg-latest-unread={index === unreadIndex || undefined}
                       onClick={() => {
                         if (!n.read) {
                           setItems((prev) =>

@@ -74,6 +74,7 @@ import {
   ProfileSettingsView,
   isValidSearchQuery,
 } from "../components/SecondaryScreens";
+import { SideRail } from "../components/SideRail";
 import { HomeFeedPane } from "../components/HomeFeedPane";
 import { TopicReaderPane, middleGapsByNextPost } from "../components/TopicReaderPane";
 
@@ -773,6 +774,76 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
 });
 
 describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmarks, Activity & Drafts dedup", () => {
+  it("jumps within the current messages list without opening rows, reloading or touching a draft", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const openTopic = vi.fn();
+    const reads: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd !== "site_request") return {};
+      const path = new URL(args.url).pathname;
+      reads.push(path);
+      if (path === "/notifications.json") {
+        await pending;
+        return jsonResponse({ notifications: [1, 2, 3].map((id) => ({
+          id, read: id === 1, notification_type: 2, topic_id: 200 + id, post_number: 1,
+          data: { display_username: "alice", topic_title: "通知" + id },
+        })) });
+      }
+      return jsonResponse({ topic_list: { topics: [{ id: 99, title: "已读私信", posts_count: 1 }] } });
+    });
+    function MessagesPane() {
+      const [jumpNonce, jump] = React.useReducer((n: number) => n + 1, 0);
+      return React.createElement(React.Fragment, null,
+        React.createElement(SideRail, {
+          isMacos: true, isDark: false, currentTab: "MESSAGES", unreadCount: 2,
+          onSelectTab: vi.fn(), onPublishClick: vi.fn(), onToggleTheme: vi.fn(), onJumpToLatestMessage: jump,
+        }),
+        React.createElement(MessagesView, {
+          jumpNonce, isAuthorized: true, currentUser: CURRENT_USER, selectedTopicId: null,
+          onOpenNotificationTopic: openTopic, onUnreadCleared: vi.fn(), onOpenAuth: vi.fn(), onOpenChat: vi.fn(),
+        })
+      );
+    }
+    const el = mountElement(React.createElement(MessagesPane));
+    const tab = el.querySelector<HTMLButtonElement>('button[title^="消息"]')!;
+    const doubleClick = () => act(() => { tab.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    const root = el.querySelector<HTMLElement>(".lindo-scroll.flex-1")!;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this === root ? 80 : Number(this.dataset.msgTopicId) === 202 ? 150 - root.scrollTop : 0 } as DOMRect;
+    });
+    try {
+      // A double click during initial loading waits for rows, then runs just once.
+      doubleClick();
+      finish();
+      await flushPromises();
+      expect(root.scrollTop).toBe(70);
+      root.scrollTop = 540;
+      act(() => tab.click());
+      expect(root.scrollTop).toBe(540);
+      doubleClick();
+      expect(root.scrollTop).toBe(70);
+      root.scrollTop = 395;
+      act(() => findButtonByText(el, "最新未读")!.click());
+      expect(root.scrollTop).toBe(70);
+      expect(reads).toEqual(["/notifications.json"]);
+      act(() => findButtonByText(el, "私信")!.click());
+      await flushPromises();
+      root.scrollTop = 180;
+      doubleClick();
+      expect(root.scrollTop).toBe(0);
+      expect(reads).toHaveLength(2);
+      act(() => el.querySelector<HTMLButtonElement>('button[aria-label="写私信"]')!.click());
+      root.scrollTop = 120;
+      doubleClick();
+      expect(root.scrollTop).toBe(120);
+      expect(el.querySelector("textarea")).not.toBeNull();
+      expect(openTopic).not.toHaveBeenCalled();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
   it("preserves the mailbox on composer cancel and ignores a late failed archive after switching folders", async () => {
     const reads: string[] = [];
     let writes = 0;

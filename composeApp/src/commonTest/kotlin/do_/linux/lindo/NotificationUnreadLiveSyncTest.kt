@@ -2,6 +2,8 @@ package do_.linux.lindo
 
 import do_.linux.lindo.core.model.UserNotificationItem
 import do_.linux.lindo.core.network.NotificationReadCoordinator
+import do_.linux.lindo.ui.MainTab
+import do_.linux.lindo.ui.MessageTabTaps
 import do_.linux.lindo.ui.UNREAD_BACKOFF_BASE_MS
 import do_.linux.lindo.ui.UNREAD_BACKOFF_MAX_MS
 import do_.linux.lindo.ui.UNREAD_FOREGROUND_POLL_INTERVAL_MS
@@ -13,8 +15,24 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TestTimeSource
 
 class NotificationUnreadLiveSyncTest {
+
+    @Test
+    fun messagesDoubleTapConsumesOnePairAndResetsAcrossTabsOrTimeout() {
+        val time = TestTimeSource()
+        val taps = MessageTabTaps(time)
+        assertFalse(taps.record(MainTab.MESSAGES))
+        time += 451.milliseconds
+        assertFalse(taps.record(MainTab.MESSAGES))
+        assertFalse(taps.record(MainTab.HOME))
+        assertFalse(taps.record(MainTab.MESSAGES))
+        time += 450.milliseconds
+        assertTrue(taps.record(MainTab.MESSAGES))
+        assertFalse(taps.record(MainTab.MESSAGES))
+    }
 
     @AfterTest
     fun tearDown() {

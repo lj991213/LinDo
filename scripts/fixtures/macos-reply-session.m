@@ -59,7 +59,7 @@ static void afterBrowserReset(long long request, const char *json) {
     resetFinished = YES;
 }
 
-static void checkAccountBrowserReset(LindoBridgeHost *host, NSString *origin) {
+static void checkAccountBrowserReset(LindoBridgeHost *host) {
     gHost = host;
     WKHTTPCookieStore *store = host.web.configuration.websiteDataStore.httpCookieStore;
     for (NSString *domain in @[@"connect.linux.do", @"linux.do"]) {
@@ -71,8 +71,10 @@ static void checkAccountBrowserReset(LindoBridgeHost *host, NSString *origin) {
         [store setCookie:cookie completionHandler:^{ saved = YES; }];
         waitFor(^BOOL{ return saved; });
     }
-    gBrowser = [LindoBrowseHost new];
-    [gBrowser openUrl:[NSURL URLWithString:origin] dark:NO];
+    // Only exercise window teardown here. The production browser correctly rejects
+    // loopback HTTP and would open a modal error before the reset could run.
+    gBrowser = [[LindoBrowseHost alloc] initWithDataStore:host.web.configuration.websiteDataStore];
+    [gBrowser presentPage];
     NSWindow *oldWindow = gBrowser.window;
     waitFor(^BOOL{ return oldWindow.isVisible; });
     lindo_bridge_command(1, "{\"method\":\"resetAccountBrowser\"}", afterBrowserReset);
@@ -126,7 +128,7 @@ int main(int argc, const char **argv) {
         require([evaluate(host.web, @"return sessionStorage.fixture", @{}) isEqual:@"same tab"], @"Tab changed");
         require([send(@"draft")[@"status"] integerValue] == 200, @"Manual resend failed");
         require([send(@"next")[@"status"] integerValue] == 200, @"Next reply failed");
-        checkAccountBrowserReset(host, origin);
+        checkAccountBrowserReset(host);
     }
     return 0;
 }

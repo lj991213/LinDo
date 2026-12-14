@@ -991,7 +991,9 @@ class LoginQrAndFoldableSplitRegressionTest {
     @Test fun mobileDeepUnreadBackKeepsNeighbourWhenReadItemDisappears() =
         checkMessageReturn(privateMail = false, unread = true)
 
-    private fun checkMessageReturn(privateMail: Boolean, unread: Boolean = false) = runDesktopComposeUiTest(width = 390, height = 840) {
+    @Test fun mobileDeepAllReadBackCanJumpToTop() = checkMessageReturn(privateMail = false, allRead = true)
+
+    private fun checkMessageReturn(privateMail: Boolean, unread: Boolean = false, allRead: Boolean = false) = runDesktopComposeUiTest(width = 390, height = 840) {
         isAndroidRuntimeOverrideForTest = true
         SavedAccounts.configure(null) {}
         UserApiKeyAuthManager.onSessionAuthenticated(
@@ -1011,8 +1013,9 @@ class LoginQrAndFoldableSplitRegressionTest {
                 val rows = (start..20).joinToString(",") {
                     val i = page * 20 + it
                     val id = if (i == 28) 901 else 1000 + i
-                    if (mailbox) """{"id":$id,"title":"私信第${i}条","unseen":true,"posts_count":2,"highest_post_number":2}"""
-                    else """{"id":${9000 - i},"user_id":42,"notification_type":2,"read":false,"topic_id":$id,
+                    val read = allRead || (!unread && i in 1..2)
+                    if (mailbox) """{"id":$id,"title":"私信第${i}条","unseen":${!read},"posts_count":2,"highest_post_number":2}"""
+                    else """{"id":${9000 - i},"user_id":42,"notification_type":2,"read":$read,"topic_id":$id,
                         "post_number":2,"data":{"display_username":"alice","topic_title":"通知第${i}条"}}"""
                 }
                 val next = if (page < 2) ""","load_more_notifications":"/notifications.json?page=${page + 1}"""" else ""
@@ -1029,6 +1032,8 @@ class LoginQrAndFoldableSplitRegressionTest {
             edt { onNodeWithText("私信").performClick() }
             waitForText("私信第1条")
         }
+        waitForIdle()
+        val firstRowY = edt { onNodeWithText("${label}第1条").fetchSemanticsNode().positionInRoot.y }
         val list = onAllNodes(hasScrollToIndexAction()).onFirst()
         edt { list.performScrollToIndex(19) }
         waitForText("${label}第21条")
@@ -1044,7 +1049,7 @@ class LoginQrAndFoldableSplitRegressionTest {
         val y = position()
         val unseen = SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "未读")
         if (privateMail) edt { onNodeWithTag("pm_open_901").assert(unseen) }
-        val scenario = if (unread) "未读" else label
+        val scenario = if (allRead) "全部已读" else if (unread) "未读" else label
         savePreview("deep-$scenario-before")
         edt { onNodeWithText(target).performClick() }
         waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
@@ -1079,10 +1084,35 @@ class LoginQrAndFoldableSplitRegressionTest {
         waitForText("${label}第41条")
         savePreview("deep-$scenario-next")
         assertEquals(before + "$label-2", requests.toList())
+
+        val jumpLabel = if (allRead) "回到顶部" else "最新未读"
+        val latest = if (privateMail) "私信第3条" else if (unread) "通知第1条" else "通知第0条"
+        val messages = onNode(hasText("消息") and hasClickAction())
+        edt {
+            onNodeWithText(jumpLabel).assertIsDisplayed()
+            messages.performClick()
+            onNodeWithText("${label}第41条").assertIsDisplayed()
+            messages.performClick()
+        }
+        waitForText(latest)
+        waitForIdle()
+        savePreview("deep-$scenario-jump")
+        // The translucent header can keep earlier rows composed underneath it. Compare
+        // the target with the original first row's actual position below the header.
+        val jumpY = edt { onNodeWithText(latest).assertIsDisplayed().fetchSemanticsNode().positionInRoot.y }
+        assertReturnY("jump-$scenario", firstRowY, jumpY)
+        if (privateMail) edt { onNodeWithTag("pm_open_1003").assert(unseen) }
+        edt { list.performScrollToIndex(25) }
+        waitForText(anchor)
+        edt { onNodeWithText(jumpLabel).performClick() }
+        waitForText(latest)
+        assertEquals(before + "$label-2", requests.toList(), "Jump must reuse all loaded pages")
         if (unread) {
             edt { onNodeWithTag("messages_filter_pill_all").performClick() }
             waitForText("通知第1条")
         } else if (!privateMail) {
+            edt { list.performScrollToIndex(25) }
+            waitForText(anchor)
             edt { onNodeWithContentDescription("刷新通知").performClick() }
             waitForText("通知第0条")
             assertTrue(requests.size > before.size)

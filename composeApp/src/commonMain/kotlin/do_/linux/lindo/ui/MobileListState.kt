@@ -2,8 +2,10 @@ package do_.linux.lindo.ui
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.input.TextFieldValue
 import do_.linux.lindo.core.copy.FollowNetworkTab
 import do_.linux.lindo.core.copy.NotificationCategoryFilter
@@ -57,7 +59,23 @@ internal class NotificationList(initial: LinuxDoRepository.NotificationFeedPage)
     val tab = mutableStateOf(NotificationSheetFilterTab.ALL)
 }
 
+// The first tap must navigate immediately, including when entering from another tab.
+internal class MessageTabTaps(private val clock: TimeSource = TimeSource.Monotonic) {
+    private var first: TimeMark? = null
+
+    fun record(tab: MainTab): Boolean {
+        val previous = first
+        first = null
+        if (tab != MainTab.MESSAGES) return false
+        if (previous != null && previous.elapsedNow().inWholeMilliseconds <= MAIN_TAB_DOUBLE_TAP_WINDOW_MS) return true
+        first = clock.markNow()
+        return false
+    }
+}
+
 internal class MessageLists(owner: String?) {
+    val taps = MessageTabTaps()
+    var jumpRequested by mutableStateOf(false)
     val notifications = NotificationList(LinuxDoRepository.getCachedRecentNotificationsPage(owner))
     val inbox = MobilePage<TopicSummary>()
     val filters = ScrollState(0)

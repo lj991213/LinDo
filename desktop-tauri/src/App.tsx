@@ -309,6 +309,7 @@ export const App: React.FC = () => {
   const [notifRefreshNonce, setNotifRefreshNonce] = useState(0);
   const [discoverManualRefreshNonce, setDiscoverManualRefreshNonce] = useState(0);
   const [discoverRefreshState, setDiscoverRefreshState] = useState({ loading: false, failed: false });
+  const [messageJumpNonce, setMessageJumpNonce] = useState(0);
   const [messagesManualRefreshNonce, setMessagesManualRefreshNonce] = useState(0);
   const [messagesRefreshState, setMessagesRefreshState] = useState({ loading: false, failed: false });
   const unreadSyncInFlightRef = useRef(false);
@@ -3943,6 +3944,7 @@ export const App: React.FC = () => {
             onUnpinTopic={unpinTopic}
             onMovePinnedTopic={movePinnedTopic}
             onTriggerVerify={() => { void handleTriggerVerify({ source: "sidebar" }); }}
+            onJumpToLatestMessage={() => setMessageJumpNonce((n) => n + 1)}
             onSelectTab={(tab) => {
               if (tab === currentTab) {
                 if (!isWideLayout && narrowShowingReader) {
@@ -4188,6 +4190,7 @@ export const App: React.FC = () => {
                       chatUnread={chatUnread}
                       pmRefreshNonce={pmRefreshNonce}
                       notifRefreshNonce={notifRefreshNonce}
+                      jumpNonce={messageJumpNonce}
                       manualRefreshNonce={messagesManualRefreshNonce}
                       onRefreshStateChange={setMessagesRefreshState}
                       initialComposeRecipient={pendingPmRecipient}
@@ -4524,6 +4527,7 @@ export const App: React.FC = () => {
                 chatUnread={chatUnread}
                 pmRefreshNonce={pmRefreshNonce}
                 notifRefreshNonce={notifRefreshNonce}
+                jumpNonce={messageJumpNonce}
                 manualRefreshNonce={messagesManualRefreshNonce}
                 onRefreshStateChange={setMessagesRefreshState}
                 initialComposeRecipient={pendingPmRecipient}
