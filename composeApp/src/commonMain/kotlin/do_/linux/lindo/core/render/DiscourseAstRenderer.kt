@@ -1,5 +1,7 @@
 package do_.linux.lindo.core.render
 
+import do_.linux.lindo.core.links.resolveFeature
+import do_.linux.lindo.core.links.bareFeaturePattern
 import do_.linux.lindo.core.copy.CalloutBlockKind
 import do_.linux.lindo.core.copy.LinDoNetworkCopy
 import do_.linux.lindo.core.copy.LinDoReaderCopy
@@ -447,7 +449,18 @@ object DiscourseAstParser {
                 return
             }
             if (node is TextNode) {
-                pending += style.copy(text = if (style.code) node.wholeText else node.wholeText.replace(Regex("[\\t\\n\\r ]+"), " "))
+                val text = if (style.code) node.wholeText else node.wholeText.replace(Regex("[\\t\\n\\r ]+"), " ")
+                var start = 0
+                if (!style.code && style.href == null && "lindo://go/" in text &&
+                    (node.parent() as? Element)?.closest("a, code, pre, kbd") == null) {
+                    for (match in bareFeaturePattern.findAll(text)) {
+                        val feature = resolveFeature(match.value) ?: continue
+                        if (start < match.range.first) pending += style.copy(text = text.substring(start, match.range.first))
+                        pending += style.copy(text = "LinDo · " + feature.path, href = feature.anchor)
+                        start = match.range.last + 1
+                    }
+                }
+                if (start < text.length) pending += style.copy(text = text.substring(start))
                 return
             }
             if (node !is Element) return
@@ -835,7 +848,10 @@ object DiscourseAstParser {
                         "s", "del", "strike" -> styledBase.copy(strike = true)
                         "u" -> styledBase.copy(underline = true)
                         "code", "kbd" -> styledBase.copy(code = true)
-                        "a" -> styledBase.copy(href = safeUrl(node.attr("href")))
+                        "a" -> {
+                            val href = node.attr("href")
+                            styledBase.copy(href = resolveFeature(href)?.anchor ?: safeUrl(href))
+                        }
                         else -> styledBase
                     }
                     node.childNodes().forEach { visit(it, next, nesting + 1) }

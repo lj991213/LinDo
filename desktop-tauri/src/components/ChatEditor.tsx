@@ -1,3 +1,4 @@
+import { bareFeaturePattern, resolveFeature } from "../lib/featureRoutes";
 import { FeaturePicker } from "./FeatureControls";
 import { pastedFeature } from "../lib/guestAndLinks";
 import { useRef, useState, useLayoutEffect, type RefObject, type KeyboardEvent } from "react";
@@ -9,16 +10,22 @@ import { dateMarkup } from "../lib/forumComposerTools";
 import { expandForumTemplate, type ForumTemplate } from "../lib/composerTemplates";
 import { LinDoIcons as I } from "./LinDoIcons";
 
-const marks = /\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^\s()]+\)/g;
+const styleOrLink = /\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|\[[^\]\n]+\]\((?:https?:\/\/|#lindo-go-|lindo:\/\/go\/)[^\s()]+\)/;
+const marks = new RegExp(styleOrLink.source + "|" + bareFeaturePattern.source, "g");
 function formatted(raw: string) {
   const parts = [];
   let i = 0;
   for (const m of raw.matchAll(marks)) {
     parts.push(raw.slice(i, m.index));
     const s = m[0];
-    if (s.startsWith("[")) {
-      const [label, href] = s.slice(1,-1).split("](");
-      parts.push(<a key={m.index} href={href} onClick={e => { e.preventDefault(); void openUrl(href); }}>{label}</a>);
+    if (s.startsWith("[") || s.startsWith("lindo://go/")) {
+      const [label, href] = s.startsWith("[") ? s.slice(1,-1).split("](") : [s, s];
+      const local = resolveFeature(href);
+      if (local) parts.push(<a key={m.index} href={local.anchor} onClick={e => e.preventDefault()}>{label}</a>);
+      else if (/^https?:\/\//.test(href)) parts.push(<a key={m.index} href={href} onClick={e => {
+        e.preventDefault(); void openUrl(href);
+      }}>{label}</a>);
+      else parts.push(s);
     } else if (s.startsWith("**")) parts.push(<b key={m.index}>{s.slice(2,-2)}</b>);
     else if (s.startsWith("~~")) parts.push(<s key={m.index}>{s.slice(2,-2)}</s>);
     else if (s.startsWith("`")) parts.push(<code key={m.index}>{s.slice(1,-1)}</code>);

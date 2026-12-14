@@ -1,3 +1,4 @@
+import { bareFeaturePattern, resolveFeature } from "./featureRoutes";
 import DOMPurify from "dompurify";
 import { registerDiagMemoryCollector } from "./diagnostics";
 import {
@@ -1003,6 +1004,44 @@ export function sanitizeForumExcerpt(html: string): string {
   return doc.body.innerHTML;
 }
 
+// Map only known presentation links to in-document anchors before sanitizing.
+// A bare URI pasted through another client can survive Discourse as plain text.
+function localizeFeatureLinks(doc: Document, raw: string) {
+  if (!raw.includes("lindo://go/") && !raw.includes("lindo-go") && !raw.includes("/LinDo/go/")) return;
+  for (const a of doc.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href")!;
+    const target = resolveFeature(href);
+    if (!target) continue;
+    a.setAttribute("href", target.anchor);
+    if (a.textContent?.trim() === href && !a.children.length) a.textContent = "LinDo · " + target.path;
+  }
+  if (!raw.includes("lindo://go/")) return;
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    if (node.data.includes("lindo://go/") && !node.parentElement?.closest("a,code,pre,kbd,script,style,textarea,svg,math"))
+      nodes.push(node);
+  }
+  for (const node of nodes) {
+    const fragment = doc.createDocumentFragment();
+    let start = 0;
+    for (const match of node.data.matchAll(bareFeaturePattern)) {
+      const target = resolveFeature(match[0]);
+      if (!target) continue;
+      const link = doc.createElement("a");
+      link.setAttribute("href", target.anchor);
+      link.textContent = "LinDo · " + target.path;
+      fragment.append(node.data.slice(start, match.index), link);
+      start = match.index + match[0].length;
+    }
+    if (start) {
+      fragment.append(node.data.slice(start));
+      node.replaceWith(fragment);
+    }
+  }
+}
+
 export function prepareCookedHtml(
   rawHtml: string,
   opts?: { stripPolls?: boolean; currentTopicId?: number; localPreviewUrls?: string[]; inlineReply?: boolean }
@@ -1062,6 +1101,7 @@ export function prepareCookedHtml(
       if (src.startsWith("blob:") && allowed.has(src)) localImages.set(image, src);
     }
   }
+  localizeFeatureLinks(doc, rawHtml);
   normalizeCookedSvgIcons(doc);
   DOMPurify.sanitize(doc.body, {
     IN_PLACE: true,

@@ -1,5 +1,8 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.NativeFeature
+import do_.linux.lindo.core.links.resolveFeature
+import do_.linux.lindo.core.links.redactLegacyHost
 import androidx.compose.runtime.*
 
 internal enum class GuestChoice { WELCOME, BROWSE, EXPIRED }
@@ -18,14 +21,10 @@ internal object GuestStartup {
     }
 }
 
-internal fun resolveFeature(raw: String): NativeFeature? = NativeFeature.entries.firstOrNull { item ->
-    val official = OFFICIAL_FEATURE_BASE + item.slug + "/"
-    raw == item.url || raw == item.url.dropLast(1) || raw == official || raw == official.dropLast(1)
-}
-
 internal fun NativeFeature.markdown(label: String = ""): String {
-    val title = label.map { if (it in "[]\\\r\n<>") ' ' else it }.joinToString("").trim().ifBlank { "LinDo · $path" }
-    return "[$title]($url)"
+    val safeLabel = label.takeIf { redactLegacyHost(it) == it }.orEmpty()
+    val title = safeLabel.map { if (it in "[]\\\r\n<>") ' ' else it }.joinToString("").trim().ifBlank { "LinDo · $path" }
+    return "[$title]($anchor)"
 }
 
 /** No callbacks or executable commands are retained across the identity boundary. */
@@ -49,19 +48,23 @@ internal class GuestReturn {
 internal val LocalGuestReturn = staticCompositionLocalOf<GuestReturn?> { null }
 internal val LocalFeatureOpen = staticCompositionLocalOf<(NativeFeature) -> Unit> { {} }
 
-/** A single complete URL inserted at the current selection. Preserve code, links and mixed pastes. */
+private val oldMarkdown = Regex("""\[([^\]\r\n]+)\]\((https://[^\s()]+)\)""")
+
+/** Convert a single shared link, including old Markdown. Leave code and mixed pastes alone. */
 internal fun featurePaste(previous: androidx.compose.ui.text.input.TextFieldValue, next: androidx.compose.ui.text.input.TextFieldValue): androidx.compose.ui.text.input.TextFieldValue {
     if (next.composition != null) return next
     val from = previous.selection.min
     val suffix = previous.text.length - previous.selection.max
     val until = next.text.length - suffix
-    if (until - from !in 34..140) return next
-    val item = resolveFeature(next.text.substring(from, until)) ?: return next
+    if (until - from !in 12..512) return next
+    val raw = next.text.substring(from, until)
+    val old = oldMarkdown.matchEntire(raw)
+    val item = resolveFeature(old?.groupValues?.get(2) ?: raw) ?: return next
     val left = previous.text.take(from)
     val right = previous.text.takeLast(suffix)
     if (!next.text.startsWith(left) || !next.text.endsWith(right) || left.lastOrNull() in listOf('(', '[', '`') ||
         right.firstOrNull() in listOf(')', ']', '`') || left.count { it == '`' } % 2 != 0 ||
         left.substringAfterLast('\n').let { it.startsWith("    ") || it.startsWith("\t") }) return next
-    val text = item.markdown(previous.text.substring(from, previous.selection.max))
+    val text = item.markdown(old?.groupValues?.get(1) ?: previous.text.substring(from, previous.selection.max))
     return androidx.compose.ui.text.input.TextFieldValue(left + text + right, androidx.compose.ui.text.TextRange(from + text.length))
 }

@@ -1865,16 +1865,20 @@ export const App: React.FC = () => {
   // React portals and rendered chat/post anchors all pass through the same allowlist.
   useEffect(() => {
     function follow(e: MouseEvent) {
-      if (e.button !== 0 || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey ||
-          !(e.target instanceof Element) || e.target.closest('[contenteditable="true"]')) return;
+      if (!(e.target instanceof Element) || e.target.closest('[contenteditable="true"]')) return;
       const href = e.target.closest("a[href]")?.getAttribute("href");
       const target = href && resolveFeature(href);
       if (!target) return;
-      e.preventDefault();e.stopPropagation();
-      openFeature(target);
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.button === 0) openFeature(target);
     }
     document.addEventListener("click", follow, true);
-    return () => document.removeEventListener("click", follow, true);
+    document.addEventListener("auxclick", follow, true);
+    return () => {
+      document.removeEventListener("click", follow, true);
+      document.removeEventListener("auxclick", follow, true);
+    };
   }, [openFeature]);
   const handleOpenInAppUrl = useCallback(
     (url: string, opts?: { compact?: boolean; appTitle?: string }) => {

@@ -1,5 +1,10 @@
 package do_.linux.lindo.core.update
 
+import do_.linux.lindo.core.links.NativeFeature
+import do_.linux.lindo.core.render.DiscourseAstParser
+import do_.linux.lindo.core.render.PostBlockNode
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +41,45 @@ class BetaUpdateUiRegressionTest {
         avatarTemplate = "",
         trustLevel = 3
     )
+
+    @Test
+    fun copyAndFollowDiagnosticLinkWithoutHostClipboardOrWebNavigation() =
+        runDesktopComposeUiTest(width = 380, height = 800) {
+            val writes = mutableListOf<String>()
+            val fake = object : androidx.compose.ui.platform.ClipboardManager {
+                override fun getText(): AnnotatedString? = null
+                override fun setText(annotatedString: AnnotatedString) { writes += annotatedString.text }
+            }
+            val opened = AtomicReference<NativeFeature>()
+            val page = androidx.compose.runtime.mutableStateOf("")
+            setContent {
+                val palette = buildLinDoPalette(true, BrandThemeOption.OFFICIAL_GOLD)
+                CompositionLocalProvider(LocalPalette provides palette, LocalClipboardManager provides fake,
+                    LocalFeatureOpen provides { opened.set(it) }) {
+                    if (page.value.isEmpty()) CopyFeatureLink(NativeFeature.DIAGNOSTICS)
+                    else {
+                        val post = DiscourseAstParser.parseCookedHtml(page.value).single() as PostBlockNode.Paragraph
+                        RichPostText(post.rich, palette, { fail("Unexpected external navigation") })
+                    }
+                }
+            }
+            for (action in listOf("复制页面链接", "复制为 Markdown")) {
+                edt { onNodeWithContentDescription("分享功能链接 · 我的 → 诊断日志").performClick() }
+                waitForIdle()
+                edt { onNodeWithText(action).performClick() }
+                mainClock.advanceTimeBy(1200)
+                waitForIdle()
+            }
+            assertEquals(listOf("lindo://go/diagnostics", "[LinDo · 我的 → 诊断日志](#lindo-go-diagnostics)"), writes)
+            for (html in listOf("<p>${writes[0]}</p>", """<p><a href="#lindo-go-diagnostics">LinDo · 我的 → 诊断日志</a></p>""")) {
+                opened.set(null)
+                edt { page.value = html }
+                waitForIdle()
+                onNodeWithText("LinDo · 我的 → 诊断日志").performTouchInput { click(center) }
+                waitForIdle()
+                assertEquals(NativeFeature.DIAGNOSTICS, opened.get())
+            }
+        }
 
     @Test
     fun featurePickerAndGuestBetaLinkStayLocalUntilExplicitCheck() =

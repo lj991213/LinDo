@@ -1,5 +1,7 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.NativeFeature
+import do_.linux.lindo.core.links.resolveFeature
 import do_.linux.lindo.core.update.AppUpdateManager
 import do_.linux.lindo.core.network.QrLoginManager
 import do_.linux.lindo.core.network.ForumConnectionStage

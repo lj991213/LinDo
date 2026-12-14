@@ -1660,6 +1660,19 @@ describe("Composer Link Picker default tab (引用社区帖子 default + recents
     const ta = el.querySelector("textarea") as HTMLTextAreaElement;
     expect(ta.value).toContain("[官方文档](<https://example.org/docs>)");
 
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(ta, "去这里。");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    ta.setSelectionRange(1, 3);
+    const paste = new Event("paste", {bubbles:true, cancelable:true});
+    Object.defineProperty(paste, "clipboardData", { value: {
+      files: [], items: [], getData: (kind: string) => kind === "text/plain" ? "lindo://go/diagnostics" : ""
+    }});
+    act(() => { ta.dispatchEvent(paste); });
+    expect(ta.value).toBe("去[这里](#lindo-go-diagnostics)。");
+    expect(paste.defaultPrevented).toBe(true);
+
     // 4) Re-opening via toolbar or Cmd+K ALWAYS defaults back to 引用社区帖子
     act(() => {
       ta.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
@@ -1722,7 +1735,7 @@ describe("Composer Link Picker default tab (引用社区帖子 default + recents
     act(() => share.click());
     expect(el.querySelector('input[aria-label="搜索功能"]')).toBeTruthy();
     act(() => findButtonByText(el, "Beta 版本")!.click());
-    expect(el.querySelector("textarea")!.value).toContain("[LinDo · 我的 → Beta 版本](https://");
+    expect(el.querySelector("textarea")!.value).toBe("[LinDo · 我的 → Beta 版本](#lindo-go-beta)");
     expect(el.querySelector('input[aria-label="搜索功能"]')).toBeNull();
 
     const pmLinkBtn = el.querySelector<HTMLButtonElement>('button[title="引用社区帖子或插入链接"]')!;

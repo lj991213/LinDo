@@ -1,8 +1,9 @@
+import { redactLegacyHost } from "./featureRoutes";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion as getTauriAppVersion } from "@tauri-apps/api/app";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.62-beta.6";
+export const DESKTOP_APP_VERSION = "1.1.62-beta.7";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";
@@ -96,7 +97,7 @@ export function normalizeApiPathForDiag(rawUrl: string): string {
 
 export function redactDiagText(raw: string): string {
   if (!raw) return "";
-  let out = raw;
+  let out = redactLegacyHost(raw);
   out = out.replace(/lindo:\/\/\/?qr-login\?[^\s"']+/gi, (match) =>
     match.replace(/([?&](?:k|o)=)([^&#\s"']+)/gi, "$1<REDACTED>")
   );
@@ -726,7 +727,7 @@ export function buildDiagReport(
     })
     .join("\n\n");
 
-  return headerLines.join("\n") + (body || "(暂无运行日志记录)\n");
+  return redactLegacyHost(headerLines.join("\n") + (body || "(暂无运行日志记录)\n"));
 }
 
 export async function exportDiagLogToFile(

@@ -1,5 +1,7 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.BARE_FEATURE
+import do_.linux.lindo.core.links.resolveFeature
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,7 +39,7 @@ internal fun TextFieldValue.chatInsert(text: String, end: String = "", placehold
     return TextFieldValue(this.text.replaceRange(start, stop, text + content + end), TextRange(index, index + content.length))
 }
 
-private val marks = Regex("""\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*[^*\n]+\*(?!\*)|\[[^\]\n]+\]\(https?://[^\s()]+\)""")
+private val marks = Regex("""\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*[^*\n]+\*(?!\*)|\[[^\]\n]+\]\((?:https?://|#lindo-go-|lindo://go/)[^\s()]+\)|$BARE_FEATURE""")
 
 private val dateTag = Regex("""\[date=(\d{4}-\d\d-\d\d)(?: time=(\d\d:\d\d):00)? timezone="([^"]{1,80})"\]""")
 internal fun chatDisplay(raw: String, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): AnnotatedString {
@@ -73,22 +75,36 @@ internal object ChatRichText : VisualTransformation {
         }
         for (match in marks.findAll(raw)) {
             val token = match.value
-            val inset = if (token.startsWith("**") || token.startsWith("~~")) 2 else 1
+            val bare = token.startsWith("lindo://go/")
+            val href = when {
+                bare -> token
+                token.startsWith("[") -> token.substringAfter("](").dropLast(1)
+                else -> null
+            }
+            val link = href?.let { resolveFeature(it)?.anchor ?: it.takeIf { value ->
+                value.startsWith("https://") || value.startsWith("http://")
+            } }
+            if (href != null && link == null) continue
+            val inset = when {
+                bare -> 0
+                token.startsWith("**") || token.startsWith("~~") -> 2
+                else -> 1
+            }
             val end = match.range.last + 1
             val style = when {
                 token.startsWith("**") -> SpanStyle(fontWeight = FontWeight.Bold)
                 token.startsWith("~~") -> SpanStyle(textDecoration = TextDecoration.LineThrough)
                 token.startsWith("`") -> SpanStyle(fontFamily = FontFamily.Monospace)
-                token.startsWith("[") -> SpanStyle(textDecoration = TextDecoration.Underline)
+                link != null -> SpanStyle(textDecoration = TextDecoration.Underline)
                 else -> SpanStyle(fontStyle = FontStyle.Italic)
             }
             consume(match.range.first, true)
             consume(match.range.first + inset, false)
-            if (token.startsWith("[")) result.pushLink(LinkAnnotation.Url(token.substringAfter("](").dropLast(1)))
+            if (link != null) result.pushLink(LinkAnnotation.Url(link))
             result.pushStyle(style)
             consume(if (token.startsWith("[")) match.range.first + token.indexOf(']') else end - inset, true)
             result.pop()
-            if (token.startsWith("[")) result.pop()
+            if (link != null) result.pop()
             consume(end, false)
         }
         consume(raw.length, true)

@@ -1,5 +1,6 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.resolveFeature
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -188,14 +189,16 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
                 if (run.href != null) pushLink(LinkAnnotation.Clickable(run.href,
                     TextLinkStyles(SpanStyle(color = if (customFgColor != Color.Unspecified) customFgColor else palette.activeChipText, textDecoration = TextDecoration.Underline)),
                     linkInteractionListener = {
+                        val target = resolveFeature(run.href)
                         when {
+                            target != null -> featureOpen(target)
                             run.href.startsWith("#") -> {
                                 onOpenFootnote?.invoke(run.href)
                             }
                             run.href.startsWith("mailto:", ignoreCase = true) -> {
                                 runCatching { uriHandler.openUri(run.href) }.onFailure { unavailableMailLink = run.href }
                             }
-                            else -> resolveFeature(run.href)?.let(featureOpen) ?: onOpenLink(run.href)
+                            else -> onOpenLink(run.href)
                         }
                     }))
                 if (run.imageUrl != null) appendInlineContent("emoji-$index", run.text) else append(run.text)

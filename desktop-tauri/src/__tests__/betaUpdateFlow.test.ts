@@ -4,6 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { destinations, readGuestChoice, writeGuestChoice } from "../lib/guestAndLinks";
+import { CopyFeature } from "../components/FeatureControls";
+import { ChatBody } from "../components/ChatEditor";
+import { prepareCookedHtml } from "../lib/cooked";
 import { App } from "../App";
 import { ProfileSettingsView } from "../components/SecondaryScreens";
 import type { DesktopUpdateInfo, UserPreferences } from "../lib/types";
@@ -56,6 +59,27 @@ describe("Desktop opt-in Beta update flow", () => {
     localStorage.clear();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("copies domain-free diagnostic links from both menu actions and renders chat locally", async () => {
+    const writeText = vi.fn(async (_text:string) => {});
+    Object.assign(navigator, { clipboard: { writeText } });
+    activeContainer = document.createElement("div");
+    document.body.append(activeContainer);
+    activeRoot = createRoot(activeContainer);
+    await act(async () => activeRoot!.render(React.createElement(CopyFeature, {id:"diagnostics"})));
+    const trigger = activeContainer.querySelector("button")!;
+    await act(async () => trigger.click());
+    expect(writeText).toHaveBeenCalledWith("lindo://go/diagnostics");
+    await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles:true })); });
+    await act(async () => findExactButton(document.body, "复制为 Markdown")!.click());
+    const md = "[LinDo · 我的 → 诊断日志](#lindo-go-diagnostics)";
+    expect(writeText.mock.calls).toEqual([["lindo://go/diagnostics"], [md]]);
+    await act(async () => activeRoot!.render(React.createElement(ChatBody, {
+      text: md + " lindo://go/beta。 `lindo://go/apps`"
+    })));
+    expect([...activeContainer.querySelectorAll("a")].map(a => a.getAttribute("href")))
+      .toEqual(["#lindo-go-diagnostics", "#lindo-go-beta"]);
   });
 
   it.each([200,429,503])("boots a remembered guest once, HTTP %i never prompts for an account", async status => {
@@ -248,17 +272,23 @@ describe("Desktop opt-in Beta update flow", () => {
     // Never calls check_beta_app_update automatically on boot
     expect(ipcCalls.some((c) => c.cmd === "check_beta_app_update")).toBe(false);
 
-    const anchor = document.createElement("a");
-    anchor.href = destinations.find(item=>item.id==="beta")!.url;
-    anchor.textContent = "版本说明";
-    document.body.append(anchor);
+    const post = document.createElement("div");
+    const beta = destinations.find(item => item.id === "beta")!;
+    post.innerHTML = prepareCookedHtml('<p><a href="#lindo-go-beta">版本说明</a> 或 ' + beta.url + '。</p>');
+    document.body.append(post);
     const callsBefore = ipcCalls.length;
-    act(() => anchor.click());
-    const prompt = document.body.querySelector('[role="dialog"]') as HTMLElement;
-    expect(prompt.textContent).toContain("检查 Beta 版本");
-    act(() => findExactButton(prompt,"取消")!.click());
-    expect(ipcCalls.slice(callsBefore).filter(call => ["site_request", "check_beta_app_update","download_and_install_update"].includes(call.cmd))).toEqual([]);
-    anchor.remove();
+    expect(post.querySelectorAll("a")).toHaveLength(2);
+    for (const anchor of post.querySelectorAll("a")) {
+      const click = new MouseEvent("click", {bubbles:true, cancelable:true});
+      act(() => { anchor.dispatchEvent(click); });
+      expect(click.defaultPrevented).toBe(true);
+      const prompt = document.body.querySelector('[role="dialog"]') as HTMLElement;
+      expect(prompt.textContent).toContain("检查 Beta 版本");
+      act(() => findExactButton(prompt,"取消")!.click());
+    }
+    expect(ipcCalls.slice(callsBefore).filter(call => ["site_request","plugin:opener|open_url","open_in_app_url",
+      "check_beta_app_update","download_and_install_update"].includes(call.cmd))).toEqual([]);
+    post.remove();
 
     // Navigate to 我的 -> Beta 版本 -> 检查 Beta 版本
     await act(async () => {

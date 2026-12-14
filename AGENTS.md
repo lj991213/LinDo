@@ -34,7 +34,7 @@ Always report exact fresh counts (JUnit XML / vitest / cargo) from the commands 
   - macOS: `tauri build --target <aarch64|x86_64>-apple-darwin --bundles app --config '{"version":"<x.y.z>","build":{"beforeBuildCommand":"npm run build"},"bundle":{"macOS":{"bundleVersion":"<digits.YYYYMMDD.HHMM>"}}}' -- --locked`, then ad-hoc `codesign --force --deep --sign -` and package with `scripts/build_macos_dmg.py`.
 - Only one agent edits a given file at a time; split work by directory (`composeApp/`, `desktop-tauri/src/`, `desktop-tauri/src-tauri/`).
 
-## 3. DL preview portal (`https://lucaslusdmit.duckdns.org:18443/dl/`, SSH host `dmit-lucaslus:/var/www/dl/`)
+## 3. DL preview portal (SSH host `dmit-lucaslus:/var/www/dl/`)
 
 - **NEVER overwrite or edit `/var/www/dl/index.html`, `sw.js` or `manifest.webmanifest`.**
 - Upload `Lindo-*` packages with `chmod 644`; verify size and SHA-256 locally before and remotely after upload.

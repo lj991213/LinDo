@@ -1,3 +1,4 @@
+import { resolveFeature } from "./featureRoutes";
 /**
  * Full Discourse-Flavored Markdown (GFM + Discourse BBCode) live preview renderer.
  * Produces semantic HTML styled cleanly by `.lindo-cooked` (zero external dependencies, O(N) block parser):
@@ -190,6 +191,8 @@ function escapeAttr(text: string): string {
 function sanitizeHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  const local = resolveFeature(trimmed);
+  if (local) return local.anchor;
   if (/^(javascript|vbscript|data|file):/i.test(trimmed)) return null;
   if (trimmed.startsWith("//")) return `https:${trimmed}`;
   if (trimmed.startsWith("/")) return `https://linux.do${trimmed}`;

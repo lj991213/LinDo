@@ -5169,8 +5169,9 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 }}
                 onPaste={(e) => {
                   const el = e.currentTarget;
-                  const markup = pastedFeature(e.clipboardData.getData("text/plain"), el.value.slice(0, el.selectionStart), el.value.slice(el.selectionEnd));
-                  if (markup && el.selectionStart === el.selectionEnd && !e.clipboardData.files.length) {
+                  const markup = pastedFeature(e.clipboardData.getData("text/plain"), el.value.slice(0, el.selectionStart),
+                    el.value.slice(el.selectionEnd), el.value.slice(el.selectionStart, el.selectionEnd));
+                  if (markup && !e.clipboardData.files.length) {
                     e.preventDefault();
                     insertTextAtCursor(markup);
                     return;

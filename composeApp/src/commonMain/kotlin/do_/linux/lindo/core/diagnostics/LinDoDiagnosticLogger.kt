@@ -1,5 +1,6 @@
 package do_.linux.lindo.core.diagnostics
 
+import do_.linux.lindo.core.links.redactLegacyHost
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
@@ -59,8 +60,8 @@ data class DiagnosticLogEntry(
  * 3. 本地双文件滚动持久化（上限约 1.5 MB），支持跨重启保留上次崩溃现场，并支持一键导出 `.log` 或在清理缓存时一并清空。
  */
 object LinDoDiagnosticLogger {
-    const val DEFAULT_APP_VERSION_NAME: String = "1.1.62-beta.6"
-    const val DEFAULT_APP_BUILD: Int = 170
+    const val DEFAULT_APP_VERSION_NAME: String = "1.1.62-beta.7"
+    const val DEFAULT_APP_BUILD: Int = 171
 
     @Volatile
     var APP_VERSION_NAME: String = DEFAULT_APP_VERSION_NAME
@@ -366,7 +367,7 @@ object LinDoDiagnosticLogger {
 
     fun sanitizeUrl(rawUrl: String): String {
         if (rawUrl.isBlank()) return ""
-        return rawUrl.trim()
+        return redactLegacyHost(rawUrl.trim())
             .replace(otpPathRegex) { "${it.groupValues[1]}<REDACTED_OTP>" }
             .replace(sensitiveQueryParamRegex) { "${it.groupValues[1]}<REDACTED>" }
             .take(420)
@@ -374,7 +375,7 @@ object LinDoDiagnosticLogger {
 
     fun redactSecrets(raw: String): String {
         if (raw.isEmpty()) return ""
-        return raw
+        return redactLegacyHost(raw)
             .replace(otpPathRegex) { "${it.groupValues[1]}<REDACTED_OTP>" }
             .replace(sensitiveQueryParamRegex) { "${it.groupValues[1]}<REDACTED>" }
             .replace(sensitiveCookiePairRegex) { "${it.groupValues[1]}=<REDACTED>" }
@@ -1275,6 +1276,6 @@ object LinDoDiagnosticLogger {
                     idx += runCount
                 }
             }
-        }
+        }.let(::redactLegacyHost)
     }
 }

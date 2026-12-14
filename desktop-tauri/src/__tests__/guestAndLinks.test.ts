@@ -1,5 +1,7 @@
 import { expect, it, beforeEach } from "vitest";
 import { pastedFeature, destinations, resolveFeature, featureMarkdown, readGuestChoice, writeGuestChoice, guestBoot } from "../lib/guestAndLinks";
+import { prepareCookedHtml } from "../lib/cooked";
+import { renderDiscourseMarkdownPreview } from "../lib/markdownPreview";
 beforeEach(() => localStorage.clear());
 it("remembers explicit guest choice only without an account, recovery or authorization", () => {
   expect(readGuestChoice()).toBe("welcome");
@@ -12,20 +14,38 @@ it("remembers explicit guest choice only without an account, recovery or authori
   writeGuestChoice("welcome");
   expect(guestBoot(readGuestChoice(),false,false)).toBe(false);
 });
-it("only matches exact first party endpoints without URL normalization", () => {
+it("copies only local routes and accepts exact read-only aliases", () => {
   expect(destinations).toHaveLength(6);
   for (const item of destinations) {
-    expect(resolveFeature(item.url)?.id).toBe(item.id);
-    expect(resolveFeature(item.url.slice(0,-1))?.id).toBe(item.id);
-    expect(resolveFeature("https://lucaslus.github.io/LinDo/go/"+item.id+"/")?.id).toBe(item.id);
-    for (const url of [item.url+"?install=1", item.url+"#x", item.url.replace("https://","https://me@"),
-      item.url.replace("https:","http:"),item.url.replace(item.id+"/","../"+item.id+"/"),
-      item.url.replace(item.id+"/","%2f"+item.id+"/"), item.url.replace("org:", "org.evil:")]) {
-      expect(resolveFeature(url)).toBeUndefined();
+    const url = "lindo://go/" + item.id, anchor = "#lindo-go-" + item.id;
+    const official = "https://lucaslus.github.io/LinDo/go/" + item.id + "/";
+    expect(item.url).toBe(url);
+    expect(featureMarkdown(item)).toBe("[LinDo · " + item.path + "](" + anchor + ")");
+    expect(featureMarkdown(item, "继续")).toBe("[继续](" + anchor + ")");
+    expect(featureMarkdown(item, "x](evil)")).not.toContain("](evil)");
+    for (const link of [url, anchor, official, official.slice(0,-1), "https://linux.do/t/topic/123" + anchor]) {
+      expect(resolveFeature(link)).toBe(item);
+      for (const suffix of ["?install=1", "#x", "/../beta", "%2f"]) expect(resolveFeature(link + suffix)).toBeUndefined();
     }
-    expect(featureMarkdown(item,"继续")).toBe("[继续]("+item.url+")");
-    expect(featureMarkdown(item,"x](evil)")).not.toContain("](evil)");
+    for (const link of [url.replace("go/", "user@go/"), "lindo://auth_redirect", "lindo://qr-login",
+      "https://example.org/" + anchor, "https://evil.invalid:18443/dl/assets/lindo-go/"+item.id+"/",
+      url.replace("go/", "go/../"),url.replace("go/", "go/%2f")]) expect(resolveFeature(link)).toBeUndefined();
+    expect(pastedFeature(official, "", "")).toBe(featureMarkdown(item));
+    const oldMd = "[这里](" + official + ")";
+    expect(pastedFeature(oldMd, "", "")).toBe(featureMarkdown(item, "这里"));
+    expect(pastedFeature(oldMd, "`", "`")).toBeUndefined();
   }
+});
+it("keeps cooked posts and previews local without linkifying code or relaxing sanitization", () => {
+  const html = '<p>见 lindo://go/diagnostics。<a href="#lindo-go-beta">更新</a>' +
+    '<a href="lindo://go/network">网络</a><code>lindo://go/apps</code>' +
+    '<a href="#fn1">脚注</a> lindo://go/apps?bad <a href="lindo://auth_redirect">auth</a></p>';
+  const el = document.createElement("div");
+  el.innerHTML = prepareCookedHtml(html);
+  expect([...el.querySelectorAll("a[href]")].map(a => a.getAttribute("href")))
+    .toEqual(["#lindo-go-diagnostics", "#lindo-go-beta", "#lindo-go-network", "#fn1"]);
+  el.innerHTML = prepareCookedHtml(renderDiscourseMarkdownPreview(featureMarkdown(destinations[0])));
+  expect(el.querySelector("a")?.getAttribute("href")).toBe("#lindo-go-beta");
 });
 it("keeps the selection label and does not rewrite existing links, snippets or mixed text", () => {
   const item = destinations[0];
