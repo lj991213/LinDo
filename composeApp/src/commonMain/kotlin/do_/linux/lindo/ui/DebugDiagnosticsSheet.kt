@@ -23,7 +23,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -316,6 +319,8 @@ private suspend fun saveDiagnosticFile(fileName: String, report: String): Pair<B
         if (!handled && pending.isActive) pending.resume(null)
     }
 
+private data class DiagnosticNotice(val message: String, val success: Boolean = false)
+
 @Composable
 internal fun DebugDiagnosticsSheet(
     onChat: ((Int) -> Unit)? = null,
@@ -324,7 +329,7 @@ internal fun DebugDiagnosticsSheet(
     val palette = LocalPalette.current
     val logVer = LinDoDiagnosticLogger.logVersion
     var selectedTab by remember { mutableStateOf(DiagnosticFilterTab.ALL) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<DiagnosticNotice?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
@@ -353,35 +358,35 @@ internal fun DebugDiagnosticsSheet(
                     val name = LinDoDiagnosticLogger.defaultExportFileName()
                     val result = saveDiagnosticFile(name, report)
                     if (result == null) {
-                        if (sheetActive) statusBanner = if (share) "导出失败，未发送" else "导出失败"
+                        if (sheetActive) statusBanner = DiagnosticNotice(if (share) "导出失败，未发送" else "导出失败")
                         return@launch
                     }
                     saved = result.first
                     if (!saved || !share || owner == null || currentChat == null) {
-                        if (sheetActive) statusBanner = result.second
+                        if (sheetActive) statusBanner = DiagnosticNotice(result.second, success = saved)
                         return@launch
                     }
                     sending = true
-                    if (sheetActive) statusBanner = "正在发送…"
+                    if (sheetActive) statusBanner = DiagnosticNotice("正在发送…")
                     val channel = withContext(NonCancellable) {
                         LinuxDoRepository.sendDiagnosticReport(owner, generation, name, report)
                     }
                     if (!sheetActive) return@launch
                     ensureActive()
                     if (generation != UserApiKeyAuthManager.sessionGeneration || owner != LinuxDoRepository.diagnosticSender()) {
-                        statusBanner = "已导出并发送，账号已切换"
+                        statusBanner = DiagnosticNotice("已导出并发送，账号已切换")
                         return@launch
                     }
-                    statusBanner = "已发送"
+                    statusBanner = DiagnosticNotice("已发送", success = true)
                     currentDismiss()
                     currentChat?.invoke(channel)
                 } catch (e: DiagnosticSendException) {
-                    if (sheetActive) statusBanner = e.notice
+                    if (sheetActive) statusBanner = DiagnosticNotice(e.notice)
                 } catch (cancelled: CancellationException) {
                     ensureActive()
-                    if (sheetActive) statusBanner = if (saved) "已导出，账号已切换" else "操作已取消"
+                    if (sheetActive) statusBanner = DiagnosticNotice(if (saved) "已导出，账号已切换" else "操作已取消")
                 } catch (_: Exception) {
-                    if (sheetActive) statusBanner = if (saved) "已导出，未发送" else "导出失败"
+                    if (sheetActive) statusBanner = DiagnosticNotice(if (saved) "已导出，未发送" else "导出失败")
                 } finally {
                     sending = false
                     exporting = false
@@ -428,7 +433,11 @@ internal fun DebugDiagnosticsSheet(
             LinDoPageTopBar(title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text, onBack = requestDismiss) {
                 CopyFeatureLink(NativeFeature.DIAGNOSTICS)
                 IconButton(
-                    onClick = { exportDialog = true }, enabled = !exporting,
+                    onClick = {
+                        statusBanner = null
+                        exportDialog = true
+                    },
+                    enabled = !exporting,
                     modifier = Modifier.size(44.dp).testTag("debug_export_logs_btn")
                 ) {
                     if (exporting) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp, color = palette.inkSecondary)
@@ -487,20 +496,29 @@ internal fun DebugDiagnosticsSheet(
                 }
 
                 AnimatedVisibility(visible = statusBanner != null) {
-                    statusBanner?.let { msg ->
+                    statusBanner?.let { notice ->
+                        val shape = RoundedCornerShape(if (palette.isLightweight) 4.dp else 8.dp)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .semantics { liveRegion = LiveRegionMode.Polite }
+                                .clip(shape)
                                 .background(palette.subtleSurface)
-                                .border(0.5.dp, palette.hairline, RoundedCornerShape(8.dp))
+                                .border(0.5.dp, palette.hairline, shape)
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(LinDoIcons.Check, null, Modifier.size(13.dp), tint = palette.activeChipText)
+                            Icon(
+                                if (notice.success) LinDoIcons.Check else LinDoIcons.InfoCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp).testTag(
+                                    if (notice.success) "diagnostic_status_success" else "diagnostic_status_info"
+                                ),
+                                tint = if (notice.success) palette.activeChipText else palette.inkSecondary
+                            )
                             Text(
-                                text = msg,
+                                text = notice.message,
                                 fontSize = 12.sp,
                                 color = palette.inkPrimary,
                                 maxLines = 1,
@@ -738,7 +756,7 @@ internal fun DebugDiagnosticsSheet(
             onConfirm = {
                 showClearConfirm = false
                 LinDoDiagnosticLogger.clearAllLogs()
-                statusBanner = LinDoMessagesCopy.CLEARED_ALL_DIAGNOSTIC_LOGS.text
+                statusBanner = DiagnosticNotice(LinDoMessagesCopy.CLEARED_ALL_DIAGNOSTIC_LOGS.text, success = true)
             }
         )
     }

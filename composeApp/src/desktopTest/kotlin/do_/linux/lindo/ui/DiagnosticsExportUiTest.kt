@@ -180,9 +180,12 @@ class DiagnosticsExportUiTest {
             onNodeWithTag("diagnostic_export_confirm").performClick()
             waitForIdle()
             assertEquals(listOf("save"), steps.toList())
+            onNodeWithTag("diagnostic_status_info").assertIsDisplayed()
+            onNodeWithTag("diagnostic_status_success").assertDoesNotExist()
             savedOk = true
             lite.value = true
             open()
+            onNodeWithTag("diagnostic_status_info").assertDoesNotExist()
             captureVerificationScreenshot("diagnostics-send-lightweight")
             onNodeWithText("导出并发给 @jedilus").performClick()
             onNodeWithText("导出并发给 @jedilus").assertIsOff()
@@ -190,7 +193,9 @@ class DiagnosticsExportUiTest {
             onNodeWithTag("diagnostic_export_confirm").performClick()
             waitForIdle()
             assertEquals(listOf("save", "save"), steps.toList())
+            onNodeWithTag("diagnostic_status_success").assertIsDisplayed()
             open()
+            onNodeWithTag("diagnostic_status_success").assertDoesNotExist()
             onNodeWithTag("diagnostic_export_confirm").performClick()
             waitUntil(timeoutMillis = 6000L) { community.channel != null }
             assertEquals(listOf("save", "save", "save", "dm", "upload", "send"), steps.toList())
