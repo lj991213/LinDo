@@ -324,13 +324,30 @@ private fun ChatChannelRow(state: CommunityPanelState, row: ChatChannel) {
 // History and explicit actions are serialized. Passive read receipts never block typing or navigation.
 internal enum class ChatTask { OPEN, REFRESH, EARLIER, SEND, READ }
 
+internal data class PendingChatUpload(
+    val name: String,
+    val mime: String,
+    val bytes: ByteArray
+)
+
 internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
     var tool by mutableStateOf<ChatTool?>(null)
     var uploading by mutableStateOf(false)
     var uploadError by mutableStateOf<String?>(null)
     var uploadVerifyRequired by mutableStateOf(false)
+    var pendingUpload by mutableStateOf<PendingChatUpload?>(null)
+    suspend fun retryPendingUpload() {
+        val pending = pendingUpload ?: return
+        attach(pending.name, pending.mime, pending.bytes)
+    }
     suspend fun attach(name: String, type: String, bytes: ByteArray) {
         if (state.channel != id || state.page != CommunityPage.CHAT || uploading || state.writing || state.attachments[id] != null) return
+        if (bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) {
+            pendingUpload = null
+            uploadVerifyRequired = false
+            uploadError = "附件「$name」上传失败：请选择不超过 20 MB 的非空文件"
+            return
+        }
         // System file pickers pause the host activity briefly; allow onResume to clear paused state before failing.
         if (state.paused) {
             withTimeoutOrNull(1_500L) {
@@ -338,24 +355,40 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
             }
         }
         if (state.paused) {
+            pendingUpload = PendingChatUpload(name, type, bytes)
             uploadVerifyRequired = false
-            uploadError = "网络恢复后请重新选择文件"
+            uploadError = "附件「$name」暂未上传：网络恢复后请点击重试上传或放弃附件"
             return
         }
         uploading = true
         uploadError = null
         uploadVerifyRequired = false
+        pendingUpload = PendingChatUpload(name, type, bytes)
         try {
-            state.attachments[id] = LinuxDoRepository.uploadChatFile(state.owner, id, name, type, bytes)
+            val uploaded = LinuxDoRepository.uploadChatFile(state.owner, id, name, type, bytes)
+            if (state.channel == id && state.page == CommunityPage.CHAT && pendingUpload?.name == name) {
+                state.attachments[id] = uploaded
+                pendingUpload = null
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
+            if (state.channel != id || state.page != CommunityPage.CHAT) return
             val needsVerify = isChatVerificationError(e)
+            val isRetriable = needsVerify || (e is ApiReadException && (
+                e.kind == ApiFailureKind.RateLimited ||
+                    e.kind == ApiFailureKind.Connection ||
+                    e.kind == ApiFailureKind.Server
+            ))
+            if (!isRetriable) {
+                pendingUpload = null
+            }
             uploadVerifyRequired = needsVerify
-            uploadError = if (needsVerify) {
-                "上传失败，需要完成站点验证后重新选择文件。"
-            } else {
-                "上传失败，请重新选择文件。" + e.message.orEmpty()
+            val detail = e.message?.trim().orEmpty()
+            uploadError = when {
+                needsVerify -> "附件「$name」上传失败，需要完成站点验证后重试上传或放弃附件。"
+                detail.isNotBlank() -> "附件「$name」上传失败：$detail"
+                else -> "附件「$name」上传失败，请重新选择文件。"
             }
         } finally {
             uploading = false
@@ -385,7 +418,7 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
         val text = state.drafts[id].orEmpty().trim()
         val writing = action == ChatTask.SEND || action == ChatTask.READ
         val file = state.attachments[id]
-        if (writing && (!ready || uploading || (action == ChatTask.SEND && (uploadError != null || (text.isEmpty() && file == null))))) return
+        if (writing && (!ready || uploading || (action == ChatTask.SEND && (uploadError != null || pendingUpload != null || (text.isEmpty() && file == null))))) return
         task = action
         if (writing) state.writing = true
         notice = ""
@@ -494,7 +527,10 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
             }
             if (timeline.uploadVerifyRequired) {
                 timeline.uploadVerifyRequired = false
-                timeline.uploadError = null
+                // Completing site verification does NOT upload the pending attachment.
+                // Keep uploadError / pendingUpload active so Send stays blocked until retry succeeds or user abandons it.
+                val pendingName = timeline.pendingUpload?.name?.let { "「$it」" }.orEmpty()
+                timeline.uploadError = "验证已完成，待传附件${pendingName}尚未上传，请点击重试上传或放弃附件"
             }
         }
     }
@@ -850,7 +886,8 @@ private fun ChatComposer(timeline: ChatTimeline, onVerify: () -> Unit, send: () 
         fieldValue = next
         if (next.text != draft) state.drafts[timeline.id] = next.text
     }
-    val enabled = timeline.ready && !state.paused && !timeline.uploading && timeline.uploadError == null &&
+    val enabled = timeline.ready && !state.paused && !timeline.uploading &&
+        timeline.uploadError == null && timeline.pendingUpload == null &&
         timeline.task == null && (draft.isNotBlank() || state.attachments[timeline.id] != null)
     timeline.tool?.let { tool ->
         ChatToolSheet(timeline, tool, selected = value.text.substring(value.selection.min, value.selection.max), pick = {

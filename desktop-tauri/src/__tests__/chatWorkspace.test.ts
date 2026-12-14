@@ -520,3 +520,273 @@ it("surfaces refresh prompt and pauses auto-read when an out-of-window arrival c
     await act(async () => root.unmount());
   }
 });
+
+it("uploads pasted clipboard images directly (browser + macOS native fallback) and supports drag-drop without breaking existing attachment", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mockWindows("main");
+  const uploaded: Array<{ filename: string; mime: string; uploadType?: string }> = [];
+  let nativeClipboardCalls = 0;
+  let nextUploadId = 201;
+  mockIPC((cmd, args: any) => {
+    if (cmd === "site_request" && args.method === "GET") return result(1);
+    if (cmd === "site_request" && args.method === "POST") {
+      return { status: 200, body: '{"success":"OK","message_id":9}' };
+    }
+    if (cmd === "site_upload") {
+      uploaded.push({ filename: args.filename, mime: args.mime, uploadType: args.uploadType });
+      const id = nextUploadId++;
+      return {
+        status: 200,
+        body: JSON.stringify({
+          id,
+          original_filename: args.filename,
+          url: `/uploads/default/original/1/${args.filename}`,
+          width: 120,
+          height: 80,
+        }),
+      };
+    }
+    if (cmd === "read_clipboard_media") {
+      nativeClipboardCalls += 1;
+      return {
+        source: "image",
+        items: [{
+          filename: "native-shot.png",
+          mime: "image/png",
+          dataBase64: "iVBORw0KGgo=",
+        }],
+      };
+    }
+    return {};
+  });
+  const makeClipboardEvent = (type: "paste" | "drop", files: File[], extra?: { types?: string[]; plain?: string }) => {
+    const evt = new Event(type, { bubbles: true, cancelable: true }) as any;
+    const dt = {
+      files,
+      items: files.map(f => ({ kind: "file", type: f.type, getAsFile: () => f })),
+      types: extra?.types ?? (files.length ? ["Files"] : []),
+      getData: (mime: string) => (mime === "text/plain" ? (extra?.plain ?? "") : ""),
+      dropEffect: "none",
+    };
+    if (type === "paste") evt.clipboardData = dt;
+    else evt.dataTransfer = dt;
+    return evt;
+  };
+  const root = createRoot(document.createElement("div"));
+  try {
+    await act(async () => root.render(createElement(ChatWorkspace, {
+      initial: 7, username: "reader",
+      channels: [
+        { id: 7, title: "Channel7", direct: true, unread: 0 },
+        { id: 8, title: "Channel8", direct: true, unread: 0 },
+      ],
+      onClose: vi.fn(), onWeb: vi.fn(),
+    })));
+    const textarea = document.querySelector<HTMLTextAreaElement>(".chat-edit textarea")!;
+
+    // 1. Direct browser clipboard image paste uploads immediately with thumbnail preview
+    const shot = new File([new Uint8Array([137, 80, 78, 71])], "image.png", { type: "image/png" });
+    await act(async () => {
+      textarea.dispatchEvent(makeClipboardEvent("paste", [shot]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0].mime).toBe("image/png");
+    expect(uploaded[0].uploadType).toBe("chat-composer");
+    expect(document.querySelector(".chat-file-row .chat-file-thumb")).not.toBeNull();
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(false);
+
+    // 2. Pasting a second image while one is attached shows non-blocking hint and does not replace or block sending
+    const second = new File([new Uint8Array([1, 2, 3])], "second.png", { type: "image/png" });
+    await act(async () => {
+      textarea.dispatchEvent(makeClipboardEvent("paste", [second]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(uploaded).toHaveLength(1);
+    expect(document.querySelector(".chat-note")?.textContent).toContain("当前消息已有 1 个附件");
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(false);
+
+    // Remove attachment, then test macOS WKWebView native clipboard fallback (empty files + empty plain text)
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="移除附件"]')!.click());
+    expect(document.querySelector(".chat-file-row")).toBeNull();
+
+    await act(async () => {
+      textarea.dispatchEvent(makeClipboardEvent("paste", [], { types: [], plain: "" }));
+      await new Promise(r => setTimeout(r, 10));
+    });
+    expect(nativeClipboardCalls).toBe(1);
+    expect(uploaded).toHaveLength(2);
+    expect(uploaded[1].filename).toBe("native-shot.png");
+    expect(document.querySelector(".chat-file-row")?.textContent).toContain("native-shot.png");
+
+    // 3. Remove attachment, then test HTML5 drag-and-drop onto .chat-history
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="移除附件"]')!.click());
+    const history = document.querySelector<HTMLElement>(".chat-history")!;
+    const dropped = new File([new Uint8Array([9, 8, 7])], "dragged.txt", { type: "text/plain" });
+    await act(async () => {
+      history.dispatchEvent(makeClipboardEvent("drop", [dropped]));
+      await new Promise(r => setTimeout(r, 10));
+    });
+    expect(uploaded).toHaveLength(3);
+    expect(uploaded[2].filename).toBe("dragged.txt");
+    expect(document.querySelector(".chat-file-row")?.textContent).toContain("dragged.txt");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("locks room switch while uploading and discards a late upload response if account switches before completion", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mockWindows("main");
+  let resolveUpload!: (val: any) => void;
+  mockIPC((cmd, args: any) => {
+    if (cmd === "site_request" && args.method === "GET") return result(1);
+    if (cmd === "site_upload") {
+      return new Promise(resolve => { resolveUpload = resolve; });
+    }
+    return {};
+  });
+  const root = createRoot(document.createElement("div"));
+  const renderFor = (username: string) => act(async () => root.render(createElement(ChatWorkspace, {
+    initial: 7, username,
+    channels: [
+      { id: 7, title: "Channel7", direct: true, unread: 0 },
+      { id: 8, title: "Channel8", direct: true, unread: 0 },
+    ],
+    onClose: vi.fn(), onWeb: vi.fn(),
+  })));
+  try {
+    await renderFor("reader");
+    const textarea = document.querySelector<HTMLTextAreaElement>(".chat-edit textarea")!;
+    const shot = new File([new Uint8Array([1, 2, 3])], "late-room.png", { type: "image/png" });
+    const evt = new Event("paste", { bubbles: true, cancelable: true }) as any;
+    evt.clipboardData = {
+      files: [shot],
+      items: [{ kind: "file", type: "image/png", getAsFile: () => shot }],
+      types: ["Files"],
+      getData: () => "",
+    };
+    await act(async () => {
+      textarea.dispatchEvent(evt);
+      await new Promise(r => setTimeout(r, 10));
+    });
+    expect(document.querySelector(".chat-file-row")?.textContent).toContain("正在上传");
+    expect(document.querySelector<HTMLButtonElement>(".chat-room:nth-of-type(2)")!.disabled).toBe(true);
+
+    // Account switches before the Channel 7 upload resolves -> stale callback must be discarded cleanly
+    await renderFor("other-user");
+    await act(async () => {
+      resolveUpload({
+        status: 200,
+        body: JSON.stringify({ id: 301, original_filename: "late-room.png", url: "/uploads/default/original/1/late-room.png" }),
+      });
+      await new Promise(r => setTimeout(r, 10));
+    });
+    expect(document.querySelector(".chat-file-row")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("never unlocks plain-text send after verification when chat upload failed until retried or abandoned, and surfaces exact server error reason", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mockWindows("main");
+  let uploadMode: "422" | "413" | "403" | "200" = "422";
+  let uploadCalls = 0;
+  const sentPosts: Array<{ message?: string; uploadId?: string }> = [];
+  mockIPC((cmd, args: any) => {
+    if (cmd === "site_request" && args.method === "GET") return result(1);
+    if (cmd === "site_request" && args.method === "POST") {
+      sentPosts.push({ message: args.form?.message, uploadId: args.form?.["upload_ids[]"] });
+      return { status: 200, body: '{"success":"OK","message_id":12}' };
+    }
+    if (cmd === "site_upload") {
+      uploadCalls += 1;
+      if (uploadMode === "422") {
+        return {
+          status: 422,
+          body: JSON.stringify({
+            errors: ["很抱歉，您尝试上传的文件不受支持（授权的扩展名：jpg, jpeg, png, gif, webp）。"],
+            error_type: "invalid_parameters",
+          }),
+        };
+      }
+      if (uploadMode === "413") {
+        return { status: 413, body: "<html><body>413 Request Entity Too Large</body></html>" };
+      }
+      if (uploadMode === "403") {
+        return { status: 403, isChallenge: true, body: "<html>Just a moment...</html>" };
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({ id: 88, original_filename: "shot.png", url: "/uploads/default/original/1/shot.png", width: 64, height: 64 }),
+      };
+    }
+    return {};
+  });
+  const root = createRoot(document.createElement("div"));
+  const renderWith = (verifyNeeded: boolean, lastVerifiedAtMs: number | null) => act(async () => root.render(createElement(ChatWorkspace, {
+    initial: 7, username: "reader",
+    channels: [{ id: 7, title: "Channel7", direct: true, unread: 0 }],
+    onClose: vi.fn(), onWeb: vi.fn(), onVerify: vi.fn(),
+    verifyNeeded, lastVerifiedAtMs,
+  })));
+  try {
+    await renderWith(false, null);
+    const field = document.querySelector<HTMLTextAreaElement>(".chat-edit textarea")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(field, "带附件");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+
+    // 1. Discourse 422 file-type restriction surfaces exact server error message and blocks sending
+    const badFile = new File(["bin"], "demo.exe", { type: "application/octet-stream" });
+    Object.defineProperty(picker, "files", { configurable: true, value: [badFile] });
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(document.querySelector(".chat-file-row.is-error")?.textContent).toContain("授权的扩展名：jpg, jpeg, png, gif, webp");
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(true);
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭上传提示"]')!.click());
+
+    // 2. HTTP 413 payload too large surfaces explicit size-limit explanation
+    uploadMode = "413";
+    const bigFile = new File(["big"], "big.zip", { type: "application/zip" });
+    Object.defineProperty(picker, "files", { configurable: true, value: [bigFile] });
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(document.querySelector(".chat-file-row.is-error")?.textContent).toContain("HTTP 413");
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(true);
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭上传提示"]')!.click());
+
+    // 3. Upload 403 -> verification completes WITHOUT dismissing banner -> Send MUST stay disabled (zero plain-text POST)
+    uploadMode = "403";
+    const shot = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+    Object.defineProperty(picker, "files", { configurable: true, value: [shot] });
+    await act(async () => { picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(uploadCalls).toBe(3);
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(true);
+
+    // Verification completes globally -> banner switches to "验证已完成...重新上传", Send STILL blocked!
+    uploadMode = "200";
+    await renderWith(true, null);
+    await renderWith(false, 100);
+    expect(document.querySelector(".chat-file-row.is-error")?.textContent).toContain("验证已完成");
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(true);
+    await act(async () => document.querySelector<HTMLButtonElement>("button.primary")!.click());
+    expect(sentPosts).toHaveLength(0);
+
+    // 4. Clicking "重新上传" uploads the retained file and enables Send with upload_ids[]=88
+    const retryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>(".chat-file-row button"))
+      .find(btn => btn.textContent?.includes("重新上传"));
+    expect(retryBtn).toBeTruthy();
+    await act(async () => { retryBtn!.click(); });
+    expect(uploadCalls).toBe(4);
+    expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(false);
+    await act(async () => document.querySelector<HTMLButtonElement>("button.primary")!.click());
+    expect(sentPosts).toEqual([{ message: "带附件", uploadId: "88" }]);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

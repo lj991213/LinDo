@@ -26,6 +26,7 @@ import do_.linux.lindo.core.compose.expandForumTemplate
 import do_.linux.lindo.core.network.*
 import do_.linux.lindo.core.render.PostBlockNode
 import do_.linux.lindo.ui.components.LinDoIcons
+import kotlinx.coroutines.launch
 
 internal fun TextFieldValue.chatInsert(text: String, end: String = "", placeholder: String = ""): TextFieldValue {
     val start = selection.min
@@ -208,24 +209,34 @@ internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, selected: Str
 internal fun ChatUploadStrip(timeline: ChatTimeline, onVerify: () -> Unit = {}) {
     val file = timeline.state.attachments[timeline.id]
     val problem = timeline.uploadError
-    if (!timeline.uploading && file == null && problem == null) return
+    val pending = timeline.pendingUpload
+    if (!timeline.uploading && file == null && problem == null && pending == null) return
     val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
+    val needsVerify = timeline.uploadVerifyRequired || NetworkPolicyEngine.verifyAttentionNeeded
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (timeline.uploading) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp, color = p.brandGold)
         else Icon(LinDoIcons.Paperclip, null, Modifier.size(17.dp), p.inkSecondary)
-        Text(problem ?: file?.name ?: "正在上传…", modifier = Modifier.weight(1f).padding(vertical = 12.dp),
-            color = p.inkSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (!timeline.uploading && problem != null &&
-            (timeline.uploadVerifyRequired || NetworkPolicyEngine.verifyAttentionNeeded)
-        ) {
+        Text(problem ?: file?.name ?: pending?.name ?: "正在上传…", modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+            color = p.inkSecondary, fontSize = 13.sp, maxLines = if (problem != null) 4 else 1, overflow = TextOverflow.Ellipsis)
+        if (!timeline.uploading && problem != null && needsVerify) {
             TextButton(onClick = onVerify) {
                 Text("去验证", color = p.accent, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        if (!timeline.uploading && pending != null && !needsVerify) {
+            TextButton(
+                enabled = !timeline.state.paused && !timeline.state.writing,
+                onClick = { scope.launch { timeline.retryPendingUpload() } }
+            ) {
+                Text("重试上传", color = p.accent, fontWeight = FontWeight.SemiBold)
             }
         }
         if (!timeline.uploading) IconButton(enabled = !timeline.state.writing, onClick = {
             timeline.uploadError = null
             timeline.uploadVerifyRequired = false
+            timeline.pendingUpload = null
             timeline.state.attachments.remove(timeline.id)
         }) { Icon(LinDoIcons.Close, if (file != null) "移除附件" else "关闭上传提示", Modifier.size(16.dp), p.inkSecondary) }
     }

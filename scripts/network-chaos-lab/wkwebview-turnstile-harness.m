@@ -13,23 +13,45 @@ static void requireCheck(BOOL ok, NSString *message) {
 @interface LindoChaosTurnstileDelegate : NSObject <WKNavigationDelegate>
 @property (nonatomic, assign) NSInteger allowedSubframes;
 @property (nonatomic, assign) NSInteger blockedCleartextSubframes;
+@property (nonatomic, assign) NSInteger unexpectedBlockedSubframes;
+@property (nonatomic, assign) BOOL sawAllowedSrcdoc;
+@property (nonatomic, assign) BOOL sawAllowedBlankHash;
+@property (nonatomic, assign) BOOL sawAllowedDataUrl;
+@property (nonatomic, strong) NSMutableArray<NSString *> *decisionLog;
 @property (nonatomic, assign) BOOL mainFrameLoaded;
 @end
 
 @implementation LindoChaosTurnstileDelegate
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _decisionLog = [NSMutableArray array];
+    }
+    return self;
+}
+
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = action.request.URL;
     if (action.targetFrame && !action.targetFrame.isMainFrame) {
         // Exercise the exact production subframe policy from macos_webkit_bridge.m!
+        NSString *abs = url.absoluteString.lowercaseString ?: @"";
         BOOL allowed = lindoIsProtectedSubframeNavigation(url);
+        [self.decisionLog addObject:[NSString stringWithFormat:@"%@:%@", allowed ? @"ALLOW" : @"CANCEL", abs]];
         if (allowed) {
             self.allowedSubframes += 1;
+            if ([abs hasPrefix:@"about:srcdoc"]) self.sawAllowedSrcdoc = YES;
+            if ([abs hasPrefix:@"about:blank#turnstile"] || [abs hasPrefix:@"about:blank%23turnstile"]) {
+                self.sawAllowedBlankHash = YES;
+            }
+            if ([abs hasPrefix:@"data:"]) self.sawAllowedDataUrl = YES;
             decisionHandler(WKNavigationActionPolicyAllow);
         } else {
             if ([url.scheme.lowercaseString isEqualToString:@"http"]) {
                 self.blockedCleartextSubframes += 1;
+            } else {
+                self.unexpectedBlockedSubframes += 1;
             }
             decisionHandler(WKNavigationActionPolicyCancel);
         }
@@ -96,15 +118,20 @@ int main(int argc, const char **argv) {
                 allOk = [results[@"srcdoc"] boolValue] &&
                         [results[@"blankHash"] boolValue] &&
                         [results[@"dataUrl"] boolValue] &&
+                        delegate.sawAllowedSrcdoc &&
+                        delegate.sawAllowedBlankHash &&
+                        delegate.sawAllowedDataUrl &&
                         delegate.blockedCleartextSubframes >= 1;
             }
         }
+        requireCheck(delegate.unexpectedBlockedSubframes == 0,
+                     [NSString stringWithFormat:@"Unexpected non-http subframe blocked: decisions=%@", delegate.decisionLog]);
         requireCheck(allOk,
-                     [NSString stringWithFormat:@"Turnstile subframes check failed: results=%@ allowed=%ld blockedCleartext=%ld",
-                      results, (long)delegate.allowedSubframes, (long)delegate.blockedCleartextSubframes]);
+                     [NSString stringWithFormat:@"Turnstile subframes check failed: results=%@ allowed=%ld blockedCleartext=%ld decisions=%@",
+                      results, (long)delegate.allowedSubframes, (long)delegate.blockedCleartextSubframes, delegate.decisionLog]);
 
         requireCheck([results[@"cleartextBlocked"] boolValue], @"Cleartext http:// subframe unexpectedly executed");
-        printf("PASS wkwebview-turnstile-harness allowedSubframes=%ld blockedCleartext=%ld srcdoc=1 blankHash=1 dataUrl=1 policyUnit=0\n",
+        printf("PASS wkwebview-turnstile-harness allowedSubframes=%ld blockedCleartext=%ld unexpectedBlocked=0 srcdoc=1 blankHash=1 dataUrl=1 policyUnit=0\n",
                (long)delegate.allowedSubframes,
                (long)delegate.blockedCleartextSubframes);
         return 0;

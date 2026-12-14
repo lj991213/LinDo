@@ -1057,7 +1057,14 @@ export async function uploadMediaToSite(
   }
   const parsed = safeJson(res.body);
   if (res.status < 200 || res.status >= 300 || !parsed) {
-    const errMsg = extractDiscourseError(parsed) || `文件上传失败 (${res.status})`;
+    const serverReason = extractDiscourseError(parsed);
+    const errMsg =
+      serverReason ||
+      (res.status === 413
+        ? "文件过大，超出社区上传大小限制（HTTP 413），请压缩或更换较小的文件"
+        : res.status === 415
+          ? "不支持该文件格式（HTTP 415），请更换社区允许的图片或附件类型"
+          : `文件上传失败 (HTTP ${res.status})`);
     diagLog(
       "WARN",
       "NETWORK",
@@ -1208,13 +1215,24 @@ function safeJson(raw: string): any {
   }
 }
 
+function stripErrorHtml(raw: string): string {
+  return raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
 function extractDiscourseError(obj: any): string | null {
   if (!obj || typeof obj !== "object") return null;
   if (Array.isArray(obj.errors) && obj.errors.length > 0) {
-    return String(obj.errors[0]);
+    const joined = obj.errors
+      .map((item: unknown) => (typeof item === "string" ? stripErrorHtml(item) : String(item ?? "")))
+      .filter((item: string) => item.length > 0)
+      .join("；");
+    if (joined) return joined.slice(0, 400);
   }
-  if (typeof obj.error === "string" && obj.error) {
-    return obj.error;
+  if (typeof obj.error === "string" && obj.error.trim()) {
+    return stripErrorHtml(obj.error).slice(0, 400);
+  }
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    return stripErrorHtml(obj.message).slice(0, 400);
   }
   return null;
 }

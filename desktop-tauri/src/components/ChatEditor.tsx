@@ -1,12 +1,12 @@
 import { bareFeaturePattern, resolveFeature } from "../lib/featureRoutes";
 import { FeaturePicker } from "./FeatureControls";
 import { pastedFeature } from "../lib/guestAndLinks";
-import { useCallback, useEffect, useRef, useState, useLayoutEffect, type RefObject, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useLayoutEffect, type ClipboardEvent, type MutableRefObject, type RefObject, type KeyboardEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { downloadAndOpenSiteAttachment, fetchForumTemplates, isSiteAttachmentUrl, SiteError, uploadMediaToSite } from "../lib/api";
 import { chatFile, isChatImageFile, type ChatFile } from "../lib/communityTools";
 import { useForumImageSrc } from "../lib/forumMedia";
-import { fileToPreparedUpload } from "../lib/composerMedia";
+import { fileToPreparedUpload, handleComposerTextareaPaste, type PreparedUploadFile } from "../lib/composerMedia";
 import { dateMarkup } from "../lib/forumComposerTools";
 import { expandForumTemplate, type ForumTemplate } from "../lib/composerTemplates";
 import { LinDoIcons as I } from "./LinDoIcons";
@@ -147,12 +147,14 @@ type EditorProps = {
   disabled: boolean; paused: boolean; file?: ChatFile; attach: (file?: ChatFile) => void;
   uploading: boolean; setUploading: (v:boolean) => void;
   onUploadErrorChange?: (hasError: boolean) => void;
-  onVerify?: () => void; verifyNeeded?: boolean;
+  onNotify?: (text: string) => void;
+  uploadPreparedRef?: MutableRefObject<((items: PreparedUploadFile[]) => void) | null>;
+  onVerify?: () => void; verifyNeeded?: boolean; lastVerifiedAtMs?: number | null;
   panel: boolean; setPanel: (v:boolean) => void; keyDown: (e: KeyboardEvent) => void;
 };
 
 export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disabled, paused, file, attach,
-  uploading, setUploading, onUploadErrorChange, onVerify, verifyNeeded, panel, setPanel, keyDown }:EditorProps) {
+  uploading, setUploading, onUploadErrorChange, onNotify, uploadPreparedRef, onVerify, verifyNeeded, lastVerifiedAtMs = null, panel, setPanel, keyDown }:EditorProps) {
   const [tool, setTool] = useState<"tools"|"date"|"templates"|"feature">("tools");
   const [rich, setRich] = useState(false);
   const [bar, setBar] = useState(false);
@@ -163,17 +165,55 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
   const [uploadVerifyRequired, setUploadVerifyRequired] = useState(false);
+  const [pendingRetry, setPendingRetry] = useState<PreparedUploadFile | null>(null);
   const [templateError, setTemplateError] = useState("");
-  const prevVerifyNeeded = useRef(Boolean(verifyNeeded));
-  useEffect(() => { onUploadErrorChange?.(Boolean(error)); }, [error, onUploadErrorChange]);
-  useEffect(() => {
-    const prev = prevVerifyNeeded.current;
-    prevVerifyNeeded.current = Boolean(verifyNeeded);
-    if (prev && !verifyNeeded && uploadVerifyRequired) {
-      setUploadVerifyRequired(false);
-      setError("");
+  const [previewThumb, setPreviewThumb] = useState<{ url: string; fileId?: number } | null>(null);
+  const mountedRef = useRef(true);
+  const uploadGenRef = useRef(0);
+  const previewThumbRef = useRef<{ url: string; fileId?: number } | null>(null);
+  previewThumbRef.current = previewThumb;
+  const setManagedPreview = useCallback((next: { url: string; fileId?: number } | null) => {
+    const prev = previewThumbRef.current;
+    if (prev && prev.url !== next?.url) {
+      URL.revokeObjectURL(prev.url);
     }
-  }, [verifyNeeded, uploadVerifyRequired]);
+    previewThumbRef.current = next;
+    setPreviewThumb(next);
+  }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uploadGenRef.current += 1;
+      if (previewThumbRef.current) {
+        URL.revokeObjectURL(previewThumbRef.current.url);
+        previewThumbRef.current = null;
+      }
+    };
+  }, []);
+  useEffect(() => {
+    if (!uploading && !file && !pendingRetry && previewThumbRef.current) {
+      setManagedPreview(null);
+    } else if (!uploading && file && previewThumbRef.current?.fileId != null && previewThumbRef.current.fileId !== file.id) {
+      setManagedPreview(null);
+    }
+  }, [uploading, file, pendingRetry, setManagedPreview]);
+  const prevVerifyNeeded = useRef(Boolean(verifyNeeded));
+  const prevVerifiedAtRef = useRef<number | null>(lastVerifiedAtMs ?? null);
+  useEffect(() => { onUploadErrorChange?.(Boolean(error || pendingRetry)); }, [error, pendingRetry, onUploadErrorChange]);
+  // Completing site verification does NOT upload the pending file.
+  // Keep the error gate active until the user retries upload successfully OR explicitly abandons the attachment.
+  useEffect(() => {
+    const prevNeeded = prevVerifyNeeded.current;
+    prevVerifyNeeded.current = Boolean(verifyNeeded);
+    const verifiedJustNow = Boolean(lastVerifiedAtMs && lastVerifiedAtMs !== prevVerifiedAtRef.current);
+    if (verifiedJustNow) prevVerifiedAtRef.current = lastVerifiedAtMs;
+    if ((verifiedJustNow || (prevNeeded && !verifyNeeded)) && uploadVerifyRequired) {
+      setUploadVerifyRequired(false);
+      const nameLabel = pendingRetry?.filename ? `「${pendingRetry.filename}」` : "";
+      setError(`验证已完成，待传附件${nameLabel}尚未上传，请点击重新上传或放弃附件`);
+    }
+  }, [verifyNeeded, lastVerifiedAtMs, uploadVerifyRequired, pendingRetry]);
   const fetching = useRef(false);
   const lock = useRef(false);
   const box = useRef<HTMLDivElement>(null);
@@ -245,30 +285,137 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
       range.current = null;
     }
   };
-  async function upload(item: File) {
-    if (disabled || paused || lock.current || file || uploading) return;
+  const uploadPrepared = useCallback(async (items: PreparedUploadFile[]) => {
+    const revokeAll = (list: PreparedUploadFile[]) => {
+      for (const it of list) {
+        if (it.localPreviewUrl) URL.revokeObjectURL(it.localPreviewUrl);
+      }
+    };
+    if (!items.length) return;
+    if (!mountedRef.current || disabled || lock.current || uploading) {
+      revokeAll(items);
+      return;
+    }
+    if (paused) {
+      revokeAll(items);
+      onNotify?.("站点连接恢复后再上传附件");
+      return;
+    }
+    if (file) {
+      revokeAll(items);
+      onNotify?.("当前消息已有 1 个附件，请先移除现有附件后再粘贴或拖入新文件");
+      return;
+    }
+    const [first, ...rest] = items;
+    revokeAll(rest);
+    if (rest.length > 0) {
+      onNotify?.("单条聊天消息仅支持 1 个附件，已附加上传第一个文件");
+    }
+    const approxBytes = Math.floor((first.dataBase64.replace(/=+$/, "").length * 3) / 4);
+    if (!first.dataBase64 || approxBytes <= 0 || approxBytes > 20 * 1024 * 1024) {
+      if (first.localPreviewUrl) URL.revokeObjectURL(first.localPreviewUrl);
+      setError("请选择不超过 20 MB 的非空文件");
+      return;
+    }
+    const gen = ++uploadGenRef.current;
     lock.current = true;
     setError("");
     setUploadVerifyRequired(false);
+    setPendingRetry(null);
     setUploading(true);
+    if (first.isImage && first.localPreviewUrl) {
+      setManagedPreview({ url: first.localPreviewUrl });
+    } else if (first.localPreviewUrl) {
+      URL.revokeObjectURL(first.localPreviewUrl);
+    }
     try {
-      if (!item.size || item.size > 20 * 1024 * 1024) throw Error("请选择不超过 20 MB 的非空文件");
-      const f = await fileToPreparedUpload(item);
-      if (f.localPreviewUrl) URL.revokeObjectURL(f.localPreviewUrl);
-      const data = await uploadMediaToSite(f.filename, f.mime, f.dataBase64, undefined, "chat-composer");
+      const data = await uploadMediaToSite(first.filename, first.mime, first.dataBase64, undefined, "chat-composer");
+      if (!mountedRef.current || gen !== uploadGenRef.current) return;
       const valid = chatFile(data.uploadId, data.originalFilename, data.url, {
         width: data.width,
         height: data.height,
-        isImage: f.mime.startsWith("image/") || (data.width > 0 && data.height > 0),
+        isImage: first.isImage || first.mime.startsWith("image/") || (data.width > 0 && data.height > 0),
       });
       if (!valid) throw Error("未取得有效的附件信息，请重新选择");
+      if (previewThumbRef.current) {
+        setManagedPreview({ url: previewThumbRef.current.url, fileId: valid.id });
+      }
+      setPendingRetry(null);
       attach(valid);
     } catch (e) {
+      if (!mountedRef.current || gen !== uploadGenRef.current) return;
       const needsVerify = e instanceof SiteError && (e.isVerification || e.isChallenge429);
+      const isRetriable =
+        needsVerify ||
+        (e instanceof SiteError && (e.status === 429 || (e.status != null && e.status >= 500)));
+      if (isRetriable) {
+        setPendingRetry({
+          filename: first.filename,
+          mime: first.mime,
+          dataBase64: first.dataBase64,
+          isImage: first.isImage,
+        });
+      } else {
+        setManagedPreview(null);
+        setPendingRetry(null);
+      }
       setUploadVerifyRequired(needsVerify);
-      setError(needsVerify ? "上传失败，需要完成站点验证后重新选择文件" : (e instanceof Error ? e.message : "上传失败，请重新选择"));
-    } finally { setUploading(false); lock.current = false; }
+      const detail = e instanceof Error && e.message.trim() ? e.message.trim() : "";
+      if (needsVerify) {
+        setError(`附件「${first.filename}」上传失败，需要完成站点验证后重新上传或放弃附件`);
+      } else if (detail) {
+        setError(`附件「${first.filename}」上传失败：${detail}`);
+      } else {
+        setError(`附件「${first.filename}」上传失败，请重新选择`);
+      }
+    } finally {
+      if (gen === uploadGenRef.current) {
+        lock.current = false;
+        if (mountedRef.current) setUploading(false);
+      }
+    }
+  }, [attach, disabled, file, onNotify, paused, setManagedPreview, setUploading, uploading]);
+
+  useEffect(() => {
+    if (!uploadPreparedRef) return;
+    uploadPreparedRef.current = (items: PreparedUploadFile[]) => {
+      void uploadPrepared(items);
+    };
+    return () => {
+      uploadPreparedRef.current = null;
+    };
+  }, [uploadPrepared, uploadPreparedRef]);
+
+  async function upload(item: File) {
+    if (disabled || paused || lock.current || file || uploading) return;
+    if (!item.size || item.size > 20 * 1024 * 1024) {
+      setError("请选择不超过 20 MB 的非空文件");
+      return;
+    }
+    try {
+      const f = await fileToPreparedUpload(item);
+      await uploadPrepared([f]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "上传失败，请重新选择");
+    }
   }
+
+  const handleRichPlainPaste = (e: ClipboardEvent<HTMLDivElement>, raw: string) => {
+    const sel = window.getSelection();
+    const selected = sel?.toString() ?? "";
+    let text = raw;
+    if (sel?.rangeCount && e.currentTarget.contains(sel.anchorNode)) {
+      const r = sel.getRangeAt(0);
+      const before = r.cloneRange();
+      before.selectNodeContents(e.currentTarget);
+      before.setEnd(r.startContainer, r.startOffset);
+      const after = r.cloneRange();
+      after.selectNodeContents(e.currentTarget);
+      after.setStart(r.endContainer, r.endOffset);
+      text = pastedFeature(raw, before.toString(), after.toString(), selected) ?? raw;
+    }
+    document.execCommand("insertText", false, text);
+  };
   async function loadTemplates() {
     setTool("templates");
     if (templates || fetching.current || paused) return;
@@ -281,13 +428,24 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
   const url = "https://linux.do/chat/c/-/" + id;
   const matches = templates?.filter(t => [t.title,t.content,...t.tags].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   return <>
-    {(error || uploading || file) && <div className="chat-file-row" role="status">
-      <I.Paperclip size={16}/><span>{error || (uploading ? "正在上传…" : file?.name)}</span>
+    {(error || uploading || file || pendingRetry) && <div className={"chat-file-row" + (error ? " is-error" : "")} role="status">
+      {previewThumb && !error ? (
+        <img className="chat-file-thumb" src={previewThumb.url} alt={file?.name || "待上传图片"} />
+      ) : (
+        <I.Paperclip size={16}/>
+      )}
+      <span>{error || (uploading ? "正在上传…" : file?.name || pendingRetry?.filename)}</span>
       {!uploading && error && (uploadVerifyRequired || verifyNeeded) && onVerify && (
         <button type="button" className="chat-verify-btn" onClick={onVerify}>去验证</button>
       )}
-      {!uploading && <button disabled={disabled} className="icon" aria-label={file ? "移除附件":"关闭上传提示"}
-        onClick={() => {setError(""); setUploadVerifyRequired(false); attach();}}><I.Close size={15}/></button>}
+      {!uploading && pendingRetry && !uploadVerifyRequired && !verifyNeeded && (
+        <button type="button" className="chat-verify-btn" disabled={disabled || paused}
+          onClick={() => void uploadPrepared([pendingRetry])}>重新上传</button>
+      )}
+      {!uploading && <button disabled={disabled} className="icon"
+        aria-label={file ? "移除附件" : "关闭上传提示"}
+        title={file ? "移除附件" : pendingRetry ? "放弃待传附件" : "关闭上传提示"}
+        onClick={() => { uploadGenRef.current += 1; setError(""); setUploadVerifyRequired(false); setPendingRetry(null); setManagedPreview(null); attach(); }}><I.Close size={15}/></button>}
     </div>}
     {bar && <div className="chat-format" role="toolbar" aria-label="格式工具栏">
       {([["加粗",I.Bold,"**"],["斜体",I.Italic,"*"],["删除线",null,"~~"],["行内代码",I.Code,"`"],
@@ -343,24 +501,21 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
       {!draft && <I.Edit size={15}/>}
       {rich ? <div role="textbox" aria-label="输入消息" className="chat-rich" contentEditable={!disabled}
         suppressContentEditableWarning ref={box} onInput={e => edit(draftText(e.currentTarget))}
-        onKeyDown={keyDown} onDrop={e => e.preventDefault()}
+        onKeyDown={keyDown}
+        onDrop={e => {
+          if (!e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+        }}
         onPaste={e => {
-          e.preventDefault();
           const raw = e.clipboardData.getData("text/plain");
-          const selection = window.getSelection();
-          const selected = selection?.toString() ?? "";
-          let text = raw;
-          if (selection?.rangeCount && e.currentTarget.contains(selection.anchorNode)) {
-            const range = selection.getRangeAt(0);
-            const before = range.cloneRange();
-            before.selectNodeContents(e.currentTarget);
-            before.setEnd(range.startContainer,range.startOffset);
-            const after = range.cloneRange();
-            after.selectNodeContents(e.currentTarget);
-            after.setStart(range.endContainer,range.endOffset);
-            text = pastedFeature(raw, before.toString(), after.toString(), selected) ?? raw;
-          }
-          document.execCommand("insertText",false,text);
+          handleComposerTextareaPaste(e, {
+            textarea: null,
+            value: draft,
+            onUploadFiles: (files) => { void uploadPrepared(files); },
+            onInsertText: (text) => { insert(text); },
+          });
+          if (e.defaultPrevented) return;
+          e.preventDefault();
+          handleRichPlainPaste(e, raw);
         }}
         onBlur={() => {
           const selected = window.getSelection();
@@ -369,10 +524,21 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
           }
         }}>{formatted(richSeed.current)}</div> :
         <textarea ref={input} aria-label="输入消息" rows={1} placeholder="输入消息" value={draft} readOnly={disabled}
-          onPaste={e=>{
-            const field=e.currentTarget;
-            const text=pastedFeature(e.clipboardData.getData("text/plain"),draft.slice(0,field.selectionStart),draft.slice(field.selectionEnd),draft.slice(field.selectionStart,field.selectionEnd));
-            if (text) { e.preventDefault(); insert(text); }
+          onPaste={e => {
+            const field = e.currentTarget;
+            const raw = e.clipboardData.getData("text/plain");
+            const featureText = pastedFeature(raw, draft.slice(0, field.selectionStart), draft.slice(field.selectionEnd), draft.slice(field.selectionStart, field.selectionEnd));
+            if (featureText && !e.clipboardData.files.length) {
+              e.preventDefault();
+              insert(featureText);
+              return;
+            }
+            handleComposerTextareaPaste(e, {
+              textarea: field,
+              value: draft,
+              onUploadFiles: (files) => { void uploadPrepared(files); },
+              onInsertText: (text) => { insert(text); },
+            });
           }}
           onChange={e => edit(e.target.value)} onKeyDown={keyDown}/>}
     </div>

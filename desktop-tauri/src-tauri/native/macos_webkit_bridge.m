@@ -198,11 +198,15 @@ static BOOL lindoIsProtectedSubframeNavigation(NSURL *url) {
     NSString *scheme = url.scheme.lowercaseString ?: @"";
     NSString *abs = url.absoluteString.lowercaseString ?: @"";
     if ([scheme isEqualToString:@"https"]) return YES;
+    // macOS 15+ / newer WebKit percent-encodes `#` in `about:` URLs as `%23`
+    // (e.g. `about:blank%23turnstile` / `about:srcdoc%23...`) in WKNavigationAction.
     if ([abs isEqualToString:@"about:blank"] ||
         [abs hasPrefix:@"about:blank#"] ||
+        [abs hasPrefix:@"about:blank%23"] ||
         [abs hasPrefix:@"about:blank?"] ||
         [abs isEqualToString:@"about:srcdoc"] ||
         [abs hasPrefix:@"about:srcdoc#"] ||
+        [abs hasPrefix:@"about:srcdoc%23"] ||
         [abs hasPrefix:@"about:srcdoc?"]) return YES;
     if ([scheme isEqualToString:@"blob"]) {
         return [abs hasPrefix:@"blob:https://"] || [abs hasPrefix:@"blob:null/"];
@@ -213,12 +217,17 @@ static BOOL lindoIsProtectedSubframeNavigation(NSURL *url) {
 
 __attribute__((visibility("default"))) int lindo_macos_test_subframe_navigation_policy(void) {
     @autoreleasepool {
-        // Turnstile & secure iframe URLs must be allowed in subframes
+        // Turnstile & secure iframe URLs must be allowed in subframes (including macOS 15+ `%23` fragment encoding)
         NSArray<NSString *> *allowSub = @[
             @"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/1/0x4/auto/fbE/new/normal?lang=auto",
             @"about:blank",
             @"about:blank#turnstile",
+            @"about:blank%23turnstile",
+            @"about:blank?cf=1",
             @"about:srcdoc",
+            @"about:srcdoc#turnstile",
+            @"about:srcdoc%23turnstile",
+            @"about:srcdoc?cf=1",
             @"blob:https://challenges.cloudflare.com/12345678-1234-1234-1234-1234567890ab",
             @"blob:null/12345678-1234-1234-1234-1234567890ab",
             @"data:text/html;charset=utf-8,<html></html>",
@@ -234,16 +243,20 @@ __attribute__((visibility("default"))) int lindo_macos_test_subframe_navigation_
             @"file:///etc/passwd",
             @"ftp://example.com/file",
             @"customscheme://launch",
+            @"about:blankevil",
+            @"about:srcdocevil",
         ];
         for (NSString *s in blockSub) {
             if (lindoIsProtectedSubframeNavigation([NSURL URLWithString:s])) return 2;
         }
-        // Main-frame policy stays strictly https: or about:blank
+        // Main-frame policy stays strictly https: or plain about:blank
         if (!lindoIsProtectedNavigation([NSURL URLWithString:@"https://linux.do/"])) return 3;
         if (!lindoIsProtectedNavigation([NSURL URLWithString:@"about:blank"])) return 4;
         if (lindoIsProtectedNavigation([NSURL URLWithString:@"about:srcdoc"])) return 5;
         if (lindoIsProtectedNavigation([NSURL URLWithString:@"blob:https://linux.do/abc"])) return 6;
         if (lindoIsProtectedNavigation([NSURL URLWithString:@"http://linux.do/"])) return 7;
+        if (lindoIsProtectedNavigation([NSURL URLWithString:@"about:blank%23turnstile"])) return 8;
+        if (lindoIsProtectedNavigation([NSURL URLWithString:@"about:blank#turnstile"])) return 9;
         return 0;
     }
 }

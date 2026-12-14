@@ -422,4 +422,155 @@ class ChatDeliveryUiTest {
                 fixture.reset()
             }
         }
+
+    @Test
+    fun verificationRestoreAfterFailedUploadKeepsSendBlockedUntilRetriedOrAbandoned() =
+        runImageComposeUiTest(width = 390, height = 728) {
+            val fixture = Issue9SafetyTest()
+            val auth = UserApiKeyAuthManager
+            val oldPicker = PlatformMediaPicker.launchPicker
+            val oldUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
+            val state = CommunityPanelState("alice")
+            val calls = CopyOnWriteArrayList<String>()
+            var blockUpload = true
+            var restoreVersion by mutableIntStateOf(0)
+            fixture.setup()
+            try {
+                auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+                PlatformMediaPicker.launchPicker = { _, done -> done("demo.txt", "text/plain", byteArrayOf(1, 2, 3)) }
+                PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ ->
+                    calls.add("UPLOAD")
+                    if (blockUpload) {
+                        NetworkPolicyEngine.noteForegroundWriteChallenge()
+                        NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                        challenge
+                    } else {
+                        200 to file
+                    }
+                }
+                auth.webViewHttpExecutor = { _, method, form, _ ->
+                    calls.add(method)
+                    when (method) {
+                        "GET" -> 200 to """{"messages":[$first]}"""
+                        "POST" -> {
+                            assertEquals("71", form?.get("upload_ids[]"))
+                            200 to """{"success":"OK","message_id":3}"""
+                        }
+                        else -> error("Unexpected method: $method")
+                    }
+                }
+                state.open("https://linux.do/chat/c/-/7")
+                state.drafts[7] = "示例"
+                val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+                setContent {
+                    CompositionLocalProvider(
+                        LocalPalette provides palette,
+                        LocalLinDoAnimations provides false,
+                        LocalInspectionMode provides true,
+                        LocalAsyncImagePreviewHandler provides fixturePortraits,
+                        LocalSiteVerificationRestoreVersion provides restoreVersion
+                    ) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            CommunityPanel(state) {}
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("起始消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithContentDescription("聊天工具").performClick()
+                onNodeWithText("附加文件").performClick()
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("上传失败", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(1, calls.count { it == "UPLOAD" })
+                assertEquals(0, calls.count { it == "POST" })
+
+                // Complete site verification WITHOUT dismissing upload banner:
+                // Send MUST remain disabled so user cannot accidentally send plain text without attachment!
+                blockUpload = false
+                NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
+                runOnIdle { restoreVersion = 1 }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("重试上传", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                val sendEnabledAfterVerify =
+                    onAllNodes(hasContentDescription("发送") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+                assertFalse(sendEnabledAfterVerify, "Send MUST stay disabled after verification until pending attachment succeeds or is abandoned")
+                assertEquals(0, calls.count { it == "POST" })
+
+                // Tapping 重试上传 uploads retained bytes and enables Send with upload_ids[]=71
+                onNodeWithText("重试上传").performClick()
+                waitUntil(timeoutMillis = 6_000) { state.attachments[7]?.id == 71L }
+                assertEquals(2, calls.count { it == "UPLOAD" })
+                assertTrue(
+                    onAllNodes(hasContentDescription("发送") and isEnabled()).fetchSemanticsNodes().isNotEmpty(),
+                    "Send must re-enable once pending upload succeeds"
+                )
+                onNodeWithContentDescription("发送").performClick()
+                waitUntil(timeoutMillis = 6_000) { state.drafts[7] == null && !state.writing }
+                assertEquals(1, calls.count { it == "POST" })
+            } finally {
+                PlatformMediaPicker.webViewBinaryUploadExecutor = oldUpload
+                PlatformMediaPicker.launchPicker = oldPicker
+                fixture.reset()
+            }
+        }
+
+    @Test
+    fun unsupportedFileTypeAnd413UploadFailuresDisplayConcreteServerReason() =
+        runImageComposeUiTest(width = 390, height = 728) {
+            val fixture = Issue9SafetyTest()
+            val auth = UserApiKeyAuthManager
+            val oldPicker = PlatformMediaPicker.launchPicker
+            val oldUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
+            val state = CommunityPanelState("alice")
+            var uploadResp = 422 to """{"errors":["很抱歉，您尝试上传的文件不受支持（授权的扩展名：jpg, png, webp）。"]}"""
+            fixture.setup()
+            try {
+                auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+                PlatformMediaPicker.launchPicker = { _, done -> done("bad.exe", "application/octet-stream", byteArrayOf(1)) }
+                PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ -> uploadResp }
+                auth.webViewHttpExecutor = { _, method, _, _ ->
+                    if (method == "GET") 200 to """{"messages":[$first]}""" else 200 to """{"success":"OK"}"""
+                }
+                state.open("https://linux.do/chat/c/-/7")
+                state.drafts[7] = "示例"
+                val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+                setContent {
+                    CompositionLocalProvider(
+                        LocalPalette provides palette,
+                        LocalLinDoAnimations provides false,
+                        LocalInspectionMode provides true,
+                        LocalAsyncImagePreviewHandler provides fixturePortraits
+                    ) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            CommunityPanel(state) {}
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("起始消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithContentDescription("聊天工具").performClick()
+                onNodeWithText("附加文件").performClick()
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("授权的扩展名：jpg, png, webp", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertFalse(onAllNodes(hasContentDescription("发送") and isEnabled()).fetchSemanticsNodes().isNotEmpty())
+                onNodeWithContentDescription("关闭上传提示").performClick()
+                waitForIdle()
+
+                uploadResp = 413 to "<html>413 Request Entity Too Large</html>"
+                onNodeWithContentDescription("聊天工具").performClick()
+                onNodeWithText("附加文件").performClick()
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("HTTP 413", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+            } finally {
+                PlatformMediaPicker.webViewBinaryUploadExecutor = oldUpload
+                PlatformMediaPicker.launchPicker = oldPicker
+                fixture.reset()
+            }
+        }
 }

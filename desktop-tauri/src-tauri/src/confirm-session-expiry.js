@@ -1,5 +1,5 @@
 (async function confirmSessionExpiry(inspectForumDocument, visiblePage = false) {
-    const evidence = {status: null, sessionGuest: false, pageGuest: null};
+    const evidence = {status: null, authenticated: false, username: null, userId: null, sessionGuest: false, pageGuest: null};
     if (location.origin !== 'https://linux.do') return evidence;
     const get = (path, accept) => fetch(path, {
         credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -16,6 +16,11 @@
             evidence.sessionGuest = true;
         } else if (ct === 'application/json' && rawText.startsWith('{')) {
             const body = JSON.parse(rawText);
+            if (me.status === 200 && body.current_user && typeof body.current_user.username === 'string' && body.current_user.username.trim()) {
+                evidence.authenticated = true;
+                evidence.username = body.current_user.username.trim();
+                evidence.userId = typeof body.current_user.id === 'number' ? body.current_user.id : null;
+            }
             evidence.sessionGuest = (me.status === 200 && body.current_user === null) ||
                 ((me.status === 401 || me.status === 403) && body.error_type === 'not_logged_in');
         }

@@ -137,16 +137,19 @@ async function runMatrixCell(edge, proxy, profile, scenario) {
   let status = "PASS";
 
   try {
-    // Dead system proxy profile: assert fast failure without hang across every scenario
+    // Dead system proxy profile: assert fast failure without hang and mark server explicitly unreached
     if (profile.proxyMode === "dead") {
       const r = await rawRequest(targetBase, "/latest.json", { timeoutMs: 2000 });
       assert.equal(r.ok, false, "Dead proxy must fail connection cleanly");
       assert.equal(r.status, 0);
-      notes.push(`dead proxy fast-fail (${r.error})`);
+      const m = await getMetrics(edge.origin);
+      assert.equal(m.requests.length, 0, "Dead proxy must prevent requests from reaching server");
+      notes.push(`dead proxy fast-fail (${r.error}); serverReached=false`);
       return {
         profileId: profile.id,
         scenarioId: scenario.id,
         status,
+        serverReached: false,
         durationMs: Date.now() - startedAt,
         notes: notes.join("; "),
       };
@@ -193,6 +196,14 @@ async function runMatrixCell(edge, proxy, profile, scenario) {
     } else if (scenario.id === "write-only-403-chat") {
       const ch1 = await rawRequest(targetBase, "/chat/api/me/channels", { headers: directHeaders });
       assert.equal(classifyChallenge(ch1).isCfChallenge, true, "Initial chat read should hit 403");
+      const send1 = await rawRequest(targetBase, "/chat/7.json", {
+        method: "POST",
+        headers: { ...directHeaders, "Content-Type": "application/x-www-form-urlencoded", Referer: "https://linux.do/chat/c/-/7" },
+        body: "message=hello",
+      });
+      assert.equal(classifyChallenge(send1).isCfChallenge, true, "Chat write must hit 403 challenge");
+      const mAfterBlockedSend = await getMetrics(edge.origin);
+      assert.equal(mAfterBlockedSend.chatSendCount, 1, "Blocked chat send must hit server exactly once");
       const verify = await rawRequest(targetBase, "/challenge", { headers: directHeaders });
       assert.equal(verify.status, 200);
       const ch2 = await rawRequest(targetBase, "/chat/api/me/channels", { headers: directHeaders });
@@ -201,9 +212,17 @@ async function runMatrixCell(edge, proxy, profile, scenario) {
         notes.push("dual-egress chat loop reproduced");
       } else {
         assert.equal(ch2.status, 200, "Chat read auto-reloads cleanly after verify");
-        const m = await getMetrics(edge.origin);
-        assert.equal(m.chatSendCount, 0, "Chat POST send must never auto-replay");
-        notes.push("chat read 403 -> verify -> auto-reload 200 (0 send replays)");
+        const mBeforeManual = await getMetrics(edge.origin);
+        assert.equal(mBeforeManual.chatSendCount, 1, "Verification + read refresh must never auto-replay blocked chat POST");
+        const send2 = await rawRequest(targetBase, "/chat/7.json", {
+          method: "POST",
+          headers: { ...directHeaders, "Content-Type": "application/x-www-form-urlencoded", Referer: "https://linux.do/chat/c/-/7" },
+          body: "message=hello",
+        });
+        assert.equal(send2.status, 200, "Explicit manual chat resend must succeed after verify");
+        const mAfterManual = await getMetrics(edge.origin);
+        assert.equal(mAfterManual.chatSendCount, 2, "Server must record 1 blocked + 1 explicit resend");
+        notes.push("chat read/write 403 -> verify -> read 200 (0 auto-replays) -> manual send 200");
       }
     } else if (scenario.id === "burst-429-cf-challenge") {
       const r1 = await rawRequest(targetBase, "/latest.json", { headers: directHeaders });
@@ -293,6 +312,7 @@ async function runMatrixCell(edge, proxy, profile, scenario) {
     profileId: profile.id,
     scenarioId: scenario.id,
     status,
+    serverReached: true,
     durationMs: Date.now() - startedAt,
     notes: notes.join("; "),
   };

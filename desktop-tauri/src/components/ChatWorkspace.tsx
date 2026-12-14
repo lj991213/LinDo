@@ -1,6 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { createPortal } from "react-dom";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { fetchChatHistory, markChatRead, sendChatMessage, SiteError } from "../lib/api";
+import { extractSyncClipboardFiles, fileToPreparedUpload, handleComposerTextareaPaste, prepareDroppedPaths, type PreparedUploadFile } from "../lib/composerMedia";
 import { mergeChatArrival, remainingUnread, type Channel, type Message, type Quote } from "../lib/communityTools";
 import { useChatReads } from "../lib/chatUnread";
 import { AvatarWithFlair } from "./SecondaryScreens";
@@ -80,6 +82,16 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
   const [replies, setReplies] = useState<Record<number, Quote | undefined>>({});
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const prevUsernameRef = useRef(username);
+  useEffect(() => {
+    if (prevUsernameRef.current === username) return;
+    prevUsernameRef.current = username;
+    setFiles({});
+    setDrafts({});
+    setReplies({});
+    setBusy(false);
+    setConfirm(false);
+  }, [username]);
   const dialog = useRef<HTMLDialogElement>(null);
   const directory = useRef<HTMLDivElement>(null);
   const mode = useUiVisualMode();
@@ -169,7 +181,7 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
               </>}
           </div>
         </aside>
-        {id ? <History key={id} id={id} username={username} room={current} version={updates?.[id]} chatList={chatList}
+        {id ? <History key={`${username}:${id}`} id={id} username={username} room={current} version={updates?.[id]} chatList={chatList}
           file={files[id]} attach={file => setFiles(prev => ({...prev, [id]: file}))}
           draft={drafts[id] ?? ""} edit={v => setDrafts(old => ({ ...old, [id]: v }))}
           receipts={receipts} obscured={confirm} reply={replies[id]} setReply={target => setReplies(old => ({ ...old, [id]: target }))}
@@ -200,6 +212,8 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   const [scrolled, setScrolled] = useState(false);
   const [failed, setFailed] = useState<Task | null>(null);
   const [verifyRequired, setVerifyRequired] = useState(false);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const uploadPreparedRef = useRef<((items: PreparedUploadFile[]) => void) | null>(null);
   const lock = useRef(false);
   const historyBusy = useRef(false);
   const mounted = useRef(false);
@@ -232,10 +246,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     } else if (!rows && failed === "initial") {
       void perform("initial");
     }
-    if (uploadFailed) {
-      setUploadFailed(false);
-    }
-  }, [lastVerifiedAtMs, verifyRequired, rows, failed, uploadFailed]);
+  }, [lastVerifiedAtMs, verifyRequired, rows, failed]);
   const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const anchor = useRef<number | undefined>(undefined);
@@ -419,7 +430,91 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     return () => { mounted.current = false; };
   }, [id, username]);
 
-  return <section className="chat-history" aria-label="聊天记录">
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const webview = getCurrentWebview();
+        const off = await webview.onDragDropEvent((event) => {
+          if (!active) return;
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setIsDragActive(true);
+          } else if (payload.type === "leave") {
+            setIsDragActive(false);
+          } else if (payload.type === "drop") {
+            setIsDragActive(false);
+            if (payload.paths && payload.paths.length > 0) {
+              void prepareDroppedPaths(payload.paths).then((prepared) => {
+                if (active && prepared.length > 0) {
+                  uploadPreparedRef.current?.(prepared);
+                }
+              });
+            }
+          }
+        });
+        if (active) unlisten = off;
+        else off();
+      } catch {
+        // Non-Tauri environment fallback uses HTML5 drag-drop below.
+      }
+    })();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [id]);
+
+  const handleHistoryDragOver = (e: DragEvent<HTMLElement>) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      if (!isDragActive) setIsDragActive(true);
+    }
+  };
+  const handleHistoryDragLeave = (e: DragEvent<HTMLElement>) => {
+    if (e.currentTarget === e.target) setIsDragActive(false);
+  };
+  const handleHistoryDrop = (e: DragEvent<HTMLElement>) => {
+    const dropped = extractSyncClipboardFiles(e.dataTransfer);
+    setIsDragActive(false);
+    if (!dropped.length) return;
+    e.preventDefault();
+    const first = dropped[0];
+    if (first.size > 20 * 1024 * 1024) {
+      notify("请选择不超过 20 MB 的非空文件");
+      return;
+    }
+    void fileToPreparedUpload(first, 0).then((prepared) => {
+      if (!mounted.current) {
+        if (prepared.localPreviewUrl) URL.revokeObjectURL(prepared.localPreviewUrl);
+        return;
+      }
+      if (dropped.length > 1) {
+        notify("单条聊天消息仅支持 1 个附件，已附加上传第一个文件");
+      }
+      uploadPreparedRef.current?.([prepared]);
+    });
+  };
+  const handleHistoryPaste = (e: ClipboardEvent<HTMLElement>) => {
+    if (e.defaultPrevented) return;
+    const target = e.target;
+    if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement ||
+        (target instanceof HTMLElement && target.isContentEditable)) {
+      return;
+    }
+    handleComposerTextareaPaste(e, {
+      textarea: null,
+      value: draft,
+      onUploadFiles: (files) => { uploadPreparedRef.current?.(files); },
+      onInsertText: () => {},
+    });
+  };
+
+  return <section className={"chat-history" + (isDragActive ? " drag-active" : "")} aria-label="聊天记录"
+    onDragOver={handleHistoryDragOver} onDragLeave={handleHistoryDragLeave} onDrop={handleHistoryDrop} onPaste={handleHistoryPaste}>
+    {isDragActive && <div className="chat-drop-overlay" aria-hidden="true"><span>松开即可作为附件上传</span></div>}
     <header>
       <Mark title={room?.peer || room?.title || String(id)} avatar={room?.avatar} channel={room?.direct === false}/>
       <h3>{room?.title || "会话 " + id}</h3>
@@ -473,7 +568,8 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
         draft={draft} edit={edit} file={file} attach={attach} disabled={!!task} paused={paused}
         panel={panel} setPanel={setPanel} uploading={uploading}
         setUploading={value => { setUploading(value); setBusy(value); }}
-        onUploadErrorChange={setUploadFailed} onVerify={onVerify} verifyNeeded={verifyNeeded}
+        onUploadErrorChange={setUploadFailed} onNotify={notify} uploadPreparedRef={uploadPreparedRef}
+        onVerify={onVerify} verifyNeeded={verifyNeeded} lastVerifiedAtMs={lastVerifiedAtMs}
         keyDown={e => {
           if (e.key !== "Enter" || e.shiftKey || e.repeat || isImeComposingEvent(e.nativeEvent)) return;
           e.preventDefault();
@@ -483,7 +579,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
         disabled={paused || !!task || !rows || uploading || uploadFailed || (!draft.trim() && !file)} onClick={() => perform("send")}>
         {task === "send" ? "…" : <I.Send size={19}/>}
       </button>
-      <small>Enter 发送，Shift + Enter 换行</small>
+      <small>Enter 发送，Shift + Enter 换行，支持粘贴或拖拽图片与文件</small>
     </footer>
   </section>;
 }

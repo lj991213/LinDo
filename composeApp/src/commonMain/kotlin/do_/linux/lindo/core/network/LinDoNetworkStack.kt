@@ -7591,7 +7591,8 @@ object LinuxDoRepository {
         }
         // 优先不传 limit=5 以拉取站点允许的完整可选标签列表，避免选中必选组标签后候选数量骤降；
         // 若首次请求已命中 429 或 Cloudflare 站点验证挑战，绝不继续补发第二次请求加剧风控
-        val fullResponse = executeHttp(url, preserveFailure = true)
+        val bgHeaders = mapOf("Discourse-Background" to "true")
+        val fullResponse = executeHttp(url, extraHeaders = bgHeaders, preserveFailure = true)
         val root = readApiObject(
             if (
                 fullResponse != null &&
@@ -7601,7 +7602,7 @@ object LinuxDoRepository {
             ) {
                 fullResponse
             } else {
-                executeHttp("$url&limit=5", preserveFailure = true)
+                executeHttp("$url&limit=5", extraHeaders = bgHeaders, preserveFailure = true)
             }
         )
         val options = root.requireArray("results").mapNotNull { element ->
@@ -7917,7 +7918,7 @@ object LinuxDoRepository {
     suspend fun searchDirectoryUsers(
         term: String,
         limit: Int = 15,
-        background: Boolean = false
+        background: Boolean = true
     ): List<CommunitySearchUserHit> = withContext(Dispatchers.IO) {
         val cleanTerm = term.trim().removePrefix("@").removePrefix("＠").trim()
         if (cleanTerm.isEmpty()) return@withContext emptyList()
@@ -7973,7 +7974,14 @@ object LinuxDoRepository {
         try {
             val (root, directoryUsers) = coroutineScope {
                 val searchDeferred = async {
-                    readApiObject(executeHttp(endpoint, method = "GET", preserveFailure = true))
+                    readApiObject(
+                        executeHttp(
+                            endpoint,
+                            method = "GET",
+                            extraHeaders = mapOf("Discourse-Background" to "true"),
+                            preserveFailure = true
+                        )
+                    )
                 }
                 val usersDeferred = async {
                     if (inlineUserTerm != null) {
@@ -8056,7 +8064,12 @@ object LinuxDoRepository {
         val quickEndpoint = "https://linux.do/search/query.json?term=$encoded&include_blurbs=true"
         var quickError: ApiReadException? = null
         val quickItems = try {
-            val quickRes = executeHttp(quickEndpoint, method = "GET", preserveFailure = true)
+            val quickRes = executeHttp(
+                quickEndpoint,
+                method = "GET",
+                extraHeaders = mapOf("Discourse-Background" to "true"),
+                preserveFailure = true
+            )
             if (quickRes != null && quickRes.first == 404 && !looksLikeCloudflareChallenge(quickRes.second)) {
                 emptyList()
             } else {
@@ -11036,7 +11049,14 @@ object LinuxDoRepository {
         val encoded = java.net.URLEncoder.encode(cleanTerm, "UTF-8")
         val url = "https://linux.do/u/search/users.json?term=$encoded&include_groups=true&include_mentionable_groups=true&limit=8"
         try {
-            val root = readApiObject(executeHttp(url, method = "GET", preserveFailure = true))
+            val root = readApiObject(
+                executeHttp(
+                    url,
+                    method = "GET",
+                    extraHeaders = mapOf("Discourse-Background" to "true"),
+                    preserveFailure = true
+                )
+            )
             root.requireArray("users")
             val results = mutableListOf<MentionCandidate>()
             val usersArr = root["users"] as? JsonArray

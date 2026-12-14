@@ -337,7 +337,7 @@ export interface HandlePasteOptions {
  * and official Discourse smart-URL wrapping onto selected text, while never interfering with normal text paste.
  */
 export function handleComposerTextareaPaste(
-  e: React.ClipboardEvent<HTMLTextAreaElement>,
+  e: React.ClipboardEvent<HTMLElement>,
   opts: HandlePasteOptions
 ): void {
   const dt = e.clipboardData;

@@ -1098,6 +1098,20 @@ struct ConfirmedGuestSession {
     browser_token: Vec<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionProbeOutcome {
+    Authenticated { username: String, user_id: Option<i64> },
+    ConfirmedGuest,
+    Unknown(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FallbackRescueDecision {
+    Recovered { username: String },
+    ConfirmedGuest,
+    PreserveAndBackoff(&'static str),
+}
+
 enum SiteWindowResult {
     Completed,
     OriginReachedWithoutChallenge,
@@ -4843,6 +4857,69 @@ impl BridgeEngine {
         session_guest && page_guest == Some(true)
     }
 
+    fn classify_session_probe_outcome(
+        browser_token_digests: Option<&[Vec<u8>]>,
+        required_digest: Option<&[u8]>,
+        evidence: &Value,
+    ) -> SessionProbeOutcome {
+        let Some(digests) = browser_token_digests.filter(|d| !d.is_empty()) else {
+            return SessionProbeOutcome::Unknown("missing_browser_t");
+        };
+        if let Some(req) = required_digest {
+            if !digests.iter().any(|d| d.as_slice() == req) {
+                return SessionProbeOutcome::Unknown("fallback_token_digest_mismatch");
+            }
+        }
+        if evidence["authenticated"].as_bool() == Some(true) {
+            if let Some(username) = evidence["username"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return SessionProbeOutcome::Authenticated {
+                    username: username.to_string(),
+                    user_id: evidence["userId"].as_i64(),
+                };
+            }
+        }
+        let session_guest = evidence["sessionGuest"].as_bool() == Some(true);
+        let page_guest = evidence["pageGuest"].as_bool();
+        if Self::can_confirm_official_session_expiry(Some(digests), session_guest, page_guest) {
+            return SessionProbeOutcome::ConfirmedGuest;
+        }
+        match evidence["status"].as_u64() {
+            None => SessionProbeOutcome::Unknown("probe_network_or_timeout"),
+            Some(429) => SessionProbeOutcome::Unknown("probe_rate_limited_429"),
+            Some(403) => SessionProbeOutcome::Unknown("probe_challenge_or_403"),
+            Some(s) if s >= 500 => SessionProbeOutcome::Unknown("probe_server_error_5xx"),
+            Some(_) => SessionProbeOutcome::Unknown("probe_inconclusive"),
+        }
+    }
+
+    fn evaluate_fallback_rescue(
+        expected_username: &str,
+        outcome: SessionProbeOutcome,
+        generation_matches: bool,
+        sync_ok: bool,
+    ) -> FallbackRescueDecision {
+        if !generation_matches {
+            return FallbackRescueDecision::PreserveAndBackoff("session_generation_changed");
+        }
+        match outcome {
+            SessionProbeOutcome::Authenticated { username, .. } => {
+                if !username.eq_ignore_ascii_case(expected_username) {
+                    return FallbackRescueDecision::PreserveAndBackoff("authenticated_username_mismatch");
+                }
+                if !sync_ok {
+                    return FallbackRescueDecision::PreserveAndBackoff("cookie_persistence_sync_failed");
+                }
+                FallbackRescueDecision::Recovered { username }
+            }
+            SessionProbeOutcome::ConfirmedGuest => FallbackRescueDecision::ConfirmedGuest,
+            SessionProbeOutcome::Unknown(reason) => FallbackRescueDecision::PreserveAndBackoff(reason),
+        }
+    }
+
     fn take_fallback_t_for_generation(&self, generation: u64) -> Option<String> {
         let mut rt = self.inner.lock().unwrap();
         match rt.fallback_t_token.take() {
@@ -4891,40 +4968,87 @@ impl BridgeEngine {
                 if native_call("setCookies", json!({ "cookies": to_set }), 10).await.is_ok() {
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     let Some(fb_browser_token) = Self::browser_session_token().await?.filter(|v| !v.is_empty()) else {
+                        emit_diag(
+                            app,
+                            "WARN",
+                            "AUTH",
+                            "SessionRecovery",
+                            "备用 _t 写入后未在 Cookie 存储中读回，保留当前登录态并退避",
+                            Some(&format!("source={source} reason=missing_browser_t")),
+                        );
                         return None;
                     };
                     let fb_evidence = native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.unwrap_or(Value::Null);
                     let fb_status = fb_evidence["status"].as_u64().map(|code| code.to_string()).unwrap_or_else(|| "unknown".into());
-                    let fb_session_guest = fb_evidence["sessionGuest"].as_bool() == Some(true);
-                    let fb_page_guest = fb_evidence["pageGuest"].as_bool();
-                    let fb_page = match fb_page_guest { Some(true) => "guest", Some(false) => "unconfirmed", None => "unchecked" };
+                    let fb_outcome = Self::classify_session_probe_outcome(
+                        Some(&fb_browser_token),
+                        Some(&fallback_digest),
+                        &fb_evidence,
+                    );
+                    let latest_identity = self.passive_identity(generation, navigation);
+                    let generation_matches = latest_identity
+                        .as_ref()
+                        .is_some_and(|(u, _)| u.eq_ignore_ascii_case(&identity.0));
+                    let sync_ok = if generation_matches
+                        && matches!(
+                            fb_outcome,
+                            SessionProbeOutcome::Authenticated { ref username, .. }
+                                if username.eq_ignore_ascii_case(&identity.0)
+                        )
+                    {
+                        matches!(self.sync_cookies_from_webkit_verified(true, false).await, Ok(true))
+                    } else {
+                        false
+                    };
+                    let decision = Self::evaluate_fallback_rescue(
+                        &identity.0,
+                        fb_outcome,
+                        generation_matches,
+                        sync_ok,
+                    );
                     emit_diag(
                         app,
                         "INFO",
                         "AUTH",
                         "SessionCheck",
                         "使用持久化备用 _t 复核站点登录状态",
-                        Some(&format!("source={source} status={fb_status} browserHasT=true sessionGuest={fb_session_guest} page={fb_page}")),
+                        Some(&format!("source={source} status={fb_status} decision={decision:?}")),
                     );
-                    if !Self::can_confirm_official_session_expiry(Some(&fb_browser_token), fb_session_guest, fb_page_guest) {
-                        let _ = self.sync_cookies_from_webkit_verified(true, false).await;
-                        emit_diag(
-                            app,
-                            "INFO",
-                            "AUTH",
-                            "SessionRecovery",
-                            "已通过持久化备用 _t 恢复登录态，避免误掉登录",
-                            Some(&format!("source={source} status={fb_status}")),
-                        );
-                        return None;
+                    match decision {
+                        FallbackRescueDecision::Recovered { username } => {
+                            emit_diag(
+                                app,
+                                "INFO",
+                                "AUTH",
+                                "SessionRecovery",
+                                "已通过持久化备用 _t 核验身份并同步恢复登录态，避免误掉登录",
+                                Some(&format!("source={source} status={fb_status} user={username}")),
+                            );
+                            return None;
+                        }
+                        FallbackRescueDecision::PreserveAndBackoff(reason) => {
+                            emit_diag(
+                                app,
+                                "WARN",
+                                "AUTH",
+                                "SessionRecovery",
+                                "备用 _t 复核未确认身份或同步未完成，保留当前登录态并退避",
+                                Some(&format!("source={source} status={fb_status} reason={reason}")),
+                            );
+                            return None;
+                        }
+                        FallbackRescueDecision::ConfirmedGuest => {
+                            let Some(confirmed_identity) = latest_identity else {
+                                return None;
+                            };
+                            return Some(ConfirmedGuestSession {
+                                generation,
+                                navigation,
+                                identity: confirmed_identity,
+                                browser_token: fb_browser_token,
+                            });
+                        }
                     }
-                    let latest_identity = self.passive_identity(generation, navigation)?;
-                    return Some(ConfirmedGuestSession {
-                        generation,
-                        navigation,
-                        identity: latest_identity,
-                        browser_token: fb_browser_token,
-                    });
                 }
             }
         }
@@ -9264,6 +9388,89 @@ mod tests {
         engine.inner.lock().unwrap().fallback_t_token = Some((gen, "persisted_good_token".into()));
         assert_eq!(engine.take_fallback_t_for_generation(gen).as_deref(), Some("persisted_good_token"));
         assert_eq!(engine.take_fallback_t_for_generation(gen), None);
+    }
+
+    #[test]
+    fn fallback_rescue_requires_verified_digest_matching_account_and_sync() {
+        let fb_digest = vec![9u8; 32];
+        let other_digest = vec![3u8; 32];
+        let digests_with_fb = vec![fb_digest.clone()];
+        let digests_without_fb = vec![other_digest];
+
+        // 1. Read-back cookie store lacking fallback digest -> Unknown, NEVER recovered or confirmed guest
+        let miss = BridgeEngine::classify_session_probe_outcome(
+            Some(&digests_without_fb),
+            Some(&fb_digest),
+            &json!({"status": 200, "authenticated": true, "username": "alice", "userId": 1}),
+        );
+        assert_eq!(miss, SessionProbeOutcome::Unknown("fallback_token_digest_mismatch"));
+        assert_eq!(
+            BridgeEngine::evaluate_fallback_rescue("alice", miss, true, true),
+            FallbackRescueDecision::PreserveAndBackoff("fallback_token_digest_mismatch")
+        );
+
+        // 2. Network timeout (status=null), 429, CF challenge 403, and 5xx -> Unknown, NEVER falsely logged as recovered
+        for (ev, expected_reason) in [
+            (json!({"status": null, "authenticated": false, "sessionGuest": false, "pageGuest": null}), "probe_network_or_timeout"),
+            (json!({"status": 429, "authenticated": false, "sessionGuest": false, "pageGuest": null}), "probe_rate_limited_429"),
+            (json!({"status": 403, "authenticated": false, "sessionGuest": false, "pageGuest": null}), "probe_challenge_or_403"),
+            (json!({"status": 503, "authenticated": false, "sessionGuest": false, "pageGuest": null}), "probe_server_error_5xx"),
+        ] {
+            let outcome = BridgeEngine::classify_session_probe_outcome(
+                Some(&digests_with_fb),
+                Some(&fb_digest),
+                &ev,
+            );
+            assert_eq!(outcome, SessionProbeOutcome::Unknown(expected_reason));
+            assert_eq!(
+                BridgeEngine::evaluate_fallback_rescue("alice", outcome, true, true),
+                FallbackRescueDecision::PreserveAndBackoff(expected_reason)
+            );
+        }
+
+        // 3. Authenticated as a DIFFERENT user -> PreserveAndBackoff (never cross-account recover!)
+        let wrong_user = BridgeEngine::classify_session_probe_outcome(
+            Some(&digests_with_fb),
+            Some(&fb_digest),
+            &json!({"status": 200, "authenticated": true, "username": "bob", "userId": 2}),
+        );
+        assert_eq!(
+            BridgeEngine::evaluate_fallback_rescue("alice", wrong_user, true, true),
+            FallbackRescueDecision::PreserveAndBackoff("authenticated_username_mismatch")
+        );
+
+        // 4. Matching authenticated user, but generation changed OR persistence sync failed -> PreserveAndBackoff
+        let ok_alice = BridgeEngine::classify_session_probe_outcome(
+            Some(&digests_with_fb),
+            Some(&fb_digest),
+            &json!({"status": 200, "authenticated": true, "username": "Alice", "userId": 1}),
+        );
+        assert_eq!(
+            BridgeEngine::evaluate_fallback_rescue("alice", ok_alice.clone(), false, true),
+            FallbackRescueDecision::PreserveAndBackoff("session_generation_changed")
+        );
+        assert_eq!(
+            BridgeEngine::evaluate_fallback_rescue("alice", ok_alice.clone(), true, false),
+            FallbackRescueDecision::PreserveAndBackoff("cookie_persistence_sync_failed")
+        );
+
+        // 5. Only matching authenticated user + verified digest + matching generation + sync_ok -> Recovered
+        assert_eq!(
+            BridgeEngine::evaluate_fallback_rescue("alice", ok_alice, true, true),
+            FallbackRescueDecision::Recovered { username: "Alice".to_string() }
+        );
+
+        // 6. Official double-probe confirmed guest with verified fallback digest -> ConfirmedGuest
+        let guest = BridgeEngine::classify_session_probe_outcome(
+            Some(&digests_with_fb),
+            Some(&fb_digest),
+            &json!({"status": 404, "authenticated": false, "sessionGuest": true, "pageGuest": true}),
+        );
+        assert_eq!(guest, SessionProbeOutcome::ConfirmedGuest);
+        assert_eq!(
+            BridgeEngine::evaluate_fallback_rescue("alice", guest, true, false),
+            FallbackRescueDecision::ConfirmedGuest
+        );
     }
 
     #[cfg(target_os = "macos")]
