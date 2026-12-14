@@ -13,11 +13,11 @@ description: 在 LinDo 里完成 LINUX DO 的站点验证，处理切网后加�
 | --- | --- |
 | Android 的列表或话题显示「去验证」 | 点「去验证」，在弹出的站点页面按提示操作。 |
 | 桌面端显示「安全校验中…」 | 先等它检查。看到「连接需安全确认 · 去验证」时，点提示打开验证页。 |
-| 刚才关掉了窗口，想再打开 | 点击右下角浮出的「需安全确认」轻胶囊、桌面端侧边栏盾牌图标，或列表/话题里的「去验证」提示即可重新打开。 |
+| 刚才关掉了窗口，想再打开 | 点击页面上的「需安全确认」、桌面端侧边栏盾牌图标，或列表/话题里的「去验证」提示即可重新打开。 |
 
 列表和帖子同时遇到验证时，LinDo 会共用一次验证。关掉窗口后，你仍然可以从页面上的被动提示入口重新打开。
 
-验证过程中尽量保持当前网络连接。按站点提示完成后，Android 如果已经显示论坛页面，顶部出现「完成并返回」时可以直接点它回到帖子。
+验证过程中尽量保持当前网络连接。按站点提示完成后，如果 Android 提示「当前页面没有可完成的安全验证」，点「返回原页面」，回到原帖再试刚才的操作。遇到 404 时也请回到原页面，避免反复刷新验证窗口。
 
 ## 通过以后
 
@@ -27,43 +27,14 @@ description: 在 LinDo 里完成 LINUX DO 的站点验证，处理切网后加�
 
 ## 开着代理总要验证？ [#proxy-verify-loop]
 
-如果你开着代理或 VPN，刚过完 Cloudflare 验证，几十秒到几分钟后又再次弹出验证框（日志里常见 `HTTP 429 [cfMitigated=challenge]`），通常是因为**共享机场节点 IP 声誉较差**，或者代理策略组正在自动切换出口节点，导致刚拿到的 `cf_clearance` 在 Cloudflare 边缘很快失效。
+如果刚完成验证又看到提示，先确认这次显示的是「去验证」还是请求过于频繁。HTTP 429 表示请求受到限制，单凭状态码无法确定是哪一方限流，也无法判断代理节点是否有问题。
 
-在默认「智能推荐」模式下，LinDo 检测到代理或 VPN 时会尊重你的代理通道而不擅自绕行；如果当前代理节点频繁触发站点验证，可按下面任一方式解决：
-
-### 方法 1：切换为固定低负载节点（最简单）
-
-在代理客户端里，不要让 `linux.do` 走 `自动选择 (url-test)` 或 `负载均衡 (load-balance)`，改为手动指定一个**固定、延迟稳定、人数较少**的节点。节点 IP 不再频繁切换后，验证循环通常会立刻停止。
-
-### 方法 2：Android 代理软件分应用绕过 LinDo
-
-在 Clash Meta / FlClash / v2rayNG / sing-box 等 Android 代理软件的「分应用代理 / 绕过应用」设置中，将 **LinDo**（包名 `do_.linux.lindo`）加入绕过列表。
-
-### 方法 3：在 Clash / Mihomo / OpenClash 添加分流规则
-
-如果你使用 OpenClash 旁路由、Clash Verge 或 FlClash，可以在覆写配置中加入以下规则，让论坛走固定节点（或直连 `DIRECT`）：
-
-```yaml
-# 1. 规则分流（将 FIXED-NODE 替换成你的固定节点名，或改为 DIRECT 走直连）
-rules:
-  - DOMAIN-SUFFIX,linux.do,DIRECT
-  - DOMAIN-SUFFIX,ldstatic.com,DIRECT
-  - DOMAIN-SUFFIX,idcflare.com,DIRECT
-  - DOMAIN,challenges.cloudflare.com,DIRECT
-
-# 2. 如果开启了 Fake-IP（198.18.0.0/15），同时加入 fake-ip-filter
-dns:
-  fake-ip-filter:
-    - "+.linux.do"
-    - "+.ldstatic.com"
-    - "+.idcflare.com"
-    - "challenges.cloudflare.com"
-```
-
-如果你希望所有流量都走代理、只想要论坛稳定不反复弹窗，把上面 `DIRECT` 改成你的**固定低负载节点名称**即可，无需修改 `fake-ip-filter`。
+- **提示操作频繁**时，按页面给出的时间等待，避免连续刷新或重复发送。
+- **再次提示验证**时，先保持网络稳定。使用代理时可暂时固定同一出口，避免验证期间自动切换节点。
+- **系统浏览器访问正常**时，可在「网络设置」切到「跟随系统网络」对照测试。切换前记下原设置，方便恢复。[了解两种模式](/docs/faq#network-modes)
 
 ## 总是回到同一个验证页？
 
 先用同一台设备、同一网络在系统浏览器打开 [LINUX DO](https://linux.do/)。如果浏览器也反复要求验证，可以按 [Cloudflare 的排查步骤](https://developers.cloudflare.com/cloudflare-challenges/troubleshooting/challenge-solve-issues/) 检查连接和浏览器设置。
 
-如果只有 LinDo 出现问题，请在 [GitHub Issues](https://github.com/lucaslus/LinDo/issues) 留下设备、系统和 LinDo 版本，以及出问题的大致时间。写明是「点完又回到验证框」还是「已通过，但帖子加载失败」，方便我们找到对应的日志。
+如果只有 LinDo 出现问题，请在 [GitHub Issues](https://github.com/lucaslus/LinDo/issues) 留下设备、系统和 LinDo 版本，以及出问题的大致时间。写明是「点完又回到验证框」还是「已通过，但帖子加载失败」，并注明是否切换过网络。需要补充日志时，参照[诊断日志说明](/docs/security#diagnostics)选择相应时间范围。

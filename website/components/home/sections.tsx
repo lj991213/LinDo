@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { ChatsCircle } from "@phosphor-icons/react/ssr";
 import { LingduHead, Wordmark } from "@/components/brand";
 import { HeroBackdropWall } from "@/components/home/hero-wall";
 import {
@@ -81,10 +82,10 @@ export function Highlights({ release }: { release: ReleaseDownloads }) {
         </article>
         <article className="feature-card matte-card">
           <span className="feature-icon-raw" aria-hidden="true">
-            <LingduHead size={36} />
+            <ChatsCircle size={34} weight="regular" />
           </span>
-          <h3>Android 启动图标</h3>
-          <p>可换零度娘表情或 LINUX DO 标志。图标背景可跟随系统深浅色。</p>
+          <h3>聊天与附件</h3>
+          <p>在聊天里发送图片和文件。桌面端支持拖放和粘贴，Android 发送后最新消息会留在键盘上方。</p>
         </article>
       </div>
 

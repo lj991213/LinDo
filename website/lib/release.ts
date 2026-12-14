@@ -1,6 +1,7 @@
+import type { PublishedRelease } from "./release-notes";
 import { SITE } from "./site";
 
-const RELEASE_API = "https://api.github.com/repos/lucaslus/LinDo/releases/latest";
+const RELEASE_API = "https://api.github.com/repos/lucaslus/LinDo/releases";
 
 const PACKAGES = {
   android: /\.apk$/i,
@@ -45,19 +46,35 @@ export function formatMiB(bytes: number) {
 
 const fallback: ReleaseDownloads = { url: SITE.releases, assets: {} };
 
-export async function getReleaseDownloads(): Promise<ReleaseDownloads> {
+async function fetchReleases(suffix: string) {
   try {
-    const res = await fetch(RELEASE_API, {
+    const res = await fetch(RELEASE_API + suffix, {
       headers: {
         Accept: "application/vnd.github+json",
         ...(process.env.GITHUB_TOKEN && { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }),
       },
       ...(process.env.NEXT_PUBLIC_BASE_PATH !== undefined ? { cache: "force-cache" as const } : { next: { revalidate: 300 } }),
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return fallback;
+    if (!res.ok) throw new Error(`GitHub returned ${res.status}`);
+    return await res.json();
+  } catch (error) {
+    console.warn("Could not load GitHub Releases", suffix, error instanceof Error ? error.message : "fetch failed");
+    return null;
+  }
+}
 
-    const release: GitHubRelease = await res.json();
+export async function getRecentReleases(): Promise<PublishedRelease[]> {
+  const releases = await fetchReleases("?per_page=30");
+  if (Array.isArray(releases) && releases.length) return releases;
+  const latest = await fetchReleases("/latest");
+  return latest ? [latest] : [];
+}
+
+export async function getReleaseDownloads(): Promise<ReleaseDownloads> {
+  try {
+    const release: GitHubRelease = await fetchReleases("/latest");
+    if (!release) return fallback;
     if (!Array.isArray(release.assets)) return fallback;
 
     const prefix = `${SITE.repo}/releases/`;

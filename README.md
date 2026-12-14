@@ -12,28 +12,28 @@
 </p>
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/2026-12-reader/desktop-dark.webp">
-    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/2026-12-reader/desktop-light.webp">
-    <img src="website/public/shots/2026-12-reader/desktop-light.webp" width="31.4%" alt="macOS 窗口并排显示话题列表和 Neo 的置顶帖《请不要把互联网上的戾气带来这里！》">
+    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/v1.1.62/desktop-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/v1.1.62/desktop-light.webp">
+    <img src="website/public/shots/v1.1.62/desktop-light.webp" width="31.4%" alt="macOS 窗口并排显示开源推广列表和 LinDo 开源主帖">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/2026-12-reader/phone-dark.webp">
-    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/2026-12-reader/phone-light.webp">
-    <img src="website/public/shots/2026-12-reader/phone-light.webp" width="9.25%" alt="Android 手机竖屏阅读置顶帖">
+    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/v1.1.62/phone-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/v1.1.62/phone-light.webp">
+    <img src="website/public/shots/v1.1.62/phone-light.webp" width="9.59%" alt="Android 手机竖屏阅读 LinDo 开源主帖">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/2026-12-reader/fold-dark.webp">
-    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/2026-12-reader/fold-light.webp">
-    <img src="website/public/shots/2026-12-reader/fold-light.webp" width="20%" alt="折叠屏展开内屏，左侧是话题列表，右侧是置顶帖正文">
+    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/v1.1.62/fold-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/v1.1.62/fold-light.webp">
+    <img src="website/public/shots/v1.1.62/fold-light.webp" width="20%" alt="折叠屏展开内屏，左侧是话题列表，右侧是 LinDo 开源主帖">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/2026-12-reader/tablet-dark.webp">
-    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/2026-12-reader/tablet-light.webp">
-    <img src="website/public/shots/2026-12-reader/tablet-light.webp" width="33.25%" alt="Android 平板横屏分栏阅读置顶帖">
+    <source media="(prefers-color-scheme: dark)" srcset="website/public/shots/v1.1.62/tablet-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="website/public/shots/v1.1.62/tablet-light.webp">
+    <img src="website/public/shots/v1.1.62/tablet-light.webp" width="33.25%" alt="Android 平板横屏分栏阅读 LinDo 开源主帖">
   </picture>
 </p>
 
-<p align="center"><a href="https://linux.do/t/topic/482293">截图中的话题 · Neo《请不要把互联网上的戾气带来这里！》</a></p>
+<p align="center"><a href="https://linux.do/t/topic/3328943">截图中的话题 · Jedilus 的 LinDo 开源主帖</a></p>
 
 ## 下载安装
 
@@ -54,8 +54,9 @@ Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) �
 | --- | --- |
 | 阅读与回复 | 回到帖子可以接着上次的位置读。点引用能跳到原楼层，写回复时可以预览 Markdown。草稿保存在本机，登录后也可同步到论坛。 |
 | 折叠屏与平板 | 折叠屏合上时用单栏，展开后左边选帖、右边阅读。拖动分隔线可以调宽度，也可以切回单栏。 |
+| 聊天与私信 | 在聊天中发送图片和附件，私信可归档或移回收件箱。Android 发送后，最新消息会留在键盘上方。 |
 | 跨设备登录 | 在已登录的设备上生成二维码或口令。手机可以扫码，电脑可以导入二维码截图，两端都能粘贴口令。 |
-| 原生 Android | arm64 安装包约 17 MiB。帖子列表、正文和编辑器使用 Kotlin 与 Compose。零度娘的启动图标可以换表情，图标背景可以跟随系统深浅色。 |
+| 原生 Android | 帖子列表、正文和编辑器使用 Kotlin 与 Compose。零度娘的启动图标可以换表情，图标背景可以跟随系统深浅色。 |
 | Connect | 从「我的」或「发现」直接打开 Connect 官网，查看当前账号的保级进度和社区权益。 |
 
 ## 切网与站点验证

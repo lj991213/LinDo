@@ -10,32 +10,32 @@ type AppScreenshot = {
 
 export const APP_SCREENSHOTS = {
   desktop: {
-    light: "/shots/2026-12-reader/desktop-light.webp",
-    dark: "/shots/2026-12-reader/desktop-dark.webp",
+    light: "/shots/v1.1.62/desktop-light.webp",
+    dark: "/shots/v1.1.62/desktop-dark.webp",
     width: 2480,
     height: 1640,
-    alt: "macOS 上并排显示的运营反馈列表和置顶帖《请不要把互联网上的戾气带来这里！》",
+    alt: "macOS 上并排浏览开源推广列表和 LinDo 开源主帖",
   },
   phone: {
-    light: "/shots/2026-12-reader/phone-light.webp",
-    dark: "/shots/2026-12-reader/phone-dark.webp",
+    light: "/shots/v1.1.62/phone-light.webp",
+    dark: "/shots/v1.1.62/phone-dark.webp",
     width: 1080,
-    height: 2424,
-    alt: "Android 手机单栏阅读 Neo 的置顶帖《请不要把互联网上的戾气带来这里！》",
+    height: 2340,
+    alt: "Android 手机单栏阅读 LinDo 开源主帖",
   },
   fold: {
-    light: "/shots/2026-12-reader/fold-light.webp",
-    dark: "/shots/2026-12-reader/fold-dark.webp",
+    light: "/shots/v1.1.62/fold-light.webp",
+    dark: "/shots/v1.1.62/fold-dark.webp",
     width: 2076,
     height: 2152,
-    alt: "展开的折叠屏上并排显示话题列表和置顶帖《请不要把互联网上的戾气带来这里！》",
+    alt: "折叠屏展开后，左侧浏览动态，右侧阅读 LinDo 开源主帖",
   },
   tablet: {
-    light: "/shots/2026-12-reader/tablet-light.webp",
-    dark: "/shots/2026-12-reader/tablet-dark.webp",
+    light: "/shots/v1.1.62/tablet-light.webp",
+    dark: "/shots/v1.1.62/tablet-dark.webp",
     width: 2560,
     height: 1600,
-    alt: "Android 平板横屏并排显示运营反馈列表和 Neo 的置顶帖《请不要把互联网上的戾气带来这里！》",
+    alt: "Android 平板横屏浏览动态与 LinDo 开源主帖",
   },
 } as const satisfies Record<string, AppScreenshot>;
 

@@ -130,3 +130,31 @@ test.describe("touch", () => {
       .toHaveAttribute("aria-pressed", "true");
   });
 });
+
+test("the feature guide opens all five full-resolution captures under the Pages base path", async ({ page }) => {
+  await page.goto("./docs/features/");
+  const links = page.getByRole("link", { name: /^查看原图/ });
+  await expect(links).toHaveCount(5);
+  for (const link of await links.all()) {
+    await link.scrollIntoViewIfNeeded();
+    const img = link.locator("img");
+    await img.evaluate(node => (node as HTMLImageElement).decode());
+    expect(await img.evaluate(node => {
+      const picture = node as HTMLImageElement;
+      return picture.src === picture.closest("a")?.href &&
+        picture.naturalWidth === Number(picture.getAttribute("width")) &&
+        picture.naturalHeight === Number(picture.getAttribute("height"));
+    })).toBe(true);
+  }
+});
+
+test("the release link leads to the current release notes without duplicate entries", async ({ page }) => {
+  await page.goto("./");
+  const link = page.locator("#download").getByRole("link", { name: /更新日志/ });
+  const tag = (await link.innerText()).match(/\d+\.\d+\.\d+/)?.[0];
+  await link.click();
+  await expect(page.getByRole("heading", { level: 1, name: "更新日志" })).toBeVisible();
+  const first = page.locator("main ol > li").first();
+  await expect(first).toContainText(tag ? `v${tag}` : /v\d+\.\d+\.\d+/);
+  if (tag) await expect(page.getByText(`v${tag}`, { exact: true })).toHaveCount(1);
+});
