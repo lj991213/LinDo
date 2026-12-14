@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchChatChannels, SiteError } from "./api";
+import { diagLog } from "./diagnostics";
 import { discourseMessageBus } from "./messageBus";
 
 import { remainingUnread, type ChatRead, channelRows, chatEventMessage, type Message, type Channel } from "./communityTools";
@@ -81,6 +82,7 @@ export function useDirectChatUnread(userId: number | undefined, username: string
     let dirty = false;
     let nextAllowed = 0;
     let protectedUntil = 0;
+    let transportFailed = false;
     let timer: ReturnType<typeof setTimeout>;
     const subscriptions = new Map<string, () => void>();
     function schedule(delay = 300) {
@@ -94,12 +96,17 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       clearTimeout(timer);
       defer("");
       reading = true;
+      transportFailed = false;
       dirty = false;
       let cooldown = 60_000;
       try {
         const next = parseDirectChatSnapshot(await fetchChatChannels(owner), userId!);
         if (disposed) return;
-        if (!next) { setFailure(owner); return; }
+        if (!next) {
+          diagLog("WARN", "NETWORK", "ChatList", "会话列表未更新", "reason=invalid_channels_or_tracking");
+          setFailure(owner);
+          return;
+        }
         setFailure("");
         cooldown = 8_000;
         for (const [channel, unsub] of subscriptions) {
@@ -128,7 +135,10 @@ export function useDirectChatUnread(userId: number | undefined, username: string
         confirmedUnread = next.unread;
         setSnapshot({ owner, unread: next.unread, channels: next.channels });
       } catch (error) {
+        if (disposed) return;
         if (error instanceof SiteError) {
+          transportFailed = error.status === 0 && !error.isAuthRequired && !error.isCancelled &&
+            !error.isVerification && !error.isChallenge429 && !error.retryAfterMs;
           cooldown = Math.max(cooldown, error.retryAfterMs || 0);
           if (error.status === 429 || error.isVerification || error.isChallenge429 || error.retryAfterMs > 0)
             protectedUntil = Date.now() + cooldown;
@@ -148,6 +158,15 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       setFailure("");
       void read();
     };
+    // Only a failed transport read can be brought forward on reconnect.
+    // One timer coalesces repeated online events. Keep server cooldowns intact.
+    const online = () => {
+      if (!transportFailed || disposed || reading || document.hidden || Date.now() < protectedUntil) return;
+      transportFailed = false;
+      nextAllowed = 0;
+      schedule(500);
+    };
+    window.addEventListener("online", online);
     const resume = () => schedule();
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("focus", resume);
@@ -158,6 +177,7 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("focus", resume);
+      window.removeEventListener("online", online);
       subscriptions.forEach(unsub => unsub());
     };
   }, [owner, userId, paused]);

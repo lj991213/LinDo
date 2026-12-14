@@ -374,6 +374,38 @@ describe("forum writing and reading", () => {
 });
 
 describe("P1-2: Real dwell-time ScreenTrack engine & official Discourse headers", () => {
+  it("batches consecutive unread floors without delaying exit, confirmation or the next topic", async () => {
+    let now = 100_000;
+    const sent: TimingBatchPayload[] = [];
+    const confirmed: number[] = [];
+    const tracker = new ScreenTrackController({
+      now: () => now,
+      sendBatch: async batch => { sent.push(batch); return "ok"; },
+      onConfirmed: (_, floor) => confirmed.push(floor),
+    });
+    tracker.onTopicEntered(42);
+    for (let floor = 1; floor <= 6; floor++) {
+      tracker.updateVisiblePosts([floor]);
+      tracker.tick(now += 1_000);
+      await flushPromises(2);
+    }
+    expect(confirmed).toEqual([1]);
+    tracker.updateVisiblePosts([1]); // An already read floor must not hide the pending floors.
+    tracker.tick(now += 1_000);
+    await flushPromises(2);
+    expect(confirmed).toEqual([1, 6]);
+    expect(sent[1].timings).toEqual({ 1: 1000, 2: 1000, 3: 1000, 4: 1000, 5: 1000, 6: 1000 });
+    tracker.updateVisiblePosts([7]);
+    tracker.tick(now += 1_000);
+    await tracker.onTopicExited(42);
+    expect(sent.map(batch => batch.topicTimeMs)).toEqual([1_000, 6_000, 1_000]);
+    tracker.onTopicEntered(43);
+    tracker.tick(now += 1_000);
+    await flushPromises(2);
+    expect(sent[3].topicId).toBe(43);
+    expect(confirmed).toEqual([1, 6, 7, 1]);
+  });
+
   it("tracks real dwell ms, rushes unread posts >=1s, pauses on 3m idle & document hidden, caps at 6m, and retries failed batches with backoff", async () => {
     let now = 1_000_000;
     const sent: TimingBatchPayload[] = [];

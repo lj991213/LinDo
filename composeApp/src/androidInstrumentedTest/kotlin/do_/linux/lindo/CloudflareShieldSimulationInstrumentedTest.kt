@@ -12,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -1154,6 +1155,56 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     @Test
+    fun postChallenge404WaitsForFreshCookieWithoutManualReload() =
+        verifyChallengeRedirect(delayedCookie = true)
+
+    @Test
+    fun forumThenChallengeThen404WithRotatedCookieFinishesWithoutRefresh() =
+        verifyChallengeRedirect(delayedCookie = false)
+
+    private fun verifyChallengeRedirect(delayedCookie: Boolean) {
+        seedLoggedInPrefsAndCookies()
+        val result = AtomicReference<VerificationDialogResult?>()
+        val loads = CopyOnWriteArrayList<String>()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, request ->
+            when {
+                request.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && request.isForMainFrame -> {
+                    val path = request.url.path.orEmpty()
+                    loads.add(path)
+                    val cookie = "cf_clearance=fixture_rotated; Path=/; Secure"
+                    when {
+                        path == "/" && !delayedCookie ->
+                            htmlResp(200, "OK", "<html><body data-discourse-setup><div id='main-outlet'>Forum</div></body></html>")
+                        path == "/" || (!delayedCookie && loads.count { it == "/challenge" } == 1) ->
+                            challengeResp(403, interactive = false, autoSubmitAfterMs = 180L)
+                        path == "/challenge" -> {
+                            if (delayedCookie) {
+                                mainHandler.postDelayed({
+                                    CookieManager.getInstance().setCookie("https://linux.do", cookie)
+                                }, 450L)
+                            } else {
+                                CookieManager.getInstance().setCookie("https://linux.do", cookie)
+                            }
+                            origin404Resp()
+                        }
+                        else -> empty204()
+                    }
+                }
+                request.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { PlatformSessionRecovery.openEmbeddedVerifyModal!!.invoke(result::set) }
+        composeRule.waitUntil(15_000) { result.get() != null }
+        assertEquals(VerificationDialogResult.Passed, result.get())
+        val expected = if (delayedCookie) listOf("/", "/challenge") else listOf("/", "/challenge", "/challenge")
+        assertEquals(expected, loads.toList())
+        composeRule.onNodeWithText("返回原页面").assertDoesNotExist()
+    }
+
+    @Test
     fun explicitVerificationReturnsToReaderAfterUnchallengedFallback404() {
         seedLoggedInPrefsAndCookies()
         val fallbackLoads = java.util.concurrent.atomic.AtomicInteger()
@@ -1181,6 +1232,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         composeRule.waitUntil(15_000) {
             composeRule.onAllNodesWithText("返回原页面").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithTag(VerificationModalTestTags.REFRESH_BUTTON).assertIsNotEnabled()
         repeat(3) {
             composeRule.onNodeWithTag(VerificationModalTestTags.REFRESH_BUTTON).performTouchInput { click() }
         }
@@ -1190,6 +1242,8 @@ class CloudflareShieldSimulationInstrumentedTest {
         composeRule.onNodeWithText("安全验证已刷新").assertDoesNotExist()
         assertEquals(1, fallbackLoads.get())
         assertFalse(PlatformSessionRecovery.verifyPillVisible)
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+        composeRule.onNodeWithTag("verify_attention").assertDoesNotExist()
     }
 
     @Test

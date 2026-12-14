@@ -883,7 +883,7 @@ pub const BG_READ_WAVE_ESCALATE_THRESHOLD: u32 = 3;
 
 /// Tracks background Cloudflare challenge hits separately for reads vs writes (aligned with Android `BackgroundChallengeTracker`):
 /// - Concurrent background GETs within a 5s window count as a single `read_wave` (`>= 3` waves escalate).
-/// - Background mutations (`POST /topics/timings`, `PUT /notifications/mark-read.json`, `POST /drafts.json`)
+/// - Background mutations (`PUT /notifications/mark-read.json`, `POST /drafts.json`)
 ///   increment `consecutive_write_hits` (`>= 2` hits escalate).
 /// - Critically, a foreground `GET 2xx` ONLY resets `read_waves`; it MUST NOT reset `consecutive_write_hits`,
 ///   preventing an infinite oscillation loop when Cloudflare allows GETs while rejecting stale IP-bound `cf_clearance` on writes!
@@ -901,7 +901,7 @@ impl BackgroundChallengeTracker {
     }
 
     /// Context-aware variant: when no healthy `cf_clearance` incumbent exists (`has_healthy_incumbent == false`),
-    /// the very 1st background write challenge (`POST /topics/timings`, `POST /drafts.json`) escalates immediately
+    /// the very 1st background write challenge (`POST /drafts.json`) escalates immediately
     /// instead of waiting for a 2nd hit.
     pub fn note_background_challenge_with_health(
         &mut self,
@@ -2744,7 +2744,7 @@ mod tests {
         tr.note_healthy_response(false);
         assert_eq!(tr.read_waves(), 0);
 
-        // 2. Background write challenges (`POST /topics/timings`, `PUT /notifications/mark-read.json`):
+        // 2. Background write challenges (`POST /drafts.json`, `PUT /notifications/mark-read.json`):
         //    1st hit stays quiet; 2nd hit escalates; interleaved `GET 200` MUST NOT clear `consecutive_write_hits`!
         assert!(!tr.note_background_challenge(true, t0 + Duration::from_secs(15)));
         assert_eq!(tr.consecutive_write_hits(), 1);

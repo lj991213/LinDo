@@ -9,6 +9,7 @@ import do_.linux.lindo.core.copy.LinDoNetworkCopy
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.ApiFailureKind
 import do_.linux.lindo.core.network.ApiReadException
+import do_.linux.lindo.core.network.BridgeCallDiagSink
 import do_.linux.lindo.core.network.checkedApiBody
 import do_.linux.lindo.core.network.tagWebViewChallengeBody
 import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
@@ -21,6 +22,7 @@ import do_.linux.lindo.core.network.EchRuntimeSnapshot
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.NetworkRecoveryPolicy
+import do_.linux.lindo.core.network.PriorityGate
 import do_.linux.lindo.core.network.RequestPriority
 import do_.linux.lindo.core.network.SilentVerifyPolicy
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
@@ -28,6 +30,8 @@ import do_.linux.lindo.core.network.decideEchGatewayRoute
 import do_.linux.lindo.core.network.isFakeOrTunIpv4Bytes
 import do_.linux.lindo.core.network.isFakeOrTunIpv4String
 import do_.linux.lindo.core.network.looksLikeCloudflareChallenge
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
@@ -122,17 +126,17 @@ class EchRoutingAndVerifyFixTest {
         var captured: EchRoutingMode? = null
         EchRoutingPolicy.onSelectMode = { captured = it }
 
-        EchRoutingPolicy.selectMode(EchRoutingMode.ECH_PRIORITY)
-        assertEquals(EchRoutingMode.ECH_PRIORITY, EchRoutingPolicy.mode)
-        assertEquals(EchRoutingMode.ECH_PRIORITY, captured)
+        EchRoutingPolicy.selectMode(EchRoutingMode.SYSTEM_DEFAULT)
+        assertEquals(EchRoutingMode.SYSTEM_DEFAULT, EchRoutingPolicy.mode)
+        assertEquals(EchRoutingMode.SYSTEM_DEFAULT, captured)
 
         assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromPref(null))
         assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromPref("smart_bypass"))
-        assertEquals(EchRoutingMode.ECH_PRIORITY, EchRoutingMode.fromPref("direct_only"))
+        assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromPref("direct_only"))
         assertEquals(EchRoutingMode.SYSTEM_DEFAULT, EchRoutingMode.fromPref("system_default"))
 
         assertTrue(EchRoutingMode.SMART_AUTO.labelZh in setOf("智能推荐", "智能模式（推荐）"))
-        assertTrue(EchRoutingMode.ECH_PRIORITY.labelZh in setOf("直连优先", "直连优先（穿透代理）"))
+        assertEquals(listOf("smart_auto", "system_default"), EchRoutingMode.entries.map { it.prefValue })
         assertEquals("跟随系统网络", EchRoutingMode.SYSTEM_DEFAULT.labelZh)
     }
 
@@ -192,19 +196,18 @@ class EchRoutingAndVerifyFixTest {
             EchRuntimeSnapshot(
                 supported = true,
                 active = false,
-                mode = EchRoutingMode.ECH_PRIORITY,
+                mode = EchRoutingMode.SYSTEM_DEFAULT,
                 physicalIface = "wlan0",
                 vpnActive = true,
-                vpnLockdownYielded = true,
                 lastBindErrno = 1
             )
         )
         assertEquals(
-            "当前 VPN 禁止绕过 · 已自动回退代理通道（在 VPN 分应用绕过 Lindo 可固定直连）",
+            "已关闭 · 使用系统默认网络",
             EchRoutingPolicy.statusSubtitle()
         )
         val diag = EchRoutingPolicy.toDiagnosticLine()
-        assertTrue(diag.contains("vpnYield=true"), "Missing vpnYield in $diag")
+        assertTrue(diag.contains("vpnYield=false"), "Missing vpnYield in $diag")
         assertTrue(diag.contains("bindErrno=1"), "Missing bindErrno in $diag")
 
         EchRoutingPolicy.publishSnapshot(
@@ -264,63 +267,40 @@ class EchRoutingAndVerifyFixTest {
 
     @Test
     fun smartAutoStrictlyUsesSystemVpnWhenVpnActiveAndEchWhenDirect() {
-        // VPN active under SMART_AUTO -> strictly uses system VPN (never starts ECH, even if tunnel fluctuates)
-        assertEquals(
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = true,
-                hasSysProxy = false,
-                canBindPhys = true,
-                proxyTunnelUnreachable = false
-            )
-        )
-        assertEquals(
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = true,
-                hasSysProxy = false,
-                canBindPhys = true,
-                proxyTunnelUnreachable = true
-            )
-        )
-        assertEquals(
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = true,
-                hasSysProxy = false,
-                canBindPhys = false,
-                proxyTunnelUnreachable = true
-            )
-        )
-        // Direct network (no VPN/proxy) -> SMART_AUTO activates ECH direct
-        assertEquals(
-            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = false,
-                hasSysProxy = false,
-                canBindPhys = true,
-                proxyTunnelUnreachable = false
-            )
-        )
-        // SYSTEM_DEFAULT never activates ECH
-        assertEquals(
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SYSTEM_DEFAULT,
-                vpnNow = true,
-                hasSysProxy = true,
-                canBindPhys = true,
-                proxyTunnelUnreachable = true
-            )
-        )
+        for (mode in EchRoutingMode.entries) {
+            for (vpn in listOf(false, true)) for (proxy in listOf(false, true)) {
+                for (ipv4 in listOf(false, true)) {
+                    val expected = mode == EchRoutingMode.SMART_AUTO && !vpn && !proxy && ipv4
+                    assertEquals(
+                        EchRouteDecision(shouldRun = expected, bypassVpn = false, yielded = false),
+                        decideEchGatewayRoute(mode, vpn, proxy, hasIpv4Route = ipv4),
+                        "mode=$mode vpn=$vpn proxy=$proxy ipv4=$ipv4"
+                    )
+                }
+            }
+        }
     }
 
     @Test
-    fun smartAutoYieldsWhenUpstreamFakeIpDetectedWhileEchPriorityStillWorks() {
+    fun legacyDirectModesUseSmartRoutingEvenWhenVpnOrProxyIsActive() {
+        for (pref in listOf("ech_priority", "direct_only", " ECH_PRIORITY ")) {
+            val mode = EchRoutingMode.fromPref(pref)
+            assertEquals(EchRoutingMode.SMART_AUTO, mode)
+            assertTrue(decideEchGatewayRoute(mode, false, false).shouldRun)
+            for (decision in listOf(
+                decideEchGatewayRoute(mode, true, false),
+                decideEchGatewayRoute(mode, false, true),
+                decideEchGatewayRoute(mode, false, false, upstreamFakeIpDetected = true),
+                decideEchGatewayRoute(mode, false, false, hasIpv4Route = false)
+            )) {
+                assertFalse(decision.shouldRun)
+                assertFalse(decision.bypassVpn)
+            }
+        }
+    }
+
+    @Test
+    fun smartAutoYieldsWhenUpstreamFakeIpDetected() {
         // 1. Fake-IP classification (RFC 2544 198.18.0.0/15 Clash/Mihomo/Sing-box TUN range)
         assertTrue(isFakeOrTunIpv4Bytes(byteArrayOf(198.toByte(), 18, 1, 183.toByte())))
         assertTrue(isFakeOrTunIpv4Bytes(byteArrayOf(198.toByte(), 19, 255.toByte(), 254.toByte())))
@@ -337,57 +317,10 @@ class EchRoutingAndVerifyFixTest {
         assertFalse(isFakeOrTunIpv4String("104.18.10.118"))
         assertFalse(isFakeOrTunIpv4String("not-an-ip"))
 
-        // 2. SMART_AUTO yields ECH cleanly when upstream Fake-IP DNS is detected (strict binary routing)
-        assertEquals(
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = false,
-                hasSysProxy = false,
-                canBindPhys = false,
-                proxyTunnelUnreachable = false,
-                upstreamFakeIpDetected = true
-            )
-        )
-        assertEquals(
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = false,
-                hasSysProxy = false,
-                canBindPhys = false,
-                proxyTunnelUnreachable = true,
-                upstreamFakeIpDetected = true
-            )
-        )
+        assertFalse(decideEchGatewayRoute(EchRoutingMode.SMART_AUTO, false, false, upstreamFakeIpDetected = true).shouldRun)
+        assertTrue(decideEchGatewayRoute(EchRoutingMode.SMART_AUTO, false, false, upstreamFakeIpDetected = false).shouldRun)
 
-        // 4. Switching off Fake-IP Wi-Fi back to direct cellular re-enables ECH seamlessly under SMART_AUTO
-        assertEquals(
-            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.SMART_AUTO,
-                vpnNow = false,
-                hasSysProxy = false,
-                canBindPhys = false,
-                proxyTunnelUnreachable = false,
-                upstreamFakeIpDetected = false
-            )
-        )
-
-        // 5. ECH_PRIORITY still forces ECH even when upstream Fake-IP DNS is present
-        assertEquals(
-            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false),
-            decideEchGatewayRoute(
-                mode = EchRoutingMode.ECH_PRIORITY,
-                vpnNow = false,
-                hasSysProxy = false,
-                canBindPhys = false,
-                proxyTunnelUnreachable = false,
-                upstreamFakeIpDetected = true
-            )
-        )
-
-        // 6. Status subtitle & diagnostic line accurately reflect upstream Fake-IP proxy yield
+        // Status subtitle & diagnostic line accurately reflect upstream Fake-IP proxy yield
         EchRoutingPolicy.publishSnapshot(
             EchRuntimeSnapshot(
                 supported = true,
@@ -416,6 +349,35 @@ class EchRoutingAndVerifyFixTest {
         assertTrue(SilentVerifyPolicy.shouldAllowProactivePrewarm(isAuthorized = true, reason = "cold_start"))
         assertTrue(SilentVerifyPolicy.shouldAllowProactivePrewarm(isAuthorized = true, reason = "resume"))
         assertTrue(SilentVerifyPolicy.shouldAllowProactivePrewarm(isAuthorized = true, reason = "route_changed"))
+    }
+
+    @Test
+    fun fiveUnreadFloorsConsolidateWithoutLosingReadingTime() {
+        ScreenTrackEngine.resetForTest()
+        try {
+            val start = 10_000L
+            ScreenTrackEngine.onTopicEntered(42, initialVisiblePosts = setOf(1), nowMs = start)
+            val batches = (1..5).mapNotNull { floor ->
+                ScreenTrackEngine.updateVisiblePosts(setOf(floor))
+                ScreenTrackEngine.tick(nowMs = start + floor * 1_000L)
+            }.toMutableList()
+            assertEquals(1, batches.size)
+            ScreenTrackEngine.onTopicExited(42, start + 5_000L)
+            batches.add(kotlin.test.assertNotNull(ScreenTrackEngine.popNextSendableBatch(start + 5_000L)))
+            assertFalse(ScreenTrackEngine.hasPendingWork())
+            assertEquals(5_000, batches.sumOf { it.topicTimeMs })
+            assertEquals((1..5).associateWith { 1_000 }, batches.flatMap { it.timingsMs.toList() }.toMap())
+        } finally {
+            ScreenTrackEngine.resetForTest()
+        }
+    }
+
+    @Test
+    fun challengeEvidenceRequiresTheActualHeaderEvenIfCloudflareProxiedTheRequest() {
+        val sink = BridgeCallDiagSink().apply { server = "cloudflare"; cfRay = "ray" }
+        assertEquals("challengeSource=client", sink.challengeEvidence())
+        sink.challengeHeader = true
+        assertEquals("cfMitigated=challenge", sink.challengeEvidence())
     }
 
     @Test
@@ -546,6 +508,31 @@ class EchRoutingAndVerifyFixTest {
     }
 
     @Test
+    fun queuedBackgroundWorkDoesNotBlockAvailableForegroundSlots() = runTest {
+        val gate = PriorityGate(maxInflight = 3, maxLowInflight = 1)
+        val low = gate.acquire(RequestPriority.LOW)
+        fun request(priority: RequestPriority) = async(start = CoroutineStart.UNDISPATCHED) {
+            gate.acquire(priority)
+        }
+        val waiting = request(RequestPriority.LOW)
+        val read = request(RequestPriority.NORMAL)
+        val write = request(RequestPriority.HIGH)
+        val extra = request(RequestPriority.NORMAL)
+        try {
+            assertTrue(read.isCompleted && write.isCompleted, "Both foreground slots must be available")
+            assertFalse(waiting.isCompleted)
+            assertFalse(extra.isCompleted)
+            read.await().release()
+            extra.await().release()
+            write.await().release()
+            assertFalse(waiting.isCompleted, "Background cap must still hold")
+        } finally {
+            low.release()
+        }
+        waiting.await().release()
+    }
+
+    @Test
     fun backgroundChallengeCooldownBlocksOnlyBackgroundReadsAndClearsOnForeground2xxOrVerifyPass() = runTest {
         NetworkRecoveryPolicy.androidEnabled = true
         UserApiKeyAuthManager.requireBrowserTransportOnly = true
@@ -584,6 +571,13 @@ class EchRoutingAndVerifyFixTest {
             val mb = LinuxDoRepository.pollMessageBus("client1", mapOf("/latest" to 1L))
             assertEquals(403, mb?.first)
             assertEquals(1, networkCalls, "Background reads and silent timings must stay paused during background challenge cooldown")
+
+            // Rejected work (including the timings POST) must not spend the foreground burst budget.
+            // The first background call above used one of six slots.
+            val now = System.currentTimeMillis()
+            repeat(5) { assertEquals(0L, NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs(now)) }
+            assertTrue(NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs(now) > 0L)
+            NetworkPolicyEngine.slidingWindowPacer.reset()
 
             // 3. Foreground request is NEVER blocked, and its healthy 2xx clears the cooldown immediately
             val fgTopics = LinuxDoRepository.fetchTopics(background = false)
@@ -834,8 +828,8 @@ class Issue9RoutingPolicyTest {
     @Test
     fun ipv6OnlySmartRoutingUsesTheSystemAndStoredModesDoNotReviveLegacyOverrides() {
         assertFalse(decideEchGatewayRoute(EchRoutingMode.SMART_AUTO, false, false, false, hasIpv4Route = false).shouldRun)
-        assertEquals(EchRoutingMode.SYSTEM_DEFAULT, EchRoutingMode.fromSelectablePref("system_default"))
-        assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromSelectablePref("direct_only"))
-        assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromSelectablePref(null))
+        assertEquals(EchRoutingMode.SYSTEM_DEFAULT, EchRoutingMode.fromPref("system_default"))
+        assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromPref("direct_only"))
+        assertEquals(EchRoutingMode.SMART_AUTO, EchRoutingMode.fromPref(null))
     }
 }

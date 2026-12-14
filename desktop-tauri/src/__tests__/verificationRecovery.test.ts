@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { App } from "../App";
 import {
+  createDiscoverSession,
   GlobalSearchModal,
   ProfileSettingsView,
   PublicUserCardModal,
@@ -11,14 +12,16 @@ import {
 import {
   fetchSiteCategories, fetchUserCardDetail, fetchPublicUserProfile,
   clearTopicDetailCache,
+  currentRecoveryEpoch,
   markSingleNotificationRead,
   publishReply,
   publishTopic,
   resetNotificationReadState,
   siteRequest,
+  uploadMediaToSite,
 } from "../lib/api";
 import { discourseMessageBus } from "../lib/messageBus";
-import { buildDiagReport } from "../lib/diagnostics";
+import { buildDiagReport, clearDiagEntries, formatLast10sApiTraffic, getDiagEntries } from "../lib/diagnostics";
 import { initialVerificationStatus, verificationStatus } from "../lib/verificationStatus";
 
 const { listeners, invoke } = vi.hoisted(() => ({
@@ -379,6 +382,29 @@ it("ignores old attention while reconnecting and accepts a new verification roun
     type: "progress", event: { round: 8, stage: "checking", visible: true },
   });
   expect(verificationStatus(next, { type: "attention", needed: true }).attentionNeeded).toBe(true);
+});
+
+it("keeps locally skipped polls out of network counts and visible reader recovery", async () => {
+  const request = () => siteRequest("https://linux.do/t/799/posts.json", "GET", undefined,
+    { "Discourse-Background": "true" }, { silentDiag: true });
+  const epoch = currentRecoveryEpoch();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    const before = formatLast10sApiTraffic();
+    invoke.mockReset()
+      .mockResolvedValueOnce({ status: 403, isChallenge: true, body: "", diag: { localCooldown: true } })
+      .mockResolvedValueOnce({ status: 429, body: '{"localCooldown":true}', diag: { localCooldown: true } })
+      .mockResolvedValueOnce({ status: 429, body: '{"localCooldown":true,"extras":{"wait_seconds":8.17}}' });
+    await request();
+    await request();
+    expect(formatLast10sApiTraffic()).toEqual(before);
+    expect(currentRecoveryEpoch()).toBe(epoch);
+    await request();
+    expect(formatLast10sApiTraffic()).toContain("->429");
+    expect(currentRecoveryEpoch()).toBe(epoch + 1);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it("reports unavailable reads as waiting for connection and never opens verification on their behalf", async () => {
@@ -1144,4 +1170,214 @@ it("challenge-loop-hint banner displays env-specific actions, dismisses via comm
     node.remove();
     vi.unstubAllGlobals();
   }
+});
+
+it("keeps Discover rankings, scroll and reader on tab switches, and only re-fetches on refresh", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("innerWidth", 1360);
+  clearTopicDetailCache();
+  const calls: string[] = [];
+  let resolveWeek!: (data: unknown) => void;
+  let owner = "reader";
+  const response = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
+  const ranking = (title: string) => response({ topic_list: { topics: [
+    { id: 705, title: title + "一", posts_count: 1, views: 100 },
+    { id: 706, title: title + "二", posts_count: 1, views: 120 },
+  ] } });
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") return {
+      platform: "macos", isAuthorized: true,
+      state: { currentUser: { userId: owner === "reader" ? 1 : 2, username: owner }, preferences: { autoOpenFirstTopic: false } },
+    };
+    if (cmd !== "site_request") return {};
+    const url = new URL(args.url);
+    if (url.pathname === "/top.json") {
+      const period = url.searchParams.get("period")!;
+      calls.push(owner + "/" + period);
+      if (period === "weekly" && calls.length === 2) return new Promise(resolve => { resolveWeek = resolve; });
+      return ranking(owner + period + calls.length);
+    }
+    const id = Number(url.pathname.match(/^\/t\/(705|706)/)?.[1]);
+    if (id) return response({ id, title: "话题" + id, posts_count: 1, post_stream: { stream: [id],
+      posts: [{ id, post_number: 1, username: "alice", cooked: "<p>榜单正文" + id + "</p>", created_at: "2026-12-06T00:00:00Z" }] } });
+    return response({});
+  });
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  const scroll = () => node.querySelector<HTMLElement>("[data-discover-scroll]")!;
+  const tap = async (text: string, selector = "aside button") => {
+    const button = [...node.querySelectorAll<HTMLButtonElement>(selector)].find(el => el.textContent?.includes(text))!;
+    await act(async () => button.click());
+  };
+  const hot = '[data-discover-section="hot-topics"] button';
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    expect(calls).toEqual([]);
+    await tap("发现");
+    expect(scroll().textContent).toContain("readerdaily1一");
+    // Even with auto-open off and no selected topic, the wide reader
+    // can be opened explicitly without fetching or marking a topic read.
+    await act(async () => node.querySelector<HTMLButtonElement>('[aria-label="展开右侧阅读栏"]')!.click());
+    expect(node.querySelector('[data-pane="right"]')).toBeTruthy();
+    await act(async () => node.querySelector<HTMLButtonElement>('[aria-label="收起右侧阅读栏"]')!.click());
+    expect(node.querySelector('[data-pane="right"]')).toBeNull();
+    scroll().scrollTop = 134;
+    scroll().dispatchEvent(new Event("scroll"));
+    await tap("首页");
+    await tap("发现");
+    expect(calls).toEqual(["reader/daily"]);
+    expect(scroll().scrollTop).toBe(134);
+    await tap("本周", hot);
+    await tap("首页");
+    await tap("发现");
+    await act(async () => resolveWeek(ranking("本周热门")));
+    expect(scroll().textContent).toContain("本周热门一");
+    expect(calls).toEqual(["reader/daily", "reader/weekly"]);
+    const list = scroll();
+    await tap("本周热门一", hot);
+    expect(scroll()).toBe(list);
+    expect(node.querySelector('[data-pane="right"]')?.textContent).toContain("榜单正文705");
+    await tap("本周热门二", hot);
+    // App debounces rapid skimming for 165 ms before sending the next request.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)); });
+    expect(scroll()).toBe(list);
+    expect(node.querySelector('[data-pane="right"]')?.textContent).toContain("榜单正文706");
+    expect(scroll().querySelector('[aria-current="true"]')?.textContent).toContain("本周热门二");
+    for (const width of [720, 1360]) {
+      vi.stubGlobal("innerWidth", width);
+      await act(async () => { window.dispatchEvent(new Event("resize")); });
+      expect(scroll()).toBe(list);
+      expect(node.textContent).toContain("榜单正文706");
+    }
+    await act(async () => node.querySelector<HTMLButtonElement>('[aria-label="收起右侧阅读栏"]')!.click());
+    expect(scroll()).toBe(list);
+    expect(node.querySelector('[data-pane="right"]')).toBeNull();
+    const reopen = node.querySelector<HTMLButtonElement>('[aria-label="展开右侧阅读栏"]')!;
+    expect(reopen.style.color).toBe("var(--ink-secondary)");
+    await act(async () => reopen.click());
+    expect(scroll()).toBe(list);
+    expect(node.querySelector('[data-pane="right"]')?.textContent).toContain("榜单正文706");
+    expect(calls).toHaveLength(2);
+    await tap("今日", hot);
+    expect(scroll().textContent).toContain("readerdaily1一");
+    await tap("本周", hot);
+    expect(calls).toHaveLength(2);
+    await act(async () => node.querySelector<HTMLButtonElement>('[title="刷新热门"]')!.click());
+    expect(calls).toEqual(["reader/daily", "reader/weekly", "reader/weekly"]);
+    expect(scroll().textContent).toContain("readerweekly3一");
+    await tap("首页");
+    owner = "other";
+    await act(async () => listeners.get("lindo://state-updated")!({ payload: null }));
+    await tap("发现");
+    expect(scroll().textContent).toContain("otherdaily4一");
+    expect(scroll().textContent).not.toContain("readerweekly");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+    clearTopicDetailCache();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("retains a successful ranking on 429 and does not retry on remount or unrelated verification", async () => {
+  const session = createDiscoverSession();
+  const response = { status: 200, body: JSON.stringify({ topic_list: {
+    topics: [{ id: 17, title: "上次成功的热门话题", posts_count: 1, views: 5 }],
+  } }) };
+  invoke.mockReset().mockResolvedValueOnce(response)
+    .mockResolvedValueOnce({ status: 429, body: '{"errors":["请稍后重试"]}', headers: { "retry-after": "60" } })
+    .mockResolvedValueOnce(response);
+  await session.load("daily", null);
+  await session.load("daily", null, true);
+  expect(session.read("daily")?.topics[0]?.id).toBe(17);
+  expect(session.read("daily")?.error).toBeTruthy();
+  await session.load("daily", null);
+  await session.load("daily", 1000);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  await session.load("daily", 1000, true);
+  expect(invoke).toHaveBeenCalledTimes(3);
+  expect(session.read("daily")?.error).toBeNull();
+});
+
+it("rejects an HTTP 200 error envelope without losing a ranking and accepts an empty list", async () => {
+  const session = createDiscoverSession();
+  const response = (body: unknown) => ({ status: 200, body: JSON.stringify(body) });
+  invoke.mockReset()
+    .mockResolvedValueOnce(response({ topic_list: { topics: [{ id: 71, title: "旧榜单" }] } }))
+    .mockResolvedValueOnce(response({ errors: ["upstream error"] }))
+    .mockResolvedValueOnce(response({ topic_list: { topics: [] } }));
+  await session.load("daily", null);
+  await session.load("daily", null, true);
+  expect(session.read("daily")?.topics[0]?.id).toBe(71);
+  expect(session.read("daily")?.error).toBeTruthy();
+  await session.load("daily", null, true);
+  expect(session.read("daily")?.topics).toEqual([]);
+  expect(session.read("daily")?.error).toBeNull();
+});
+
+it("logs the actual preflight of a silent operation, keeping distinct 429 evidence", async () => {
+  clearDiagEntries();
+  let request = 0;
+  invoke.mockReset().mockImplementation(async (cmd: string) => cmd === "site_request" ? {
+    status: 429, body: "private_payload", rateLimitedMs: 8000, isChallenge: false,
+    diag: { responseSource: "csrf", targetDispatched: false, cfRay: `edge-${++request}`, waitSource: "body" }
+  } : undefined);
+  for (let i = 0; i < 2; i++) {
+    await siteRequest("https://linux.do/topics/timings?secret=private_query", "POST", {},
+      { "Discourse-Background": "true" }, { silentDiag: true });
+  }
+  const entries = getDiagEntries();
+  expect(entries.filter(e => e.status === 429)).toHaveLength(2);
+  expect(entries[0]).toMatchObject({ method: "GET", path: "/session/csrf.json", tag: "RateLimit" });
+  const report = buildDiagReport("test", true, "ALL");
+  for (const text of ["edge-1", "edge-2", "source=csrf", "targetDispatched=false",
+    "operation=POST /topics/timings", "waitSource=body", "waitHintMs=8000"]) expect(report).toContain(text);
+  expect(report).not.toMatch(/private_query|private_payload|retry-after=|challengeSource=/);
+  expect(formatLast10sApiTraffic()).toContain("GET /session/csrf.json->429");
+  expect(formatLast10sApiTraffic()).not.toContain("POST /topics/timings");
+});
+
+it("exports upload 429 headers and route change without leaking filenames or response text", async () => {
+  clearDiagEntries();
+  invoke.mockReset().mockImplementation(async (cmd: string) => cmd === "site_upload" ? {
+    status: 429, body: '{"errors":["secret_message"]}', rateLimitedMs: 9000, isChallenge: true,
+    diag: { cfMitigated: "challenge", cfRay: "example-ray", rateLimitReset: "9", waitSource: "rate-limit-reset",
+      responseSource: "target", targetDispatched: true, routeStart: "tun=0", routeEnd: "tun=1" }
+  } : undefined);
+  await expect(uploadMediaToSite("secret_file.png", "image/png", "YWJj")).rejects.toMatchObject({ status: 429 });
+  const report = buildDiagReport("test", true, "ALL");
+  for (const text of ["POST /uploads.json", "example-ray", "challengeSource=header", "rate-limit-reset=9",
+    "waitSource=rate-limit-reset", "routeStart: tun=0", "routeEnd: tun=1", "targetDispatched=true"]) expect(report).toContain(text);
+  expect(report).not.toMatch(/secret_message|secret_file|YWJj|retry-after=/);
+  expect(formatLast10sApiTraffic()).toContain("POST /uploads.json->429");
+});
+
+it("keeps a local pause out of traffic and a client-only challenge out of raw headers", async () => {
+  clearDiagEntries();
+  invoke.mockReset().mockImplementation(async (cmd: string) => cmd === "site_request" ? {
+    status: 429, body: "", diag: { responseSource: "local", targetDispatched: false, localCooldown: true }
+  } : undefined);
+  await siteRequest("https://linux.do/posts.json", "POST");
+  expect(formatLast10sApiTraffic()).toBeNull();
+  expect(getDiagEntries()[0].tag).toBe("LocalCooldown");
+  expect(getDiagEntries()[0].summary).not.toContain("HTTP 429");
+  invoke.mockResolvedValueOnce({ status: 403, isChallenge: true, body: "private_html", diag: { responseSource: "target" } });
+  await siteRequest("https://linux.do/latest.json", "GET", undefined, undefined, { silentDiag: true });
+  expect(getDiagEntries()[0].detail).toContain("challengeSource=client");
+  expect(getDiagEntries()[0].detail).not.toMatch(/cf-mitigated|private_html/);
+  clearDiagEntries();
+});
+
+it("records one HTTP sample when two operations share a single failed CSRF fetch", async () => {
+  clearDiagEntries();
+  let calls = 0;
+  invoke.mockReset().mockImplementation(async (cmd: string) => cmd === "site_request" ? {
+    status: 429, body: "limited", diag: { responseSource: "csrf", targetDispatched: false, sharedCsrf: ++calls > 1 }
+  } : undefined);
+  await siteRequest("https://linux.do/posts.json", "POST");
+  await siteRequest("https://linux.do/topics/timings", "POST");
+  expect(formatLast10sApiTraffic()?.match(/csrf.json->429/g)).toHaveLength(1);
+  expect(getDiagEntries()[0].detail).toContain("sharedCsrf=true");
+  clearDiagEntries();
 });

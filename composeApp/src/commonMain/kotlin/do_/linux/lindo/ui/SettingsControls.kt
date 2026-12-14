@@ -324,7 +324,7 @@ internal fun NetworkRoutingSetting(
     probe: suspend () -> LinuxDoRepository.ForumProbeResult = { LinuxDoRepository.testForumConnection() }
 ) {
     if (!EchRoutingPolicy.snapshot.supported) return
-    val selected = EchRoutingMode.fromSelectablePref(EchRoutingPolicy.mode.prefValue)
+    val selected = EchRoutingPolicy.mode
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf(false) }
     var state by remember(selected) { mutableStateOf(RouteAction.IDLE) }

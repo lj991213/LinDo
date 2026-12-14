@@ -200,7 +200,7 @@ pub struct UserPreferences {
     pub nav_order: Vec<String>,
     #[serde(default = "default_discover_section_order")]
     pub discover_section_order: Vec<String>,
-    /// "smart_auto" | "ech_priority" | "system_default"
+    /// "smart_auto" or "system_default". Legacy direct-only strings load as smart mode.
     #[serde(default = "default_ech_routing_mode")]
     pub ech_routing_mode: String,
 }

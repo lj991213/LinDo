@@ -842,7 +842,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                 aria-label={readerCollapsed ? "展开右侧阅读栏" : "收起右侧阅读栏"}
                 aria-pressed={readerCollapsed}
                 className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
-                style={{ color: readerCollapsed ? "var(--brand-gold)" : "var(--ink-secondary)" }}
+                style={{ color: "var(--ink-secondary)" }}
               >
                 <PanelRightToggleIcon collapsed={readerCollapsed} size={16} />
               </button>

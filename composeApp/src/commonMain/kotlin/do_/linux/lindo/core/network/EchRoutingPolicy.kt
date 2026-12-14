@@ -16,11 +16,6 @@ enum class EchRoutingMode(
         labelZh = "智能推荐",
         descZh = "无代理时自动启用 ECH 免代理直连，开启代理或 VPN 时自动让行；切换实时生效，无需重启"
     ),
-    ECH_PRIORITY(
-        prefValue = "ech_priority",
-        labelZh = "直连优先",
-        descZh = "优先通过内置 ECH + 国内 DoH 物理直连规避劣质代理弹盾，VPN 禁止绕过时自动回退；切换实时生效，无需重启"
-    ),
     SYSTEM_DEFAULT(
         prefValue = "system_default",
         labelZh = "跟随系统网络",
@@ -28,16 +23,12 @@ enum class EchRoutingMode(
     );
 
     companion object {
-        fun fromSelectablePref(raw: String?): EchRoutingMode =
-            if (fromPref(raw) == SYSTEM_DEFAULT) SYSTEM_DEFAULT else SMART_AUTO
-
-        fun fromPref(raw: String?): EchRoutingMode =
-            when (raw?.trim()?.lowercase()) {
-                "smart_auto", "smart_bypass", "", null -> SMART_AUTO
-                "ech_priority", "direct_only" -> ECH_PRIORITY
-                "system_default" -> SYSTEM_DEFAULT
-                else -> SMART_AUTO
-            }
+        // Old direct-only preferences inherit the same proxy/VPN safeguards as smart mode.
+        fun fromPref(raw: String?): EchRoutingMode = when (raw?.trim()?.lowercase()) {
+            "system_default" -> SYSTEM_DEFAULT
+            "ech_priority", "direct_only", "smart_bypass", "smart_auto" -> SMART_AUTO
+            else -> SMART_AUTO
+        }
     }
 }
 
@@ -154,42 +145,19 @@ fun isFakeOrTunIpv4String(ip: String?): Boolean {
     return (o0 == 198 && (o1 == 18 || o1 == 19)) || (o0 == 172 && o1 == 19)
 }
 
-/**
- * Pure routing decision for the native BoringSSL ECH gateway:
- * - `SMART_AUTO`: yields to active proxy/VPN (including upstream transparent Fake-IP TUN/routers
- *   returning `198.18.0.0/15`) by default, UNLESS that proxy/VPN tunnel is confirmed unreachable
- *   (e.g., local AdGuard fake-VPN or dead proxy hitting DNS poison / TCP reset), in which case it
- *   automatically falls back to ECH (binding physical NIC if permitted, or tunneling encrypted
- *   DoH + TLS 1.3 ECH IP literals cleanly through the local TUN).
- */
+/** Only smart mode on an unproxied IPv4 route may start the direct ECH gateway. */
 fun decideEchGatewayRoute(
     mode: EchRoutingMode,
     vpnNow: Boolean,
     hasSysProxy: Boolean,
-    canBindPhys: Boolean,
-    proxyTunnelUnreachable: Boolean = false,
     upstreamFakeIpDetected: Boolean = false,
     hasIpv4Route: Boolean = true
-): EchRouteDecision = when (mode) {
-    EchRoutingMode.SYSTEM_DEFAULT -> EchRouteDecision(
-        shouldRun = false,
-        bypassVpn = false,
-        yielded = false
-    )
-    EchRoutingMode.SMART_AUTO -> {
-        val hasProxyOrVpn = vpnNow || hasSysProxy || upstreamFakeIpDetected
-        EchRouteDecision(
-            shouldRun = hasIpv4Route && !hasProxyOrVpn,
-            bypassVpn = false,
-            yielded = false
-        )
-    }
-    EchRoutingMode.ECH_PRIORITY -> when {
-        !vpnNow -> EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false)
-        canBindPhys -> EchRouteDecision(shouldRun = true, bypassVpn = true, yielded = false)
-        else -> EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = true)
-    }
-}
+): EchRouteDecision = EchRouteDecision(
+    shouldRun = mode == EchRoutingMode.SMART_AUTO && hasIpv4Route &&
+        !vpnNow && !hasSysProxy && !upstreamFakeIpDetected,
+    bypassVpn = false,
+    yielded = false
+)
 
 object EchRoutingPolicy {
     var mode by mutableStateOf(EchRoutingMode.SMART_AUTO)
@@ -285,9 +253,6 @@ object EchRoutingPolicy {
         }
         if (snap.mode == EchRoutingMode.SMART_AUTO && !snap.hasIpv4Route && !snap.active) {
             return "当前没有 IPv4 出站路由 · 跟随系统网络"
-        }
-        if (snap.mode == EchRoutingMode.ECH_PRIORITY && snap.vpnActive && snap.vpnLockdownYielded && !snap.active) {
-            return "当前 VPN 禁止绕过 · 已自动回退代理通道（在 VPN 分应用绕过 Lindo 可固定直连）"
         }
         if (!snap.active) {
             return "正在初始化 ECH 通道…"

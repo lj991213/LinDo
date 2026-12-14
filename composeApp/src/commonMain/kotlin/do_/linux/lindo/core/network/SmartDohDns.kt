@@ -1,5 +1,7 @@
 package do_.linux.lindo.core.network
 
+import do_.linux.lindo.core.diagnostics.DiagnosticCategory
+import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -201,17 +203,23 @@ object SmartDohDns : Dns {
     }
 
     private fun resolveViaDoh(hostname: String): List<InetAddress> {
-        for (endpoint in dohEndpoints) {
+        // Separate resolver failures from forum HTTP telemetry. Never log the
+        // queried hostname, resolver URL or the response body.
+        val outcomes = mutableListOf<String>()
+        for ((index, endpoint) in dohEndpoints.withIndex()) {
             val url = "$endpoint?name=$hostname&type=1"
             val req = Request.Builder()
                 .url(url)
                 .header("Accept", "application/dns-json")
                 .build()
+            var status = 0
             val body = runCatching {
                 bootstrapClient.newCall(req).execute().use { resp ->
+                    status = resp.code
                     if (resp.isSuccessful) resp.body?.string() else null
                 }
             }.getOrNull()
+            val label = "resolver${index + 1}"
             if (!body.isNullOrBlank()) {
                 val (addrs, ttlMs) = parseDohJsonAnswers(hostname, body)
                 if (addrs.isNotEmpty()) {
@@ -219,14 +227,46 @@ object SmartDohDns : Dns {
                         addresses = addrs,
                         expiresAtMs = System.currentTimeMillis() + ttlMs
                     )
+                    if (outcomes.isNotEmpty()) logResolverFailure(outcomes, recovered = true)
                     return addrs
                 }
             }
+            outcomes += when {
+                status == 0 -> "$label=transport_error"
+                status in 200..299 -> "$label=no_usable_address"
+                else -> "$label=http_$status"
+            }
         }
+        logResolverFailure(outcomes, recovered = false)
         return emptyList()
     }
 
+    private var lastFailure: String? = null
+    private var lastFailureNs = 0L
+    private var suppressedFailures = 0
+
+    @Synchronized
+    internal fun logResolverFailure(outcomes: List<String>, recovered: Boolean) {
+        val summary = "layer=dns transport=doh-json type=A ${outcomes.joinToString(" ")} fallbackSucceeded=$recovered"
+        val now = System.nanoTime()
+        if (lastFailure == summary && now - lastFailureNs < TimeUnit.SECONDS.toNanos(30)) {
+            suppressedFailures++
+            return
+        }
+        val previous = suppressedFailures
+        lastFailure = summary
+        lastFailureNs = now
+        suppressedFailures = 0
+        LinDoDiagnosticLogger.warn(
+            DiagnosticCategory.NETWORK, "DnsResolver",
+            "$summary priorSuppressed=$previous"
+        )
+    }
+
+    @Synchronized
     fun clearCache() {
+        lastFailure = null
+        suppressedFailures = 0
         cache.clear()
         fakeIpReachabilityCache.clear()
     }

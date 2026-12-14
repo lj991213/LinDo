@@ -949,7 +949,28 @@ export const AvatarWithFlair: React.FC<{
           : ""
       : "";
   const hasAnimCandidate = Boolean(animatedAvatar && animatedAvatar !== avatarTemplate);
-  const needsMotionGate = enableAnimations && (hasAnimCandidate || Boolean(haloClass));
+  // CSS frame limits do not throttle GIF/WebP decoders. Preview one avatar
+  // on deliberate hover, and stop even when the pointer is parked on it.
+  const previewable = enableAnimations && (hasAnimCandidate || Boolean(haloClass));
+  const [previewing, setPreviewing] = useState(false);
+  const previewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const stopPreview = useCallback(() => {
+    clearTimeout(previewTimer.current);
+    setPreviewing(false);
+  }, []);
+  const startPreview = () => {
+    clearTimeout(previewTimer.current);
+    previewTimer.current = setTimeout(() => {
+      if (!isBackgroundMotionAllowed()) return;
+      setPreviewing(true);
+      previewTimer.current = setTimeout(stopPreview, 5000);
+    }, 180);
+  };
+  useEffect(() => {
+    stopPreview();
+    return () => clearTimeout(previewTimer.current);
+  }, [previewable, username, animatedAvatar, stopPreview]);
+  const needsMotionGate = previewable && previewing;
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [inViewport, setInViewport] = useState<boolean>(
@@ -972,7 +993,7 @@ export const AvatarWithFlair: React.FC<{
     };
   }, [needsMotionGate]);
 
-  const canAnimateNow = enableAnimations && inViewport && motionAllowed;
+  const canAnimateNow = needsMotionGate && inViewport && motionAllowed;
   const rawAnimUrl =
     hasAnimCandidate && canAnimateNow
       ? resolveAvatarUrl(animatedAvatar, targetBucket)
@@ -997,6 +1018,8 @@ export const AvatarWithFlair: React.FC<{
   return (
     <div
       ref={wrapRef}
+      onMouseEnter={previewable ? startPreview : undefined}
+      onMouseLeave={previewable ? stopPreview : undefined}
       className={`lindo-avatar-wrap relative inline-flex shrink-0 ${className}`}
       style={{ width: sizePx, height: sizePx }}
     >
@@ -1614,7 +1637,54 @@ function resolveVerifyRecoveryLabel(err: SubLoadErrorState | null): string | nul
 }
 
 /* ==================== 1. 发现页 (CommunityDiscoverScreen 1:1 对齐) ==================== */
+type HotPeriod = "daily" | "weekly";
+type HotRanking = {
+  topics: TopicSummary[];
+  loading: boolean;
+  error: SubLoadErrorState | null;
+  verifiedAt: number | null;
+};
+
+// Owned by App for one account. Leaving Discover unmounts its UI, not the two
+// rankings or their in-flight requests. No polling or persistent storage.
+export function createDiscoverSession() {
+  const rankings: Partial<Record<HotPeriod, HotRanking>> = {};
+  const listeners = new Set<() => void>();
+  function publish(period: HotPeriod, entry: HotRanking) {
+    rankings[period] = entry;
+    listeners.forEach(listener => listener());
+  }
+  return {
+    period: "daily" as HotPeriod,
+    scrollTop: 0,
+    expandedParentId: null as number | null,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    read: (period: HotPeriod) => rankings[period],
+    async load(period: HotPeriod, verifiedAt: number | null, manual = false) {
+      const previous = rankings[period];
+      if (previous?.loading) return;
+      const verifiedSinceFailure = previous?.error?.needsVerify && verifiedAt && verifiedAt !== previous.verifiedAt;
+      if (previous && !manual && !verifiedSinceFailure) return;
+      const topics = previous?.topics ?? [];
+      publish(period, { topics, loading: true, error: null, verifiedAt });
+      try {
+        const res = await fetchTopicFeed({ sort: "top", topPeriod: period, background: true });
+        publish(period, { topics: res.topics.filter(t => !t.pinned).slice(0, 10), loading: false, error: null, verifiedAt });
+      } catch (err) {
+        publish(period, { topics, loading: false, error: classifyVerifyRecoveryError(err, "热门话题加载失败，请重试"), verifiedAt });
+      }
+    },
+  };
+}
+
 export const DiscoverView: React.FC<{
+  session?: ReturnType<typeof createDiscoverSession>;
+  readerCollapsed?: boolean;
+  onToggleReaderCollapse?: () => void;
+  selectedTopicId?: number;
   categories: CategoryMeta[];
   isAuthorized: boolean;
   sectionOrder?: readonly string[];
@@ -1633,6 +1703,10 @@ export const DiscoverView: React.FC<{
   manualRefreshNonce?: number;
   onRefreshStateChange?: (state: { loading: boolean; failed: boolean }) => void;
 }> = ({
+  session,
+  readerCollapsed = false,
+  onToggleReaderCollapse,
+  selectedTopicId,
   categories,
   isAuthorized,
   sectionOrder,
@@ -1646,52 +1720,25 @@ export const DiscoverView: React.FC<{
   manualRefreshNonce = 0,
   onRefreshStateChange,
 }) => {
-  const [hotPeriod, setHotPeriod] = useState<"daily" | "weekly">("daily");
-  const [hotTopics, setHotTopics] = useState<TopicSummary[]>([]);
-  const [hotError, setHotError] = useState<SubLoadErrorState | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [expandedParentId, setExpandedParentId] = useState<number | null>(null);
-  const hotReqSeqRef = useRef(0);
-  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs);
+  const cache = useMemo(() => session ?? createDiscoverSession(), [session]);
+  const [hotPeriod, setHotPeriod] = useState(cache.period);
+  const [expandedParentId, setExpandedParentId] = useState(cache.expandedParentId);
+  const scroll = useRef<HTMLDivElement>(null);
+  const ranking = React.useSyncExternalStore(cache.subscribe, () => cache.read(hotPeriod), () => undefined);
+  const hotTopics = ranking?.topics ?? [];
+  const loading = ranking?.loading ?? true;
+  const hotError = ranking?.error;
+  const loadHot = () => void cache.load(hotPeriod, lastVerifiedAtMs, true);
 
-  const loadHot = (period: "daily" | "weekly" = hotPeriod) => {
-    const seq = ++hotReqSeqRef.current;
-    setLoading(true);
-    setHotError(null);
-    fetchTopicFeed({ sort: "top", topPeriod: period, background: true })
-      .then((res) => {
-        if (seq !== hotReqSeqRef.current) return;
-        setHotTopics(res.topics.filter((t) => !t.pinned).slice(0, 10));
-        setHotError(null);
-      })
-      .catch((err) => {
-        if (seq !== hotReqSeqRef.current) return;
-        setHotError(classifyVerifyRecoveryError(err, "热门话题加载失败，请重试"));
-      })
-      .finally(() => {
-        if (seq === hotReqSeqRef.current) setLoading(false);
-      });
-  };
-
-  useEffect(() => {
-    loadHot(hotPeriod);
-  }, [hotPeriod]);
-
-  useEffect(() => {
-    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
-    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
-    if (hotError || hotTopics.length === 0) {
-      loadHot(hotPeriod);
-    }
-  }, [lastVerifiedAtMs, hotError, hotTopics.length, hotPeriod]);
-
+  useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = cache.scrollTop;
+  }, [cache]);
   const lastHandledManualRefreshRef = useRef(manualRefreshNonce);
   useEffect(() => {
-    if (manualRefreshNonce === lastHandledManualRefreshRef.current) return;
+    const manual = manualRefreshNonce !== lastHandledManualRefreshRef.current;
     lastHandledManualRefreshRef.current = manualRefreshNonce;
-    loadHot(hotPeriod);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manualRefreshNonce, hotPeriod]);
+    void cache.load(hotPeriod, lastVerifiedAtMs, manual);
+  }, [cache, hotPeriod, lastVerifiedAtMs, manualRefreshNonce, hotError]);
 
   useEffect(() => {
     onRefreshStateChange?.({ loading, failed: Boolean(hotError) });
@@ -1840,9 +1887,23 @@ export const DiscoverView: React.FC<{
         >
           <LinDoIcons.Search size={18} />
         </button>
+        {onToggleReaderCollapse && (
+          <button
+            type="button"
+            onClick={onToggleReaderCollapse}
+            title={readerCollapsed ? "展开右侧阅读栏" : "收起右侧阅读栏"}
+            aria-label={readerCollapsed ? "展开右侧阅读栏" : "收起右侧阅读栏"}
+            aria-pressed={readerCollapsed}
+            className="lindo-no-drag lindo-interactive ml-1 flex h-8 w-8 items-center justify-center rounded-full"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <PanelRightToggleIcon collapsed={readerCollapsed} size={16} />
+          </button>
+        )}
       </header>
 
-      <div data-discover-scroll="1" className="lindo-scroll flex-1 min-h-0">
+      <div ref={scroll} data-discover-scroll="1" className="@container lindo-scroll flex-1 min-h-0"
+           onScroll={e => { cache.scrollTop = e.currentTarget.scrollTop; }}>
         <div
           data-discover-container="1"
           className="mx-auto w-full max-w-5xl space-y-6 px-5 py-5 pb-12"
@@ -1863,14 +1924,15 @@ export const DiscoverView: React.FC<{
                 <span>热门话题</span>
               </div>
               <div className="flex items-center gap-1">
-                {[
+                {([
                   { key: "daily", label: "今日" },
                   { key: "weekly", label: "本周" },
-                ].map((p) => (
+                ] as const).map((p) => (
                   <button
                     key={p.key}
                     type="button"
-                    onClick={() => setHotPeriod(p.key as any)}
+                    aria-pressed={hotPeriod === p.key}
+                    onClick={() => { cache.period = p.key; setHotPeriod(p.key); }}
                     className="rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer"
                     style={{
                       backgroundColor:
@@ -1886,10 +1948,10 @@ export const DiscoverView: React.FC<{
             </div>
             <button
               type="button"
-              onClick={() => loadHot(hotPeriod)}
+              onClick={loadHot}
               className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
               style={{ color: "var(--ink-tertiary)" }}
-              title="刷新热门"
+              title="刷新热门" disabled={loading}
             >
               <SmoothRefreshIcon spinning={loading} failed={Boolean(hotError)} size={15} />
             </button>
@@ -1901,7 +1963,7 @@ export const DiscoverView: React.FC<{
               border: "0.5px solid var(--hairline)",
             }}
           >
-            {loading ? (
+            {loading && !hotTopics.length ? (
               <div className="space-y-3 p-4">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div key={i} className="lindo-shimmer h-5 rounded" />
@@ -1928,7 +1990,7 @@ export const DiscoverView: React.FC<{
                   )}
                   <button
                     type="button"
-                    onClick={() => loadHot(hotPeriod)}
+                    onClick={loadHot}
                     className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
                     style={
                       resolveVerifyRecoveryLabel(hotError) && onTriggerVerify
@@ -1971,7 +2033,7 @@ export const DiscoverView: React.FC<{
                       )}
                       <button
                         type="button"
-                        onClick={() => loadHot(hotPeriod)}
+                        onClick={loadHot}
                         className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
                         style={{
                           backgroundColor: "var(--card-surface)",
@@ -1989,6 +2051,8 @@ export const DiscoverView: React.FC<{
                     key={t.id}
                     type="button"
                     onClick={() => onSelectTopic(t)}
+                    aria-current={selectedTopicId === t.id || undefined}
+                    style={{ backgroundColor: selectedTopicId === t.id ? "var(--active-chip-bg)" : undefined }}
                     className="cursor-pointer flex w-full items-center gap-3 px-4 py-3 text-left"
                   >
                     <span
@@ -2000,13 +2064,13 @@ export const DiscoverView: React.FC<{
                       {idx + 1}
                     </span>
                     <span
-                      className="flex-1 truncate text-[13.8px] font-medium"
+                      className="min-w-0 flex-1 line-clamp-2 break-words text-[13.8px] font-medium @min-[500px]:line-clamp-1"
                       style={{ color: "var(--ink-primary)" }}
                     >
                       {t.title}
                     </span>
                     <span
-                      className="shrink-0 text-[11.5px] tabular-nums"
+                      className="hidden shrink-0 text-[11.5px] tabular-nums @min-[500px]:block"
                       style={{ color: "var(--ink-tertiary)" }}
                     >
                       {formatCompactCount(t.replyCount)} 回复 · {formatCompactCount(t.views)} 浏览
@@ -2027,7 +2091,7 @@ export const DiscoverView: React.FC<{
           >
             社区版块
           </div>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 @min-[480px]:grid-cols-2 @min-[700px]:grid-cols-3">
             {parentCats.map((cat) => {
               const vis = resolveCategoryVisual(cat.name, cat.colorHex);
               const offVis = resolveOfficialCategoryVisual(
@@ -2068,7 +2132,10 @@ export const DiscoverView: React.FC<{
                     {subs.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setExpandedParentId(isExpanded ? null : cat.id)}
+                        onClick={() => {
+                          cache.expandedParentId = isExpanded ? null : cat.id;
+                          setExpandedParentId(cache.expandedParentId);
+                        }}
                         className="lindo-interactive ml-1 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px]"
                         style={{ color: "var(--ink-tertiary)" }}
                       >
@@ -2154,7 +2221,7 @@ export const DiscoverView: React.FC<{
           >
             官方生态
           </div>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2.5 @min-[640px]:grid-cols-4">
             {ecoPortals.map((p) => (
               <button
                 key={p.title}
@@ -2925,7 +2992,7 @@ export const MessagesView: React.FC<{
                 aria-label={readerCollapsed ? "展开右侧阅读栏" : "收起右侧阅读栏"}
                 aria-pressed={readerCollapsed}
                 className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
-                style={{ color: readerCollapsed ? "var(--brand-gold)" : "var(--ink-secondary)" }}
+                style={{ color: "var(--ink-secondary)" }}
               >
                 <PanelRightToggleIcon collapsed={readerCollapsed} size={16} />
               </button>
@@ -5669,7 +5736,7 @@ export const ProfileSettingsView: React.FC<{
                 <ToggleSettingRow
                   icon={<LinDoIcons.Sparkles size={19} />}
                   title="界面与头像动效"
-                  hint={isLite ? "轻量主题已自动关闭" : undefined}
+                  hint={isLite ? "轻量主题已自动关闭" : "分栏与主题切换动画，悬停头像预览动图和光晕（最多 5 秒）"}
                   checked={isLite ? false : preferences.enableAnimations}
                   disabled={isLite}
                   onChange={(v) => onUpdatePreferences({ ...preferences, enableAnimations: v })}

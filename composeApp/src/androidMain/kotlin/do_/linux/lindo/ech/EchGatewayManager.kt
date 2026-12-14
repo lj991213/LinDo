@@ -74,7 +74,6 @@ internal object NativeEchBridge {
     external fun nativeSetRouteMode(routeMode: Int, proxyHost: String, proxyPort: Int): Boolean
     external fun nativeStopGateway()
     external fun nativeUpdateNetwork(netHandle: Long, bypassVpn: Boolean)
-    external fun nativeCanBindNetwork(netHandle: Long): Boolean
     external fun nativeVerifyLeafDer(leafDer: ByteArray, host: String): Boolean
     external fun nativeRotateStickyIp()
     external fun nativeGetStatusJson(): String
@@ -198,8 +197,6 @@ object EchGatewayManager {
         }
     }
     private var pendingDnsAdjustment = false
-    private var proxyTunnelUnreachable: Boolean = false
-    private var vpnLockdownYielded: Boolean = false
     private var activeGatewayPort: Int = 0
     private var activeOkHttpBridgePort: Int = 0
     private var lastAppliedBridgeProxyKey: String = ""
@@ -252,7 +249,7 @@ object EchGatewayManager {
             EchRoutingMode.SYSTEM_DEFAULT
         } else {
             val prefs = appContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            EchRoutingMode.fromSelectablePref(runCatching { prefs.getString(PREF_KEY_MODE, null) }.getOrNull())
+            EchRoutingMode.fromPref(runCatching { prefs.getString(PREF_KEY_MODE, null) }.getOrNull())
         }
 
         EchRoutingPolicy.leafVerifier = { der, host ->
@@ -297,12 +294,6 @@ object EchGatewayManager {
         }
     }
 
-    /**
-     * Called when `SMART_AUTO` yielded to an active VPN/proxy (e.g., AdGuard local filtering VPN
-     * or a dead proxy) and direct WebView requests hit confirmed DNS poison / TCP blackhole.
-     * Automatically promotes `SMART_AUTO` onto ECH for the current VPN session; returns `true`
-     * if ECH fallback was newly armed.
-     */
     fun isUpstreamFakeIpDetected(): Boolean = synchronized(stateLock) { upstreamFakeIpDetected }
 
     /**
@@ -408,7 +399,6 @@ object EchGatewayManager {
             .putString(PREF_KEY_MODE, nextMode.prefValue)
             .apply()
         val changed = synchronized(stateLock) {
-            proxyTunnelUnreachable = false
             if (currentMode == nextMode) {
                 false
             } else {
@@ -493,16 +483,12 @@ object EchGatewayManager {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) || detectVpnForApp(cm)
                 synchronized(stateLock) {
-                    if (vpnActive != isVpn) {
-                        proxyTunnelUnreachable = false
-                    }
                     vpnActive = isVpn
                 }
                 reconcileAsyncIfChanged()
             }
 
             override fun onLost(network: Network) {
-                synchronized(stateLock) { proxyTunnelUnreachable = false }
                 reconcileExecutor.execute {
                     runCatching {
                         seedInitialNetworkSnapshot()
@@ -522,7 +508,6 @@ object EchGatewayManager {
             override fun onAvailable(network: Network) {
                 val activeVpn = detectVpnForApp(cm)
                 synchronized(stateLock) {
-                    proxyTunnelUnreachable = false
                     vpnActive = activeVpn
                 }
                 reconcileAsyncIfChanged()
@@ -531,9 +516,6 @@ object EchGatewayManager {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 val activeVpn = detectVpnForApp(cm)
                 synchronized(stateLock) {
-                    if (vpnActive != activeVpn) {
-                        proxyTunnelUnreachable = false
-                    }
                     vpnActive = activeVpn
                 }
                 reconcileAsyncIfChanged()
@@ -542,7 +524,6 @@ object EchGatewayManager {
             override fun onLost(network: Network) {
                 val stillVpn = detectVpnForApp(cm)
                 synchronized(stateLock) {
-                    proxyTunnelUnreachable = false
                     vpnActive = stillVpn
                 }
                 reconcileAsyncIfChanged()
@@ -898,31 +879,20 @@ object EchGatewayManager {
                 observedFakeIp
             }
         }
-        val tunnelFallback = synchronized(stateLock) { proxyTunnelUnreachable }
         val physHandle = bestPhys?.handle ?: 0L
-        val needPhysProbe = (mode == EchRoutingMode.ECH_PRIORITY && vpnNow) ||
-            (mode == EchRoutingMode.SMART_AUTO && vpnNow && tunnelFallback)
-        val canBindPhys = needPhysProbe &&
-            physHandle != 0L &&
-            NativeEchBridge.nativeCanBindNetwork(physHandle)
         val routeDecision = decideEchGatewayRoute(
             mode = mode,
             vpnNow = vpnNow,
             hasSysProxy = hasSysProxy,
-            canBindPhys = canBindPhys,
-            proxyTunnelUnreachable = tunnelFallback,
             upstreamFakeIpDetected = fakeIpDetected,
             hasIpv4Route = network?.hasIpv4Route != false
         )
         val shouldRun = routeDecision.shouldRun
         val bypassVpn = routeDecision.bypassVpn
-        val yielded = routeDecision.yielded
-        val (prevYielded, prevMode) = synchronized(stateLock) {
-            val pYield = vpnLockdownYielded
-            val pMode = lastAppliedMode
-            vpnLockdownYielded = yielded
+        val prevMode = synchronized(stateLock) {
+            val previous = lastAppliedMode
             lastAppliedMode = mode
-            pYield to pMode
+            previous
         }
         val initDone = initialReconcileDone.get()
         val modeChanged = forceModeRefresh || (initDone && prevMode != null && prevMode != mode)
@@ -1089,13 +1059,6 @@ object EchGatewayManager {
                     Tuple4(activeGatewayPort, activeOkHttpBridgePort, lastAppliedBridgeProxyKey, lastAppliedBridgeNetSig)
                 }
                 val prevVpn = synchronized(stateLock) { lastAppliedVpn }
-                if (yielded && (prevEchPort > 0 || !prevYielded)) {
-                    LinDoDiagnosticLogger.warn(
-                        DiagnosticCategory.NETWORK,
-                        "EchGateway",
-                        "Yielded ECH gateway to locked VPN tunnel (mode=${mode.prefValue}, iface=${bestPhys?.ifaceName.orEmpty().ifBlank { "none" }})"
-                    )
-                }
                 when {
                     prevEchPort > 0 -> {
                         val switched = NativeEchBridge.nativeSetRouteMode(
@@ -1242,13 +1205,7 @@ object EchGatewayManager {
                 if (wasEchRunning || modeChanged) {
                     NativeEchBridge.nativeRotateStickyIp()
                 }
-                if (yielded && (wasEchRunning || !prevYielded)) {
-                    LinDoDiagnosticLogger.warn(
-                        DiagnosticCategory.NETWORK,
-                        "EchGateway",
-                        "Yielded ECH gateway to locked VPN tunnel (mode=${mode.prefValue}, iface=${bestPhys?.ifaceName.orEmpty().ifBlank { "none" }})"
-                    )
-                } else if (wasAnyRunning) {
+                if (wasAnyRunning) {
                     LinDoDiagnosticLogger.info(
                         DiagnosticCategory.NETWORK,
                         "EchGateway",
@@ -1457,8 +1414,8 @@ object EchGatewayManager {
             Triple(currentMode, vpnActive, bestPhysicalLocked())
         }
         val fakeIpNow = synchronized(stateLock) { upstreamFakeIpDetected }
-        val (vpnYieldNow, desiredActive, desiredBridgePort) = synchronized(stateLock) {
-            Triple(vpnLockdownYielded, activeGatewayPort > 0, activeOkHttpBridgePort)
+        val (desiredActive, desiredBridgePort) = synchronized(stateLock) {
+            (activeGatewayPort > 0) to activeOkHttpBridgePort
         }
         val dnsNet = readDnsNetwork()
         val nativeRunning = json.optBoolean("active", false)
@@ -1478,7 +1435,6 @@ object EchGatewayManager {
             physicalIface = phys?.ifaceName.orEmpty(),
             vpnActive = vpnNow || isSystemHttpProxySet() || fakeIpNow,
             upstreamFakeIpDetected = fakeIpNow,
-            vpnLockdownYielded = vpnYieldNow,
             lastBindErrno = json.optInt("lastBindErrno", 0),
             echHandshakeCount = json.optLong("echHandshakeCount", 0L),
             lastEchAccepted = json.optBoolean("lastEchAccepted", false),

@@ -11,6 +11,7 @@ static void requireCheck(BOOL ok, NSString *message) {
 }
 
 @interface LindoChaosTurnstileDelegate : NSObject <WKNavigationDelegate>
+@property (nonatomic, strong) LindoBridgeHost *host;
 @property (nonatomic, assign) NSInteger allowedSubframes;
 @property (nonatomic, assign) NSInteger blockedCleartextSubframes;
 @property (nonatomic, assign) NSInteger unexpectedBlockedSubframes;
@@ -26,6 +27,8 @@ static void requireCheck(BOOL ok, NSString *message) {
     self = [super init];
     if (self) {
         _decisionLog = [NSMutableArray array];
+        _host = [LindoBridgeHost new];
+        _host.loginModeState = YES;
     }
     return self;
 }
@@ -35,9 +38,16 @@ static void requireCheck(BOOL ok, NSString *message) {
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = action.request.URL;
     if (action.targetFrame && !action.targetFrame.isMainFrame) {
-        // Exercise the exact production subframe policy from macos_webkit_bridge.m!
+        // Forward the real WKNavigationAction to the production login delegate.
         NSString *abs = url.absoluteString.lowercaseString ?: @"";
-        BOOL allowed = lindoIsProtectedSubframeNavigation(url);
+        __block WKNavigationActionPolicy policy = WKNavigationActionPolicyCancel;
+        __block NSUInteger decisions = 0;
+        [self.host webView:webView decidePolicyForNavigationAction:action decisionHandler:^(WKNavigationActionPolicy value) {
+            decisions++;
+            policy = value;
+        }];
+        requireCheck(decisions == 1, @"Expected one synchronous login subframe decision");
+        BOOL allowed = policy == WKNavigationActionPolicyAllow;
         [self.decisionLog addObject:[NSString stringWithFormat:@"%@:%@", allowed ? @"ALLOW" : @"CANCEL", abs]];
         if (allowed) {
             self.allowedSubframes += 1;
@@ -130,6 +140,9 @@ int main(int argc, const char **argv) {
                      [NSString stringWithFormat:@"Turnstile subframes check failed: results=%@ allowed=%ld blockedCleartext=%ld decisions=%@",
                       results, (long)delegate.allowedSubframes, (long)delegate.blockedCleartextSubframes, delegate.decisionLog]);
 
+        requireCheck(delegate.host.subframeAllowed == delegate.allowedSubframes &&
+                     delegate.host.subframeBlocked == delegate.blockedCleartextSubframes,
+                     @"Diagnostic counters must match real subframe decisions");
         requireCheck([results[@"cleartextBlocked"] boolValue], @"Cleartext http:// subframe unexpectedly executed");
         printf("PASS wkwebview-turnstile-harness allowedSubframes=%ld blockedCleartext=%ld unexpectedBlocked=0 srcdoc=1 blankHash=1 dataUrl=1 policyUnit=0\n",
                (long)delegate.allowedSubframes,

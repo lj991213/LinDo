@@ -3542,10 +3542,38 @@ fn inspect_attachment_payload(
     Ok(())
 }
 
-fn build_attachment_http_client(
-    user_agent: &str,
-    use_ech_proxy: bool,
-) -> Result<reqwest::Client, String> {
+#[cfg(target_os = "macos")]
+fn macos_attachment_proxy(target: &url::Url) -> Option<url::Url> {
+    use std::ffi::{c_char, CStr, CString};
+    extern "C" {
+        fn lindo_macos_attachment_proxy(origin: *const c_char, host: *mut c_char, len: usize) -> i32;
+    }
+    // Only the origin is needed for manual proxy rules. Never pass signed paths.
+    let origin = CString::new(target.origin().ascii_serialization()).ok()?;
+    let mut host = [0 as c_char; 1024];
+    let port = unsafe { lindo_macos_attachment_proxy(origin.as_ptr(), host.as_mut_ptr(), host.len()) };
+    if port <= 0 {
+        return None;
+    }
+    // The bridge returns a positive port only after writing a NUL-terminated name.
+    let host = unsafe { CStr::from_ptr(host.as_ptr()) }.to_str().ok()?;
+    let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        url::Host::Ipv6(ip)
+    } else {
+        url::Host::parse(host).ok()?
+    };
+    url::Url::parse(&format!("http://{host}:{port}")).ok()
+}
+
+fn should_resolve_short_attachment(result: &SiteAttachmentDownloadResult) -> bool {
+    !result.ok
+        && matches!(
+            (result.status, result.error_kind.as_deref()),
+            (0, Some("error")) | (200..=299 | 403 | 503, Some("challenge"))
+        )
+}
+
+fn build_attachment_http_client(user_agent: &str, use_ech_proxy: bool) -> Result<reqwest::Client, String> {
     let ua = if user_agent.trim().is_empty() {
         concat!("Lindo-Desktop/", env!("CARGO_PKG_VERSION"))
     } else {
@@ -3557,6 +3585,17 @@ fn build_attachment_http_client(
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(180));
 
+    #[cfg(target_os = "macos")]
+    if !use_ech_proxy
+        && !["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        // reqwest is built without system-proxy. Match WebKit per destination,
+        // even when the CDN and forum have different proxy exceptions.
+        builder = builder
+            .proxy(reqwest::Proxy::custom(macos_attachment_proxy).no_proxy(reqwest::NoProxy::from_env()));
+    }
     if use_ech_proxy {
         let port = lindo_ech::current_gateway_port();
         if port > 0 {
@@ -3595,20 +3634,40 @@ async fn open_downloaded_attachment(app: &AppHandle, saved_path: &Path) -> bool 
     false
 }
 
+async fn download_attachment_with_lookup<F>(
+    client: &reqwest::Client,
+    original: &url::Url,
+    snapshot: &bridge::AttachmentSessionSnapshot,
+    stage: &Path,
+    lookup: impl FnOnce(String) -> F,
+) -> Result<SiteAttachmentDownloadResult, String>
+where
+    F: std::future::Future<Output = Option<url::Url>>,
+{
+    let result = download_attachment_via_http(client, original, original, snapshot, stage).await?;
+    // Resolve a failed first hop once. A timeout after redirection would just
+    // retry the same unreachable CDN. Never repeat a lookup or show two dialogs.
+    if should_resolve_short_attachment(&result) {
+        if let Some(key) = extract_short_upload_key(original) {
+            if let Some(target) = lookup(key).await {
+                return download_attachment_via_http(client, &target, original, snapshot, stage).await;
+            }
+        }
+    }
+    Ok(result)
+}
+
 async fn download_attachment_via_http(
+    active_client: &reqwest::Client,
     start_url: &url::Url,
     original_url: &url::Url,
     snapshot: &bridge::AttachmentSessionSnapshot,
     downloads_dir: &Path,
 ) -> Result<SiteAttachmentDownloadResult, String> {
-    let ech_active = lindo_ech::current_gateway_port() > 0;
-    let client = build_attachment_http_client(&snapshot.user_agent, ech_active)?;
-
     let mut current_url = start_url.clone();
     // A cross-origin redirect must never regain the original credentials later in the chain.
     let mut send_session = platform_bridge::is_verification_origin(original_url)
         && start_url.origin() == original_url.origin();
-    let active_client = client;
 
     let (resp, final_url) = {
         let mut hop = 0usize;
@@ -3632,8 +3691,12 @@ async fn download_attachment_via_http(
                 Err(e) => {
                     return Ok(SiteAttachmentDownloadResult::err(
                         0,
-                        "error",
-                        format!("连接附件服务器失败: {e}"),
+                        if hop == 0 { "error" } else { "redirect_failed" },
+                        if e.is_timeout() {
+                            "连接附件服务器超时，请检查网络或代理后重试".to_string()
+                        } else {
+                            format!("连接附件服务器失败: {}", e.without_url())
+                        },
                     ));
                 }
             };
@@ -3736,7 +3799,7 @@ async fn download_attachment_via_http(
                 return Ok(SiteAttachmentDownloadResult::err(
                     status,
                     "error",
-                    format!("下载附件数据中断: {e}"),
+                    format!("下载附件数据中断: {}", e.without_url()),
                 ));
             }
             None => break,
@@ -3778,7 +3841,7 @@ async fn download_attachment_via_http(
                 return Ok(SiteAttachmentDownloadResult::err(
                     status,
                     "error",
-                    format!("下载附件数据中断: {e}"),
+                    format!("下载附件数据中断: {}", e.without_url()),
                 ));
             }
         };
@@ -3853,7 +3916,6 @@ async fn download_and_open_site_attachment(
     }
 
     let is_forum_origin = parsed_url.host_str().is_some_and(is_linux_do_host);
-    let short_key = extract_short_upload_key(&parsed_url);
 
     // Stage 1: For `linux.do` origin URLs, try same-origin WebView fetch first so we leverage
     // the WebView's authentic TLS fingerprint, cookies, `cf_clearance`, and ECH gateway directly.
@@ -3928,33 +3990,18 @@ async fn download_and_open_site_attachment(
 
     // Stage 2: Authenticated streaming HTTP download into a private staging dir first so
     // we validate the payload & derive the real filename BEFORE showing the native Save dialog.
-    let mut http_result =
-        download_attachment_via_http(&parsed_url, &parsed_url, &snapshot, &stage_dir).await?;
+    let ech_active = lindo_ech::current_gateway_port() > 0;
+    // macOS detaches WebKit before its gateway finishes draining.
+    #[cfg(target_os = "macos")]
+    let ech_active = ech_active && ech_desktop::current_snapshot().active;
+    let client = build_attachment_http_client(&snapshot.user_agent, ech_active)?;
 
-    // Stage 3: If `/uploads/short-url/<key>` hit a Cloudflare challenge on non-browser TLS,
-    // resolve the canonical CDN URL via the authenticated WebView `POST /uploads/lookup-urls`
-    // and stream directly from the CDN!
-    if !http_result.ok
-        && http_result.error_kind.as_deref() == Some("challenge")
-        && short_key.is_some()
-    {
-        if let Some(resolved_str) = engine
-            .resolve_upload_short_url(&app, short_key.as_deref().unwrap_or(""))
-            .await
-        {
-            if let Ok(resolved_url) = url::Url::parse(&resolved_str) {
-                if validate_attachment_redirect_url(&resolved_url).is_ok() {
-                    http_result = download_attachment_via_http(
-                        &resolved_url,
-                        &parsed_url,
-                        &snapshot,
-                        &stage_dir,
-                    )
-                    .await?;
-                }
-            }
-        }
-    }
+    let lookup_app = &app;
+    let mut http_result =
+        download_attachment_with_lookup(&client, &parsed_url, &snapshot, &stage_dir, |key| async move {
+            engine.resolve_upload_short_url(lookup_app, &key).await
+        })
+        .await?;
 
     if http_result.ok {
         if let Some(staged_str) = http_result.saved_path.clone() {
@@ -5424,6 +5471,98 @@ mod tests {
         assert!(file_blocking.is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn attachment_proxy_follows_macos_https_settings_and_per_host_exclusions() {
+        extern "C" {
+            fn lindo_macos_test_attachment_proxy() -> i32;
+        }
+        assert_eq!(unsafe { lindo_macos_test_attachment_proxy() }, 0);
+    }
+
+    #[test]
+    fn attachment_lookup_does_not_retry_denials_rate_limits_or_interrupted_bodies() {
+        for (status, kind) in [
+            (0, "redirect_failed"),
+            (0, "cancelled"),
+            (200, "error"),
+            (401, "auth_required"),
+            (403, "error"),
+            (404, "not_found"),
+            (413, "too_large"),
+            (429, "challenge"),
+            (429, "error"),
+            (502, "error"),
+        ] {
+            assert!(!should_resolve_short_attachment(
+                &SiteAttachmentDownloadResult::err(status, kind, "")
+            ));
+        }
+        assert!(should_resolve_short_attachment(
+            &SiteAttachmentDownloadResult::err(403, "challenge", "")
+        ));
+    }
+
+    #[tokio::test]
+    async fn attachment_connection_error_resolves_zip_once_and_stages_without_cookies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Everything stays on loopback. Fail the first CONNECT before TLS (HTTP 0),
+        // then serve a synthetic empty ZIP at the injected local download endpoint.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::https(format!("http://{addr}")).unwrap())
+            .build()
+            .unwrap();
+        let original =
+            validate_site_attachment_url("https://linux.do/uploads/short-url/abc.zip?dl=1").unwrap();
+        let snapshot = bridge::AttachmentSessionSnapshot {
+            cookie_header: "_t=fixture".into(),
+            user_agent: "test".into(),
+            is_logged_in: true,
+            bootstrap_challenged: false,
+            origin_ready: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let serve = async {
+            for expected in ["CONNECT linux.do:443 ", "GET /file.zip "] {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    buf.push(socket.read_u8().await.unwrap());
+                    assert!(buf.len() < 8192);
+                }
+                let request = String::from_utf8(buf).unwrap();
+                assert!(request.starts_with(expected));
+                assert!(!request.contains("_t=fixture"));
+                if expected.starts_with("CONNECT") {
+                    socket
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 22\r\n\r\nPK\x05\x06").await.unwrap();
+                    socket.write_all(&[0; 18]).await.unwrap();
+                }
+            }
+        };
+        let download =
+            download_attachment_with_lookup(&client, &original, &snapshot, dir.path(), |key| async move {
+                assert_eq!(key, "abc.zip");
+                Some(url::Url::parse(&format!("http://{addr}/file.zip")).unwrap())
+            });
+        let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(serve, download)
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert!(result.ok && !result.opened, "{result:?}");
+        assert_eq!(result.bytes, 22);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(result.saved_path.unwrap()).unwrap().len(), 22);
     }
 
     #[test]

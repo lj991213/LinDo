@@ -3253,7 +3253,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               aria-label={feedCollapsed ? "展开左侧列表" : "收起左侧列表"}
               aria-pressed={feedCollapsed}
               className="lindo-no-drag lindo-reader-close -ml-1 flex h-8 w-8 shrink-0 items-center justify-center"
-              style={feedCollapsed ? { color: "var(--brand-gold)" } : undefined}
             >
               {feedCollapsed ? (
                 <LinDoIcons.PanelLeftOpen size={16} />

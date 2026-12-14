@@ -18,7 +18,6 @@ use tauri::{AppHandle, Emitter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EchRoutingMode {
     SmartAuto,
-    EchPriority,
     SystemDefault,
 }
 
@@ -26,7 +25,6 @@ impl EchRoutingMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             EchRoutingMode::SmartAuto => "smart_auto",
-            EchRoutingMode::EchPriority => "ech_priority",
             EchRoutingMode::SystemDefault => "system_default",
         }
     }
@@ -34,7 +32,7 @@ impl EchRoutingMode {
     pub fn from_pref(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "system_default" => EchRoutingMode::SystemDefault,
-            "smart_auto" | "smart_bypass" | "" => EchRoutingMode::SmartAuto,
+            "smart_auto" | "smart_bypass" | "ech_priority" | "direct_only" => EchRoutingMode::SmartAuto,
             _ => EchRoutingMode::SmartAuto,
         }
     }
@@ -859,13 +857,6 @@ pub fn decide_should_use_ech_with_fallback(
                 (false, false)
             }
         }
-        EchRoutingMode::EchPriority => {
-            if env.tun_active {
-                (false, true)
-            } else {
-                (true, false)
-            }
-        }
     }
 }
 
@@ -879,7 +870,6 @@ pub fn format_status_subtitle(
     mode: EchRoutingMode,
     active: bool,
     env: &NetEnv,
-    vpn_yielded: bool,
     sticky_ip: &str,
 ) -> String {
     if !supported {
@@ -900,9 +890,6 @@ pub fn format_status_subtitle(
     }
     if env.ipv4_unavailable && !active {
         return "当前没有 IPv4 出站路由 · 跟随系统网络".into();
-    }
-    if mode == EchRoutingMode::EchPriority && vpn_yielded && !active {
-        return "当前 TUN/VPN 全局接管 · 已自动回退至 VPN 通道".to_string();
     }
     if !active {
         return "正在初始化 ECH 通道…".to_string();
@@ -1172,7 +1159,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
     let subtitle = if !last_err.is_empty() && !is_ech_active && should_ech {
         format!("网关异常：{last_err}")
     } else {
-        format_status_subtitle(supported, mode, is_ech_active, &env, vpn_yielded, &sticky_ip)
+        format_status_subtitle(supported, mode, is_ech_active, &env, &sticky_ip)
     };
     let http_proxy_str = env.display_proxy();
     let diag_line = format_diag_line(
@@ -1298,7 +1285,7 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
                 Some(GatewayRouteMode::EchDirect)
             );
         let subtitle =
-            format_status_subtitle(prev.supported, mode, is_ech_active, &env, prev.vpn_yielded, &sticky_ip);
+            format_status_subtitle(prev.supported, mode, is_ech_active, &env, &sticky_ip);
         let http_proxy_str = env.display_proxy();
         let diag_line = format_diag_line(
             mode,
@@ -1334,6 +1321,18 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
     } else {
         reconcile_with_mode(mode)
     }
+}
+
+/// Coarse, point-in-time signals only. No IP, proxy credentials, or host names.
+pub(crate) fn diagnostic_route() -> Option<String> {
+    let snap = last_snapshot_lock().lock().unwrap();
+    if !snap.supported {
+        return None;
+    }
+    Some(format!(
+        "mode={},gateway={},proxyOrVpn={},tun={},fakeIp={}",
+        snap.mode, snap.active, snap.proxy_or_vpn_active, snap.tun_active, snap.upstream_fake_ip
+    ))
 }
 
 pub fn current_snapshot() -> EchDesktopSnapshot {
@@ -1441,18 +1440,13 @@ mod tests {
             (false, false)
         );
 
-        assert_eq!(
-            decide_should_use_ech(EchRoutingMode::EchPriority, &direct_env),
-            (true, false)
-        );
-        assert_eq!(
-            decide_should_use_ech(EchRoutingMode::EchPriority, &sys_proxy_env),
-            (true, false)
-        );
-        assert_eq!(
-            decide_should_use_ech(EchRoutingMode::EchPriority, &tun_env),
-            (false, true)
-        );
+        for pref in ["ech_priority", "direct_only", " ECH_PRIORITY "] {
+            let mode = EchRoutingMode::from_pref(pref);
+            assert_eq!(mode.as_str(), "smart_auto");
+            assert_eq!(decide_should_use_ech(mode, &direct_env), (true, false));
+            assert_eq!(decide_should_use_ech(mode, &sys_proxy_env), (false, false));
+            assert_eq!(decide_should_use_ech(mode, &tun_env), (false, false));
+        }
 
         assert_eq!(
             decide_should_use_ech(EchRoutingMode::SystemDefault, &direct_env),
@@ -1489,11 +1483,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_status_subtitle(true, EchRoutingMode::SmartAuto, false, &env, false, ""),
+            format_status_subtitle(true, EchRoutingMode::SmartAuto, false, &env, ""),
             "检测到代理/VPN · 已自动使用代理通道（关闭代理后自动启用直连）"
         );
         assert_eq!(
-            format_status_subtitle(true, EchRoutingMode::EchPriority, true, &env, false, "104.16.132.229"),
+            format_status_subtitle(true, EchRoutingMode::SmartAuto, true, &NetEnv { sys_proxy: false, ..env }, "104.16.132.229"),
             "已开启直连 (en0 · 固定边缘 104.16.132.229)"
         );
     }

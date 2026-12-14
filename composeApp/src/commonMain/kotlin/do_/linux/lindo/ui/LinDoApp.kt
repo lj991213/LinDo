@@ -6723,11 +6723,8 @@ internal fun LinDoApp(
                                     activeWebLoginUrl = null
                                     showSiteVerifySheet = false
                                     verificationFeedbackNotice = null
-                                    PlatformSessionRecovery.verifying = false
-                                    PlatformSessionRecovery.verifyPillVisible = false
-                                    PlatformSessionRecovery.forumConnection.clearIfNotChecking()
                                     PlatformWebLoginHost.armOneShotForceRefresh(false)
-                                    do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionUiPreservingSnooze()
+                                    PlatformSessionRecovery.returnFromUnchallengedPage()
                                     finishVerifyWaiters(VerificationDialogResult.OriginReachedWithoutChallenge)
                                 }
                             )
@@ -15125,6 +15122,8 @@ internal fun CommunityPostFloor(
 
     val floorVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastFloorVerifyVer by remember(post.id) { mutableIntStateOf(floorVerifyVer) }
+    val manualRetryVersion = PlatformSessionRecovery.manualRetryVersion
+    var lastManualRetry by remember(post.id) { mutableIntStateOf(manualRetryVersion) }
 
     LaunchedEffect(floorActionError) {
         if (floorActionError.isSiteVerificationError()) {
@@ -15278,12 +15277,14 @@ internal fun CommunityPostFloor(
         }
     }
 
-    LaunchedEffect(floorVerifyVer) {
-        if (floorVerifyVer > 0 && floorVerifyVer != lastFloorVerifyVer) {
-            lastFloorVerifyVer = floorVerifyVer
-            if (floorActionError.isSiteVerificationError()) {
-                floorActionError = null
-            }
+    LaunchedEffect(floorVerifyVer, manualRetryVersion) {
+        val passed = floorVerifyVer > 0 && floorVerifyVer != lastFloorVerifyVer
+        val returnedToBoost = showBoostComposer && manualRetryVersion != lastManualRetry
+        lastFloorVerifyVer = floorVerifyVer
+        lastManualRetry = manualRetryVersion
+        // A clean visit can unblock the button, never submit the draft.
+        if ((passed || returnedToBoost) && floorActionError.isSiteVerificationError()) {
+            floorActionError = null
         }
     }
 
@@ -19951,7 +19952,7 @@ private fun UserApiKeyAuthSheet(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SiteVerificationSheet(
+internal fun SiteVerificationSheet(
     restoreVersionProvider: () -> Int,
     onOpenBrowserVerify: () -> Unit,
     onRetryVerified: (Int) -> Unit,
@@ -19964,13 +19965,21 @@ private fun SiteVerificationSheet(
     LaunchedEffect(Unit) {
         PlatformSessionRecovery.verificationMessage = null
         val versionBeforeVerify = getRestoreVersion()
+        val retryBeforeVerify = PlatformSessionRecovery.manualRetryVersion
         try {
             val handler = PlatformSessionRecovery.verifySession
             if (handler == null) openWeb()
             else if (handler()) verified(versionBeforeVerify)
-            else { dismiss() }
+            // The modal has already handled OriginReachedWithoutChallenge. Treating
+            // its false result as another dismissal would immediately re-arm the pill.
+            else if (retryBeforeVerify == PlatformSessionRecovery.manualRetryVersion) dismiss()
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-        catch (_: Exception) { PlatformSessionRecovery.verificationMessage = "连接未完成，请重试"; dismiss() }
+        catch (_: Exception) {
+            if (retryBeforeVerify == PlatformSessionRecovery.manualRetryVersion) {
+                PlatformSessionRecovery.verificationMessage = "连接未完成，请重试"
+                dismiss()
+            }
+        }
     }
 }
 

@@ -541,6 +541,8 @@ internal object AndroidVerificationEnginePolicy {
     const val CHALLENGE_FALLBACK_URL: String = "https://linux.do/challenge"
     const val POST_CHALLENGE_SETTLE_WINDOW_MS: Long = 1_250L
     const val POST_CHALLENGE_SETTLE_MAX_BUDGET_MS: Long = 2_500L
+    // Only an ambiguous /challenge 404 has to wait for independent proof.
+    const val POST_CHALLENGE_SETTLE_404_BUDGET_MS: Long = 8_000L
     const val POST_CHALLENGE_SETTLE_POLL_MS: Long = 250L
 
     /**
@@ -574,32 +576,27 @@ internal object AndroidVerificationEnginePolicy {
             .toSet()
         private var lastObserved: String? = null
         private var stableSinceMs: Long = startedAtMs
+        var settledClearance: String? = null
+            private set
 
         fun evaluate(observedClearance: String?, nowMs: Long): Boolean =
             evaluateAll(listOfNotNull(observedClearance), nowMs)
 
         fun evaluateAll(observedClearances: List<String>, nowMs: Long): Boolean {
-            if ((nowMs - startedAtMs) >= maxBudgetMs) return true
+            settledClearance = null
+            val expired = (nowMs - startedAtMs) >= maxBudgetMs
             val cleaned = observedClearances.map { it.trim() }.filter { it.isNotEmpty() }
-            if (cleaned.isEmpty()) {
-                lastObserved = null
-                stableSinceMs = nowMs
-                return false
-            }
             // Prefer any fresh clearance value that was NOT present prior to verification
             // (handles undeletable stale CHIPS cookie lingering after a fresh clearance in getCookie()).
             val fresh = cleaned.lastOrNull { it !in initialCleanSet }
-            if (fresh == null) {
-                lastObserved = cleaned.last()
-                stableSinceMs = nowMs
-                return false
-            }
-            if (fresh != lastObserved) {
+            if (fresh == null || fresh != lastObserved) {
                 lastObserved = fresh
                 stableSinceMs = nowMs
-                return false
+            } else if (nowMs - stableSinceMs >= settleWindowMs) {
+                settledClearance = fresh
             }
-            return (nowMs - stableSinceMs) >= settleWindowMs
+            // Expiry stops polling. It does not prove the last observed value was stable.
+            return expired || settledClearance != null
         }
     }
 
@@ -696,7 +693,16 @@ internal object AndroidVerificationEnginePolicy {
         rawCookieHeader: String?,
         rawCookieInfos: List<String> = emptyList(),
         isChallenged: (String) -> Boolean
-    ): Boolean {
+    ): Boolean = hasUsableClearance(clearanceValues(rawCookieHeader, rawCookieInfos), emptySet(), isChallenged)
+
+    fun hasUsableClearance(
+        values: Collection<String>,
+        excluding: Set<String>,
+        isChallenged: (String) -> Boolean
+    ): Boolean = values.any { it.isNotBlank() && it !in excluding && !isChallenged(it) }
+
+    // Snapshot and post-navigation checks must include the same partitioned cookies.
+    fun clearanceValues(rawCookieHeader: String?, rawCookieInfos: List<String>): Set<String> {
         val allValues = LinkedHashSet<String>()
         rawCookieHeader.orEmpty().split(';').forEach { segment ->
             val trimmed = segment.trim()
@@ -712,7 +718,7 @@ internal object AndroidVerificationEnginePolicy {
                 pair.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(allValues::add)
             }
         }
-        return allValues.any { !isChallenged(it) }
+        return allValues
     }
 
     /**
@@ -874,6 +880,29 @@ internal object AndroidVerificationEnginePolicy {
         private var committedEpoch: Long = -1L
         private var finishedEpoch: Long = -1L
         private var pendingError: PendingHttpError? = null
+        private var challenge404Epoch = -1L
+        private var claimed404Epoch = -1L
+
+        private fun applyError(error: PendingHttpError) {
+            if (error.statusCode >= 400) failedEpoch = currentEpoch
+            if (error.challenged) challengedEpoch = currentEpoch
+            challenge404Epoch = if (error.statusCode == 404 && !error.challenged &&
+                error.normalizedUrl == currentUrl && isChallengeFallbackUrl(currentUrl)
+            ) currentEpoch else -1L
+        }
+
+        @Synchronized
+        fun isChallengeRoute404(epoch: Long): Boolean =
+            epoch > 0 && epoch == currentEpoch && epoch == challenge404Epoch && epoch != challengedEpoch
+
+        /** A 404 may precede onPageStarted. Never finish the previous challenged epoch for it. */
+        @Synchronized
+        fun claimChallengeRoute404(): Long? {
+            if (!isChallengeRoute404(currentEpoch) || claimed404Epoch == currentEpoch) return null
+            claimed404Epoch = currentEpoch
+            pendingError = null
+            return currentEpoch
+        }
 
         private fun normalizeNavigationUrl(rawUrl: String?): String {
             val cleaned = rawUrl?.trim().orEmpty().substringBefore('#')
@@ -900,8 +929,7 @@ internal object AndroidVerificationEnginePolicy {
             if (pending != null &&
                 (normalized.isEmpty() || pending.normalizedUrl.isEmpty() || pending.normalizedUrl == normalized)
             ) {
-                if (pending.statusCode >= 400) failedEpoch = currentEpoch
-                if (pending.challenged) challengedEpoch = currentEpoch
+                applyError(pending)
             }
             return currentEpoch
         }
@@ -912,35 +940,22 @@ internal object AndroidVerificationEnginePolicy {
         @Synchronized
         fun onMainFrameHttpError(url: String, statusCode: Int, challenged: Boolean) {
             val normalized = normalizeNavigationUrl(url)
-            val sameActiveUncommitted = currentEpoch > 0L &&
-                committedEpoch != currentEpoch &&
-                finishedEpoch != currentEpoch &&
+            val error = PendingHttpError(normalized, statusCode, challenged)
+            val followsChallenge = challengedEpoch == currentEpoch && !challenged &&
+                statusCode == 404 && isChallengeFallbackUrl(normalized)
+            val active = currentEpoch > 0L && finishedEpoch != currentEpoch && !followsChallenge &&
                 (currentUrl.isEmpty() || normalized.isEmpty() || currentUrl == normalized)
-            if (sameActiveUncommitted) {
-                // Alternate order (onPageStarted already fired before onReceivedHttpError):
-                // consume directly into currentEpoch and leave pendingError null so it can never leak
-                // into a follow-up navigation to the same URL if onPageFinished doesn't fire first.
-                if (statusCode >= 400) failedEpoch = currentEpoch
-                if (challenged) challengedEpoch = currentEpoch
-                pendingError = null
-            } else {
-                // Standard Chromium order (onReceivedHttpError arrives before onPageStarted at epoch 0,
-                // after commit/finish for a same-URL reload, or for a different URL): buffer for next onPageStarted.
-                pendingError = PendingHttpError(normalized, statusCode, challenged)
-                if (currentEpoch > 0L &&
-                    finishedEpoch != currentEpoch &&
-                    (currentUrl.isEmpty() || normalized.isEmpty() || currentUrl == normalized)
-                ) {
-                    if (statusCode >= 400) failedEpoch = currentEpoch
-                    if (challenged) challengedEpoch = currentEpoch
-                }
-            }
+            if (active) applyError(error)
+            // A committed document can still be showing while the next navigation fails.
+            // An error consumed before commit must not leak into a same-URL reload.
+            pendingError = if (active && committedEpoch != currentEpoch) null else error
         }
 
         @Synchronized
         fun onMainFrameNetworkError(epoch: Long) {
             if (epoch <= 0L || epoch != currentEpoch) return
             failedEpoch = epoch
+            challenge404Epoch = -1L
             pendingError = null
         }
 
@@ -955,7 +970,10 @@ internal object AndroidVerificationEnginePolicy {
             if (epoch <= 0L || epoch != currentEpoch) return
             committedEpoch = epoch
             finishedEpoch = epoch
-            pendingError = null
+            // A late finish of the challenge page must not discard the next navigation's 404.
+            val next = pendingError
+            if (next == null || next.statusCode != 404 || next.challenged ||
+                !isChallengeFallbackUrl(next.normalizedUrl)) pendingError = null
         }
 
         @Synchronized
@@ -3899,6 +3917,21 @@ object LinuxDoRepository {
 
     internal fun isBackgroundReadWaiting(nowMs: Long): Boolean = nowMs < backgroundReadWaitUntilMs.get()
 
+    private val Headers.rateLimitReset: String?
+        get() = this["X-RateLimit-Reset"]?.takeIf { it.isNotBlank() }
+            ?: this["RateLimit-Reset"]?.takeIf { it.isNotBlank() }
+            ?: this["X-Rate-Limit-Reset"]
+
+    internal fun recordHttpRateLimit(headers: Headers, body: String, isRead: Boolean, isBackground: Boolean) {
+        val challenge = headers["cf-mitigated"]?.contains("challenge", ignoreCase = true) == true
+        val retry = NetworkPolicyEngine.effectiveRetryAfter(
+            429, headers["Retry-After"].orEmpty(), headers.rateLimitReset.orEmpty()
+        ).ifBlank { null }
+        if (isRead && isBackground && !challenge) recordBackgroundReadRateLimit(retry, body)
+        if (!shouldRecordGlobalServerRateLimit(isRead, isBackground, challenge, body)) return
+        if (challenge) noteChallengeRateLimitHit(retry) else recordServerRateLimit(retry, body)
+    }
+
     internal fun recordBackgroundReadRateLimit(retryAfter: String?, body: String?) {
         val now = System.currentTimeMillis()
         val wait = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now) ?: return
@@ -4076,12 +4109,17 @@ object LinuxDoRepository {
             val csrfMode = diagSink?.csrfMode?.takeIf { it.isNotBlank() }
                 ?: if (!cachedCsrfToken.isNullOrBlank()) "cached" else "none"
             val refPath = diagSink?.refPath?.takeIf { it.isNotBlank() } ?: extractSafeRefererPath(headers)
-            val cfRay = diagSink?.cfRay?.takeIf { it.isNotBlank() } ?: "none"
-            val retryAfter = diagSink?.retryAfter?.takeIf { it.isNotBlank() } ?: "none"
+            val evidence = diagSink?.challengeEvidence() ?: "challengeSource=client"
+            val ref = LinDoDiagnosticLogger.normalizePathForTelemetry(refPath)
+            val request = diagSink?.requestTag ?: "unknown"
+            // This is a policy decision for the response logged above, not another HTTP exchange.
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.NETWORK,
                 "BackgroundChallenge",
-                "${method.uppercase()} ${LinDoDiagnosticLogger.sanitizeUrl(url)} -> HTTP $status [cfMitigated=challenge, cfRay=$cfRay, retryAfter=$retryAfter] (bg=true, cf=$cfTag, rt=$hasRt, csrf=$csrfMode, ref=$refPath, hasCf=$hasHealthyCf, streak=${decision.streak}, writeStreak=${decision.writeStreak}, prewarm=${decision.requestPrewarm})"
+                "request=$request operation=${method.uppercase()} ${LinDoDiagnosticLogger.normalizePathForTelemetry(url)} " +
+                    "status=$status $evidence bg=true cf=$cfTag rt=$hasRt csrf=$csrfMode ref=$ref " +
+                    "hasCf=$hasHealthyCf streak=${decision.streak} writeStreak=${decision.writeStreak} " +
+                    "prewarmRequested=${decision.requestPrewarm && status != 429}"
             )
         }
         if (decision.requestPrewarm && status != 429) {
@@ -4283,7 +4321,7 @@ object LinuxDoRepository {
         if (extraHeaders["Discourse-Background"] == "true" && url.startsWith("https://linux.do/")) {
             val nowMs = System.currentTimeMillis()
             if (isBackgroundReadWaiting(nowMs)) {
-                return@read if (preserveFailure) 429 to """{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}""" else null
+                return@read if (preserveFailure) localRateLimitResponse() else null
             }
             if (nowMs < backgroundChallengeUntilMs.get()) {
                 return@read if (preserveFailure) 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}cooldown" else null
@@ -4379,6 +4417,18 @@ object LinuxDoRepository {
 
         val isForegroundRequest = mergedHeaders["Discourse-Background"] != "true"
         val isSilentTiming = url.contains("/topics/timings")
+        fun backgroundPause(): Pair<Int, String>? {
+            if (explicitAuthExchange || isForegroundRequest || !NetworkRecoveryPolicy.enabled ||
+                !url.startsWith("https://linux.do/")) return null
+            val now = System.currentTimeMillis()
+            return when {
+                (isReadMethod || isSilentTiming) && isBackgroundChallengeCooldownActive(now) ->
+                    403 to "${CF_MITIGATED_CHALLENGE_PREFIX}cooldown"
+                isBackgroundReadWaiting(now) -> localRateLimitResponse()
+                else -> null
+            }
+        }
+        backgroundPause()?.let { return@withContext if (preserveFailure) it else null }
         val deadline = CallDeadline.forRequest(isRead = isReadMethod, isBackground = !isForegroundRequest)
         val attemptBudget = AttemptBudget(method = method)
         val reqPriority = when {
@@ -4434,6 +4484,8 @@ object LinuxDoRepository {
                 return@withContext null
             }
             if (!explicitAuthExchange) {
+                // A cooldown may have started while queued. Don't spend a shared slot on a skipped poll.
+                backgroundPause()?.let { return@withContext if (preserveFailure) it else null }
                 val pacerCost = 1.0
                 val windowDelayMs = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
                 val bucketDelayMs = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = pacerCost)
@@ -4451,21 +4503,8 @@ object LinuxDoRepository {
             if (isForegroundRequest) {
                 foregroundEnteredNetwork = true
             }
-            // 排队等待 priorityGate / pacer 期间，若另一条并发后台请求刚撞到 Cloudflare 429/403 挑战并置起冷却，
-            // 此处二次复检，避免后台只读刷新（如 /notifications.json、/chat/api/me/channels）或静默阅读心跳 (/topics/timings) 醒来后继续补刀。
-            if (NetworkRecoveryPolicy.enabled &&
-                !explicitAuthExchange &&
-                !isForegroundRequest &&
-                url.startsWith("https://linux.do/")
-            ) {
-                val nowAfterWait = System.currentTimeMillis()
-                if ((isReadMethod || isSilentTiming) && isBackgroundChallengeCooldownActive(nowAfterWait)) {
-                    return@withContext if (preserveFailure) 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}cooldown" else null
-                }
-                if (isBackgroundReadWaiting(nowAfterWait)) {
-                    return@withContext if (preserveFailure) 429 to """{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}""" else null
-                }
-            }
+            // Recheck after pacing as well, before the WebView or HTTP client can send.
+            backgroundPause()?.let { return@withContext if (preserveFailure) it else null }
             if (UserApiKeyAuthManager.requireBrowserTransportOnly && UserApiKeyAuthManager.webViewHttpExecutor == null) {
                 return@withContext null
             }
@@ -4475,6 +4514,7 @@ object LinuxDoRepository {
                 val executor = UserApiKeyAuthManager.webViewHttpExecutor ?: return null
                 val startMs = System.currentTimeMillis()
                 lastWebViewDiagReason = null
+                val routeAtStart = EchRoutingPolicy.snapshot
                 val diagSink = BridgeCallDiagSink()
                 lastWebViewDiagSink = diagSink
                 return try {
@@ -4526,7 +4566,18 @@ object LinuxDoRepository {
                     val isExpectedUnsupportedMessageBus = result?.first == 404 &&
                         url.contains("/message-bus/", ignoreCase = true) &&
                         !looksLikeCloudflareChallenge(result.second)
-                    if (!isSilentTiming && !isLocalSyntheticPause && !isExpectedOtpRedirect && !isExpectedUnsupportedMessageBus && (result == null || !isExpectedResponse(result.first, result.second))) {
+                    val rejectedTiming = isSilentTiming && (result?.first == 403 || result?.first == 429)
+                    if (diagSink.csrfMode == "shared" && diagSink.targetDispatched == false) {
+                        // One wire sample belongs to the refresh owner. Still report
+                        // each blocked operation without counting the same HTTP failure twice.
+                        LinDoDiagnosticLogger.info(
+                            DiagnosticCategory.NETWORK, "SharedCsrf",
+                            "会话凭证预请求失败，未发出操作",
+                            "operation=$method ${LinDoDiagnosticLogger.normalizePathForTelemetry(url)} " +
+                                "sharedStatus=${result?.first ?: 0} ${diagSink.formatCompactMeta()}"
+                        )
+                    } else if ((!isSilentTiming || rejectedTiming) && !isLocalSyntheticPause && !isExpectedOtpRedirect &&
+                        !isExpectedUnsupportedMessageBus && (result == null || !isExpectedResponse(result.first, result.second))) {
                         val cleanSnippet = when {
                             result != null -> result.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)
                             zeroBody != null && !zeroBody.startsWith("[BRIDGE_DIAG:") -> zeroBody
@@ -4543,22 +4594,27 @@ object LinuxDoRepository {
                             diagSink.csrfMode = if (!cachedCsrfToken.isNullOrBlank()) "cached" else "none"
                         }
                         if (diagSink.refPath.isNullOrBlank()) {
-                            diagSink.refPath = extractSafeRefererPath(overrideHeaders)
+                            diagSink.refPath = LinDoDiagnosticLogger.normalizePathForTelemetry(extractSafeRefererPath(overrideHeaders))
                         }
                         if (diagSink.isBackground == null) {
                             diagSink.isBackground = overrideHeaders["Discourse-Background"].equals("true", ignoreCase = true)
                         }
+                        val preflight = diagSink.responseSource == "csrf"
                         val combinedMeta = listOfNotNull(
+                            if (preflight) "operation=$method ${LinDoDiagnosticLogger.normalizePathForTelemetry(url)}" else null,
                             sessionCheck?.let { "sessionCheck=$it" },
                             diagSink.formatCompactMeta().takeIf { it.isNotBlank() },
                             "challengeBody=true".takeIf { looksLikeCloudflareChallenge(cleanSnippet) },
                             diagMeta
                         ).joinToString(" | ").takeIf { it.isNotBlank() }
                         LinDoDiagnosticLogger.recordHttpFailure(
-                            method = method,
-                            url = url,
+                            method = if (preflight) "GET" else method,
+                            url = if (preflight) "https://linux.do/session/csrf.json" else url,
                             statusCode = result?.first ?: 0,
                             transport = "WebView",
+                            routeAtStart = routeAtStart,
+                            inferredChallenge = looksLikeCloudflareChallenge(result?.second),
+                            rateLimitReset = diagSink.rateLimitReset,
                             elapsedMs = elapsedMs,
                             cfMitigated = if (diagSink.challengeHeader) "challenge" else null,
                             cfRay = diagSink.cfRay,
@@ -4568,7 +4624,7 @@ object LinuxDoRepository {
                             retryAfter = diagSink.retryAfter,
                             server = diagSink.server
                         )
-                    } else if (!isSilentTiming && !isLocalSyntheticPause && result != null) {
+                    } else if (!isLocalSyntheticPause && result != null && !isSilentTiming) {
                         LinDoDiagnosticLogger.recordHttpObservation(
                             method = method,
                             url = url,
@@ -4590,6 +4646,8 @@ object LinuxDoRepository {
                             statusCode = 0,
                             transport = "WebView",
                             elapsedMs = System.currentTimeMillis() - startMs,
+                            routeAtStart = routeAtStart,
+                            diagnosticMeta = diagSink.formatCompactMeta(),
                             error = err
                         )
                     }
@@ -4681,10 +4739,10 @@ object LinuxDoRepository {
                         if (!connectionProbe && isReadMethod && mergedHeaders.containsKey("Discourse-Logged-In") && !isAuthOnlyReadUrl(url)) {
                             val guestHeaders = mergedHeaders.toMutableMap().apply { remove("Discourse-Logged-In") }
                             val strippedRetry = callWebView(guestHeaders)
-                            // Only adopt the guest-header fallback when stripping Discourse-Logged-In actually
-                            // recovers a public read; keep the original 403 not_logged_in on restricted endpoints
-                            // instead of overwriting it with 403 invalid_access.
-                            if (strippedRetry != null && isExpectedResponse(strippedRetry.first, strippedRetry.second)) {
+                            // Keep the original auth error for restricted topics, but never discard
+                            // a real 429 from the second request or retry it as a login failure.
+                            if (strippedRetry != null && (isExpectedResponse(strippedRetry.first, strippedRetry.second) ||
+                                    (NetworkRecoveryPolicy.enabled && strippedRetry.first == 429))) {
                                 candidate = strippedRetry
                             }
                         }
@@ -4807,6 +4865,7 @@ object LinuxDoRepository {
             var lastResponse: Pair<Int, String>? = null
             for (attempt in 0 until maxReadAttempts) {
                 val attemptStartMs = System.currentTimeMillis()
+                val attemptRoute = EchRoutingPolicy.snapshot
                 val rateLimitEpochAtDispatch = rateLimitEpoch.get()
                 try {
                     val cfTlsBoundCookies = setOf("cf_clearance", "__cf_bm", "_cfuvid", "cf_chl_rc_i", "cf_chl_rc_ni")
@@ -4879,7 +4938,8 @@ object LinuxDoRepository {
                         val retryStatus = retryResponse.status.value
                         val retryDecorated = decorateOkHttpChallengeBody(retryStatus, retryResponse.headers, retryResponse.bodyAsText())
                         if (isForegroundRequest && retryStatus != 429 && looksLikeCloudflareChallenge(retryDecorated.first)) noteChallengeHit()
-                        if (isExpectedResponse(retryStatus, retryDecorated.first)) {
+                        if (isExpectedResponse(retryStatus, retryDecorated.first) ||
+                            (NetworkRecoveryPolicy.enabled && retryStatus == 429)) {
                             response = retryResponse
                             status = retryStatus
                             text = retryDecorated.first
@@ -4893,23 +4953,7 @@ object LinuxDoRepository {
                     // Include a 429 returned by an authentication/CSRF recovery request as well (excluding background /topics/timings
                     // and action-only Discourse JSON write 429s that carry per-action 30m-24h cooldowns).
                     if (!isSilentTiming && status == 429 && NetworkRecoveryPolicy.enabled) {
-                        val isCfChallenge429 = cfMitigated?.contains("challenge", ignoreCase = true) == true
-                        if (isReadMethod && !isForegroundRequest && !isCfChallenge429) {
-                            recordBackgroundReadRateLimit(response.headers["Retry-After"], text)
-                        }
-                        if (shouldRecordGlobalServerRateLimit(
-                                isRead = isReadMethod,
-                                isBackground = !isForegroundRequest,
-                                isChallengeMitigated = isCfChallenge429,
-                                body = text
-                            )
-                        ) {
-                            if (isCfChallenge429) {
-                                noteChallengeRateLimitHit(response.headers["Retry-After"])
-                            } else {
-                                recordServerRateLimit(response.headers["Retry-After"], text)
-                            }
-                        }
+                        recordHttpRateLimit(response.headers, text, isReadMethod, isBackground = !isForegroundRequest)
                     }
                     // 避免在已挂载 WebView 的平台上，用 OkHttp 缺少 cf_clearance 触发的 Cloudflare HTML 403 覆盖真实响应
                     val trimmedBody = text.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX).trimStart()
@@ -4949,7 +4993,7 @@ object LinuxDoRepository {
                         }
                         return@withContext status to text
                     }
-                    if (!isSilentTiming) {
+                    if (!isSilentTiming || status == 403 || status == 429) {
                         val okWin = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
                         val okCfTag = LinDoDiagnosticLogger.secretTag("cf", okWin["cf_clearance"]?.value)
                         val okHasRt = okWin["_rt"]?.value?.isNotBlank() == true
@@ -4958,7 +5002,7 @@ object LinuxDoRepository {
                             !cachedCsrfToken.isNullOrBlank() -> "cached"
                             else -> "none"
                         }
-                        val okRef = extractSafeRefererPath(requestHeaders)
+                        val okRef = LinDoDiagnosticLogger.normalizePathForTelemetry(extractSafeRefererPath(requestHeaders))
                         val okRetryAfter = response.headers["Retry-After"]
                         val okServer = response.headers["Server"]
                         val okMeta = "cf=$okCfTag rt=$okHasRt csrf=$okCsrfMode retryAfter=${okRetryAfter?.ifBlank { null } ?: "none"} ref=$okRef bg=${!isForegroundRequest}"
@@ -4968,7 +5012,10 @@ object LinuxDoRepository {
                             statusCode = status,
                             transport = "OkHttp#${attempt + 1}",
                             elapsedMs = System.currentTimeMillis() - attemptStartMs,
-                            cfMitigated = cfMitigated ?: if (looksLikeCloudflareChallenge(text)) "challenge-html" else null,
+                            cfMitigated = cfMitigated,
+                            inferredChallenge = looksLikeCloudflareChallenge(text),
+                            routeAtStart = attemptRoute,
+                            rateLimitReset = response.headers.rateLimitReset,
                             cfRay = cfRay,
                             responseSnippet = trimmedBody,
                             diagnosticMeta = okMeta,
@@ -7138,8 +7185,7 @@ object LinuxDoRepository {
     }
 
     internal fun diagnosticSender(): String? = UserApiKeyAuthManager.currentUser?.username?.takeIf {
-        UserApiKeyAuthManager.isAuthorized() && it.isNotBlank() && it != "linuxdo_user" &&
-            !it.equals(AuthorFeedbackSpec.AUTHOR_USERNAME, ignoreCase = true)
+        UserApiKeyAuthManager.isAuthorized() && it.isNotBlank() && it != "linuxdo_user"
     }
 
     internal suspend fun sendDiagnosticReport(
@@ -7194,7 +7240,7 @@ object LinuxDoRepository {
                 val chat = channel?.get("chatable") as? JsonObject
                 val users = chat?.get("users") as? JsonArray
                 val peer = users?.singleOrNull() as? JsonObject
-                // The direct-message serializer excludes the sender. Never trust a title or a cached room.
+                // Require one explicit recipient even for a self DM. Never guess from a title or cached room.
                 if (id == null || id <= 0 || channel["chatable_type"]?.jsonPrimitive?.contentOrNull != "DirectMessage" ||
                     chat?.get("group") != JsonPrimitive(false) ||
                     !peer?.get("username")?.jsonPrimitive?.contentOrNull.equals(author, ignoreCase = true)

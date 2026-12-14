@@ -136,6 +136,7 @@ import {
   ConfirmDialog,
   DesktopUpdateModal,
   DesktopUpdateNotice,
+  createDiscoverSession,
   DiscoverView,
   GlobalSearchModal,
   GuestLoginGuideModal,
@@ -490,7 +491,10 @@ export const App: React.FC = () => {
     activityFilter: "pending";
     nonce: number;
   } | null>(null);
-  const [feedCollapsed, setFeedCollapsed] = useState(false);
+  const [feedCollapsedState, setFeedCollapsed] = useState(false);
+  const isWideLayout = windowWidth >= 860;
+  const discoverReading = currentTab === "DISCOVER" && narrowShowingReader && (isWideLayout || !!activeSummary);
+  const feedCollapsed = feedCollapsedState && (currentTab !== "DISCOVER" || (isWideLayout && discoverReading));
   const feedCollapsedRef = useRef(feedCollapsed);
   feedCollapsedRef.current = feedCollapsed;
   // Right reader pane is collapsed by default (no topic open) and tracked PER split tab so a topic
@@ -504,12 +508,16 @@ export const App: React.FC = () => {
   // True only when the user explicitly collapsed HOME's right pane (so `autoOpenFirstTopic` stays quiet).
   const homeReaderManuallyCollapsedRef = useRef(false);
   const msgReaderManuallyCollapsedRef = useRef(false);
-  const readerCollapsed = currentTab === "MESSAGES" ? msgReaderCollapsed : homeReaderCollapsed;
+  // The reader is shared with Home, but entering Discover starts with its full list.
+  const readerCollapsed = currentTab === "DISCOVER" ? !discoverReading || !isWideLayout
+    : currentTab === "MESSAGES" ? msgReaderCollapsed : homeReaderCollapsed;
   const readerCollapsedRef = useRef(readerCollapsed);
   readerCollapsedRef.current = readerCollapsed;
   const setReaderCollapsed = useCallback(
     (next: boolean) => {
-      if (currentTab === "MESSAGES") {
+      if (currentTab === "DISCOVER") {
+        setNarrowShowingReader(!next);
+      } else if (currentTab === "MESSAGES") {
         msgReaderManuallyCollapsedRef.current = next;
         setMsgReaderCollapsed(next);
       } else {
@@ -566,6 +574,7 @@ export const App: React.FC = () => {
   }, [pauseTimings]);
   const homeReady = homeReadyAccount === (currentUser?.username ?? "");
   const communityOwner = isAuthorized ? currentUser?.username ?? "" : "";
+  const discoverSession = useMemo(createDiscoverSession, [communityOwner, isAuthorized]);
   const [panel, setPanel] = useState<{ owner: string; route: CommunityRoute } | null>(null);
   const community = !switchingBusy && panel?.owner === communityOwner ? panel.route : null;
   const setCommunity = useCallback((route: CommunityRoute | null) => {
@@ -662,9 +671,10 @@ export const App: React.FC = () => {
     }
   }, [selectedTag]);
 
-  const isWideLayout = windowWidth >= 860;
+  const readingForum = currentTab === "HOME" || discoverReading;
+  const splitWorkspace = isWideLayout && (readingForum || currentTab === "MESSAGES");
   const visibleTopic = isWideLayout
-    ? (currentTab === "HOME" ? activeSummary : currentTab === "MESSAGES" ? msgSummary : null)
+    ? (readingForum ? activeSummary : currentTab === "MESSAGES" ? msgSummary : null)
     : (narrowShowingReader ? activeSummary : null);
   const viewingMessage = isWideLayout && currentTab === "MESSAGES";
   const visibleDetail = viewingMessage ? msgDetail : activeDetail;
@@ -706,7 +716,7 @@ export const App: React.FC = () => {
 
   const inMainApp = isAuthorized || isGuestMode;
   const visibleReader = useRef(false);
-  visibleReader.current = currentTab === "HOME" && (isWideLayout || narrowShowingReader);
+  visibleReader.current = readingForum && (isWideLayout || narrowShowingReader);
   useEffect(() => {
     if (isAuthorized) return;
     const target = guestTarget.current;
@@ -720,7 +730,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const wasNarrow = !prevWideLayoutRef.current;
     prevWideLayoutRef.current = isWideLayout;
-    if (wasNarrow && isWideLayout && narrowShowingReader && activeSummary && currentTab !== "HOME") {
+    if (wasNarrow && isWideLayout && narrowShowingReader && activeSummary && !readingForum) {
       setCurrentTab("HOME");
     }
     // The reader panes default to collapsed; keep an already-open topic visible after widening the window.
@@ -728,7 +738,7 @@ export const App: React.FC = () => {
       if (activeSummary && !homeReaderManuallyCollapsedRef.current) setHomeReaderCollapsed(false);
       if (msgSummary && !msgReaderManuallyCollapsedRef.current) setMsgReaderCollapsed(false);
     }
-  }, [isWideLayout, narrowShowingReader, activeSummary, msgSummary, currentTab]);
+  }, [isWideLayout, narrowShowingReader, activeSummary, msgSummary, readingForum]);
 
   const uiVisualMode = useMemo(
     () =>
@@ -1101,7 +1111,7 @@ export const App: React.FC = () => {
       if (!opts?.inPlace) {
         homeReaderManuallyCollapsedRef.current = false;
         if (homeReaderCollapsedRef.current) {
-          if (isWideLayout && currentTab === "HOME") triggerPaneAnim("reader");
+          if (isWideLayout && readingForum) triggerPaneAnim("reader");
           setHomeReaderCollapsed(false);
         }
       }
@@ -1113,7 +1123,7 @@ export const App: React.FC = () => {
         opts?.onlyOp == null &&
         opts?.summary == null &&
         isWideLayout &&
-        currentTab === "HOME" &&
+        readingForum &&
         activeSummary?.id === topic.id &&
         activeDetail?.id === topic.id &&
         !readerError
@@ -1396,6 +1406,7 @@ export const App: React.FC = () => {
       preferences.keepOpenTopics, tabViews, positions,
       activeDetail?.id,
       activeSummary?.id,
+      readingForum,
       currentTab,
       handleFloorSeen,
       isAuthorized,
@@ -1671,7 +1682,7 @@ export const App: React.FC = () => {
     ) => {
       const effectiveFloor = postNumber && postNumber > 0 ? postNumber : focusFooter ? 1 : null;
       const summary = makeSummaryById(topicId, fallbackTitle, effectiveFloor ?? undefined);
-      if (isWideLayout) setCurrentTab("HOME");
+      if (isWideLayout && !discoverReading) setCurrentTab("HOME");
       openTopic(summary, {
         floor: effectiveFloor,
         highlightFloor: Boolean(effectiveFloor && (effectiveFloor > 1 || focusFooter)),
@@ -1679,7 +1690,7 @@ export const App: React.FC = () => {
         focusFooter,
       });
     },
-    [isWideLayout, makeSummaryById, openTopic]
+    [isWideLayout, discoverReading, makeSummaryById, openTopic]
   );
 
   const openMessageTopicById = useCallback(
@@ -2071,7 +2082,7 @@ export const App: React.FC = () => {
     const railW = platform === "macos" ? 76 : 72;
     const vw = window.innerWidth || 1080;
     const el = leftPaneRef.current;
-    if (el && isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") && !feedCollapsed) {
+    if (el && splitWorkspace && !feedCollapsed) {
       const r = el.getBoundingClientRect();
       if (r.width > 120) {
         if (readerCollapsed && r.width > 820) {
@@ -2086,7 +2097,7 @@ export const App: React.FC = () => {
       return { left: railW, width: avail };
     }
     return { left: railW, width: Math.min(440, avail) };
-  }, [platform, isWideLayout, currentTab, feedCollapsed, readerCollapsed]);
+  }, [platform, isWideLayout, splitWorkspace, feedCollapsed, readerCollapsed]);
 
   const unpinTopic = useCallback(
     (topicId: number) => {
@@ -2275,7 +2286,7 @@ export const App: React.FC = () => {
     const readerVisible = isWideLayout || narrowShowingReader;
     const blocked = verificationBlocked.current;
     const narrowReaderOverlay = !isWideLayout && narrowShowingReader;
-    if ((currentTab === "HOME" || narrowReaderOverlay) && readerVisible &&
+    if ((readingForum || narrowReaderOverlay) && readerVisible &&
         blocked.reader && activeSummary && readerError && !readerLoading) {
       const epoch = currentRecoveryEpoch();
       await openTopic(activeSummary, { floor: targetFloor, inPlace: true, onlyOp: onlyOpFilter, summary: summaryFilter, forceRefresh: true, trackVisit: false });
@@ -2897,14 +2908,16 @@ export const App: React.FC = () => {
     [currentSort, pendingNewCount, applyPendingNewTopicsNow, loadFeed]
   );
 
-  const canToggleFeed = isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") &&
+  const canToggleFeed = splitWorkspace &&
     (feedCollapsed || Boolean(visibleTopic));
-  const canToggleReader = isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES");
+  // A collapsed Discover reader is unmounted. Keep its reopen control reachable
+  // without mounting or polling the hidden reader.
+  const canToggleReader = splitWorkspace || (isWideLayout && currentTab === "DISCOVER");
   useEffect(() => {
-    if (feedCollapsed && isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") && !visibleTopic) {
+    if (feedCollapsed && splitWorkspace && !visibleTopic) {
       setFeedCollapsed(false);
     }
-  }, [feedCollapsed, isWideLayout, currentTab, visibleTopic]);
+  }, [feedCollapsed, splitWorkspace, visibleTopic]);
   const toggleFeedCollapse = useCallback(() => {
     if (!canToggleFeed) return;
     triggerPaneAnim("feed");
@@ -2987,8 +3000,7 @@ export const App: React.FC = () => {
         !e.shiftKey &&
         (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
         inMainApp &&
-        isWideLayout &&
-        (currentTab === "HOME" || currentTab === "MESSAGES") &&
+        canToggleReader &&
         !hasBlockingOverlay &&
         !isEditableNode(e.target) &&
         !isEditableNode(document.activeElement)
@@ -2997,7 +3009,7 @@ export const App: React.FC = () => {
         foldSplitDirection(e.key === "ArrowLeft" ? "left" : "right");
         return;
       }
-      if (mod && (e.key === "\\" || e.key === "|") && inMainApp && isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES")) {
+      if (mod && (e.key === "\\" || e.key === "|") && inMainApp && splitWorkspace) {
         e.preventDefault();
         if (e.shiftKey) toggleReaderCollapse();
         else toggleFeedCollapse();
@@ -3005,7 +3017,7 @@ export const App: React.FC = () => {
         mod &&
         e.key === "[" &&
         inMainApp &&
-        (isWideLayout ? currentTab === "HOME" || currentTab === "MESSAGES" : narrowShowingReader)
+        (isWideLayout ? splitWorkspace : narrowShowingReader)
       ) {
         const hasHistory =
           isWideLayout && currentTab === "MESSAGES"
@@ -3014,6 +3026,9 @@ export const App: React.FC = () => {
         if (hasHistory) {
           e.preventDefault();
           goBackInReaderHistory();
+        } else if (isWideLayout && discoverReading) {
+          e.preventDefault();
+          toggleReaderCollapse();
         } else if (!isWideLayout && narrowShowingReader) {
           e.preventDefault();
           setNarrowShowingReader(false);
@@ -3035,8 +3050,9 @@ export const App: React.FC = () => {
           );
       } else if (mod && e.key.toLowerCase() === "r" && inMainApp) {
         e.preventDefault();
-        loadFeed();
-        if ((currentTab === "HOME" || (!isWideLayout && narrowShowingReader)) && activeSummary) {
+        if (currentTab === "DISCOVER") setDiscoverManualRefreshNonce(n => n + 1);
+        else loadFeed();
+        if ((readingForum || (!isWideLayout && narrowShowingReader)) && activeSummary) {
           openTopic(activeSummary, { floor: targetFloor, forceRefresh: true });
         } else if (currentTab === "MESSAGES" && msgSummary) {
           openMessageTopic(msgSummary, { floor: msgTargetFloor, forceRefresh: true });
@@ -3065,6 +3081,9 @@ export const App: React.FC = () => {
   }, [
     inMainApp,
     isWideLayout,
+    readingForum,
+    splitWorkspace,
+    canToggleReader,
     narrowShowingReader,
     isAuthorized,
     selectedCategoryId,
@@ -3527,7 +3546,7 @@ export const App: React.FC = () => {
         setNarrowShowingReader(false);
         setFeedCollapsed(false);
         // No topic left on the right: collapse the empty reader pane (user can re-expand manually).
-        if (isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES")) {
+        if (splitWorkspace) {
           if (!readerCollapsedRef.current) triggerPaneAnim("reader");
           if (currentTab === "MESSAGES") setMsgReaderCollapsed(true);
           else setHomeReaderCollapsed(true);
@@ -3936,6 +3955,7 @@ export const App: React.FC = () => {
                 return;
               }
               lastHomeTabClickAtRef.current = 0;
+              if (tab === "DISCOVER") setFeedCollapsed(false);
               if (tab === "MESSAGES" && !msgSummary) setFeedCollapsed(false);
               if (tab === "HOME" && !activeSummary) setFeedCollapsed(false);
               if (preferences.keepOpenTopics && visibleTopic) {
@@ -3973,51 +3993,7 @@ export const App: React.FC = () => {
 
           {/* 右侧主内容分栏容器 */}
           <div ref={splitContainerRef} className="relative flex flex-1 min-w-0 h-full">
-            {currentTab === "DISCOVER" ? (
-              <DiscoverView
-                categories={categories}
-                isAuthorized={isAuthorized}
-                sectionOrder={preferences.discoverSectionOrder}
-                onSelectTopic={(t) => {
-                  setHomeReaderHistory([]);
-                  if (isWideLayout) setCurrentTab("HOME");
-                  openTopic(t);
-                }}
-                onSelectCategoryInHome={(catId) => {
-                  const decision = resolveRestrictedCategorySelection(catId, categories, isAuthorized);
-                  if (decision.blocked) {
-                    requestGuestLogin(decision.prompt.title, decision.prompt.subtitle, catId ? {kind:"category",id:catId} : undefined);
-                    return;
-                  }
-                  setSelectedCategoryId(catId);
-                  setCurrentTab("HOME");
-                }}
-                onSelectTagInHome={(tg) => {
-                  setSelectedTag(tg);
-                  setCurrentTab("HOME");
-                }}
-                onOpenGlobalSearch={() => setShowGlobalSearch(true)}
-                onOpenPortalUrl={(url, requiresAuth, gTitle, gSub) => {
-                  if (requiresAuth && !isAuthorized) {
-                    requestGuestLogin(gTitle, gSub);
-                  } else if (/^https?:\/\/linux\.do\/badges\/?$/i.test(url.trim())) {
-                    setShowSiteBadgesModal(true);
-                  } else if (url === "https://linux.do/apps") {
-                    setCommunity({ page: "apps" });
-                  } else if (url === "https://wiki.linux.do/") {
-                    setCommunity({ page: "wiki" });
-                  } else if (url.includes("linux.do")) {
-                    handleOpenInAppUrl(url);
-                  } else {
-                    openUrl(url);
-                  }
-                }}
-                lastVerifiedAtMs={lastVerifiedAtMs}
-                onTriggerVerify={handleReactiveVerify}
-                manualRefreshNonce={discoverManualRefreshNonce}
-                onRefreshStateChange={setDiscoverRefreshState}
-              />
-            ) : currentTab === "PROFILE" ? (
+            {currentTab === "PROFILE" ? (
               <ProfileSettingsView
                 onDiagnosticChat={channel => setCommunity({page: "chat", channel})}
                 isAuthorized={isAuthorized}
@@ -4087,7 +4063,7 @@ export const App: React.FC = () => {
                 lastVerifiedAtMs={lastVerifiedAtMs}
                 onTriggerVerify={handleReactiveVerify}
               />
-            ) : isWideLayout ? (
+            ) : isWideLayout || currentTab === "DISCOVER" ? (
               (() => {
                 const railWidthPx = platform === "macos" ? 76 : 72;
                 const workspaceWidthPx = Math.max(320, windowWidth - railWidthPx);
@@ -4100,7 +4076,7 @@ export const App: React.FC = () => {
                 const lockRightInnerWidth = !isDraggingSplit && (readerCollapsed || paneAnimKind === "reader");
                 return (
               <>
-                {/* 宽屏左栏：首页话题流 或 消息中心（收起右栏时丝滑居中，收起左栏时锁定宽度 GPU 位移零重排） */}
+                {/* 左栏：首页话题流、发现或消息中心（收起右栏时丝滑居中，收起左栏时锁定宽度 GPU 位移零重排） */}
                 <div
                   ref={leftPaneRef}
                   data-pane="left"
@@ -4136,7 +4112,52 @@ export const App: React.FC = () => {
                           }
                     }
                   >
-                  {currentTab === "MESSAGES" ? (
+                  {currentTab === "DISCOVER" ? (
+                    <DiscoverView
+                      key={communityOwner}
+                      session={discoverSession}
+                      readerCollapsed={readerCollapsed}
+                      onToggleReaderCollapse={canToggleReader ? toggleReaderCollapse : undefined}
+                      selectedTopicId={discoverReading ? activeSummary?.id : undefined}
+                      categories={categories}
+                      isAuthorized={isAuthorized}
+                      sectionOrder={preferences.discoverSectionOrder}
+                      onSelectTopic={handleSelectTopicFromHomeWide}
+                      onSelectCategoryInHome={(catId) => {
+                        const decision = resolveRestrictedCategorySelection(catId, categories, isAuthorized);
+                        if (decision.blocked) {
+                          requestGuestLogin(decision.prompt.title, decision.prompt.subtitle, catId ? {kind:"category",id:catId} : undefined);
+                          return;
+                        }
+                        setSelectedCategoryId(catId);
+                        setCurrentTab("HOME");
+                      }}
+                      onSelectTagInHome={(tg) => {
+                        setSelectedTag(tg);
+                        setCurrentTab("HOME");
+                      }}
+                      onOpenGlobalSearch={() => setShowGlobalSearch(true)}
+                      onOpenPortalUrl={(url, requiresAuth, gTitle, gSub) => {
+                        if (requiresAuth && !isAuthorized) {
+                          requestGuestLogin(gTitle, gSub);
+                        } else if (/^https?:\/\/linux\.do\/badges\/?$/i.test(url.trim())) {
+                          setShowSiteBadgesModal(true);
+                        } else if (url === "https://linux.do/apps") {
+                          setCommunity({ page: "apps" });
+                        } else if (url === "https://wiki.linux.do/") {
+                          setCommunity({ page: "wiki" });
+                        } else if (url.includes("linux.do")) {
+                          handleOpenInAppUrl(url);
+                        } else {
+                          openUrl(url);
+                        }
+                      }}
+                      lastVerifiedAtMs={lastVerifiedAtMs}
+                      onTriggerVerify={handleReactiveVerify}
+                      manualRefreshNonce={discoverManualRefreshNonce}
+                      onRefreshStateChange={setDiscoverRefreshState}
+                    />
+                  ) : currentTab === "MESSAGES" ? (
                     <MessagesView
                       key={currentUser?.username ?? "guest"}
                       isAuthorized={isAuthorized}
@@ -4299,7 +4320,8 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
-                {/* 宽屏右栏：上方可滚动阅读器（收起左栏时丝滑居中，收起右栏时锁定宽度滑出零重排） */}
+                {splitWorkspace && (
+                /* 宽屏右栏：上方可滚动阅读器（收起左栏时丝滑居中，收起右栏时锁定宽度滑出零重排） */
                 <div
                   data-pane="right"
                   data-collapsed={readerCollapsed ? "true" : "false"}
@@ -4467,6 +4489,7 @@ export const App: React.FC = () => {
                     />
                   </div>
                 </div>
+                )}
               </>
                 );
               })()
@@ -4670,7 +4693,7 @@ export const App: React.FC = () => {
                 return null;
               }
               const homeTargetsReader =
-                currentTab === "HOME" &&
+                readingForum &&
                 Boolean(activeSummary) &&
                 ((!isWideLayout && narrowShowingReader) || (isWideLayout && feedCollapsed));
               const messagesTargetsReader =

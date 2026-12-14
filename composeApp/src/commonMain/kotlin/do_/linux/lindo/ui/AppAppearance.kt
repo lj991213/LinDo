@@ -46,6 +46,21 @@ object PlatformSessionRecovery {
     var verificationMessage by mutableStateOf<String?>(null)
     var verifying by mutableStateOf(false)
     var verifyPillVisible by mutableStateOf(false)
+
+    // A user can return to a blocked action without a pass. Never use this event to
+    // resume a network call or broadcast a successful verification to other screens.
+    internal var manualRetryVersion by mutableIntStateOf(0)
+        private set
+
+    internal fun returnFromUnchallengedPage() {
+        verifying = false
+        verifyPillVisible = false
+        verificationMessage = null
+        forumConnection.clearIfNotChecking()
+        do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionUiPreservingSnooze()
+        manualRetryVersion++
+    }
+
     var onExpandVerifyPill: (() -> Unit)? = null
     /** Register a waiter on the visible dialog. Its owner detaches on timeout or cancellation. */
     var openEmbeddedVerifyModal: (((VerificationDialogResult) -> Unit) -> (() -> Unit))? = null

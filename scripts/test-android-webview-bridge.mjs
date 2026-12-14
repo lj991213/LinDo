@@ -331,6 +331,7 @@ for (const blockedAt of ['csrf', 'target']) {
     const js = source.split('private suspend fun uploadOnce(')[1].split('val jsCode = """')[1]
       .split('""".trimIndent()')[0]
       .replaceAll('$reqIdQuoted', '"test-id"')
+      .replaceAll('$uploadTypeQuoted', '"composer"')
       .replaceAll('$hasBrowserSessionCookie', 'true')
       .replace(/\$\{JSONObject.quote\((\w+)\)\}/g, (_, key) => JSON.stringify({
         fileName: 'test.txt', mimeType: 'text/plain', initialCachedCsrf: '', currentCsrfOwner: 'test'
@@ -349,7 +350,7 @@ for (const blockedAt of ['csrf', 'target']) {
         paths.push(new URL(url).pathname);
         if (paths.length === 1 && blockedAt === 'target') return Response.json({ csrf: 'fixture' });
         return new Response('<html>Just a moment...</html>', {
-          status: 429, headers: { 'cf-mitigated': 'challenge', 'cf-ray': 'fixture-ray', server: 'cloudflare' }
+          status: 429, headers: { 'cf-mitigated': 'challenge', 'cf-ray': 'fixture-ray', server: 'cloudflare', 'X-RateLimit-Reset': '17' }
         });
       }
     });
@@ -362,5 +363,59 @@ for (const blockedAt of ['csrf', 'target']) {
     assert.equal(results[0][9], blockedAt);
     assert.equal(results[0][10], blockedAt === 'target');
     assert.equal(results[0][6], 'fixture-ray');
+    assert.equal(results[0][11], '17');
   });
 }
+
+for (const status of [429, 403]) {
+  test("concurrent writes share a single failed CSRF request, HTTP " + status, async () => {
+    const env = createBridgeEnv({fetchImpl: async () => new Response("blocked", {
+      status, headers: status === 429 ? { "Retry-After":"8" } : {"cf-mitigated":"challenge"}
+    })});
+    const calls = [];
+    env.context.LinDoJsBridge.onHttpResultDiag = (...args) => calls.push(args);
+    for (const reqId of ["one","two","three"]) {
+      env.dispatch({reqId, method:"POST", url:"https://linux.do/chat/7.json"});
+    }
+    await env.advanceTime(100);
+    assert.equal(env.fetchCalls.length,1);
+    assert.equal(calls.length,3);
+    assert.equal(calls.filter(c=>c[8]==="shared").length,2);
+    for (const result of calls) {
+      assert.equal(result[1],status);
+      assert.equal(result[9],"csrf");
+      assert.equal(result[10],false);
+      assert.equal(result[status === 429 ? 4 : 3], status === 429 ? "8" : "challenge");
+    }
+  });
+}
+
+test("shared CSRF success dispatches each distinct operation once", async () => {
+  const env = createBridgeEnv({fetchImpl: async url =>
+    Response.json(url.endsWith("/session/csrf.json") ? {csrf:"fixture"} : {message_id:5})});
+  for (const id of [7,8]) {
+    env.dispatch({reqId:String(id), method:"POST", url:"https://linux.do/chat/"+id+".json"});
+  }
+  await env.advanceTime(100);
+  assert.deepEqual(env.fetchCalls.map(c=>new URL(c.url).pathname).sort(),
+    ["/chat/7.json","/chat/8.json","/session/csrf.json"]);
+  assert.deepEqual(env.results.map(c=>c.status),[200,200]);
+});
+
+test("a late CSRF refresh from a previous owner cannot dispatch or replace the current owner's token", async () => {
+  let finish;
+  const old = new Promise(resolve => {finish=resolve;});
+  let reads=0;
+  const env = createBridgeEnv({fetchImpl: async url => {
+    if (url.endsWith("/session/csrf.json")) return ++reads===1 ? old : Response.json({csrf:"fresh"});
+    return Response.json({message_id:5});
+  }});
+  env.dispatch({reqId:"a",csrfOwner:"old",method:"POST",url:"https://linux.do/chat/7.json"});
+  env.dispatch({reqId:"b",csrfOwner:"new",method:"POST",url:"https://linux.do/chat/8.json"});
+  await env.advanceTime(50);
+  finish(Response.json({csrf:"obsolete"}));
+  await env.advanceTime(50);
+  assert.deepEqual(env.csrfUpdates,["fresh"]);
+  assert.deepEqual(env.fetchCalls.filter(c=>c.opts.method==="POST").map(c=>c.url),["https://linux.do/chat/8.json"]);
+  assert.equal(env.results.find(r=>r.reqId==="a").status,0);
+});

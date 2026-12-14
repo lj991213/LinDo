@@ -149,8 +149,7 @@ export function DiagnosticExportButton({authorized, user, onChat, notify, label,
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const mounted = useRef(false);
-  const canSend = Boolean(onChat && authorized && user && user !== "linuxdo_user" &&
-    user.toLowerCase() !== LINDO_AUTHOR_USERNAME);
+  const canSend = Boolean(onChat && authorized && user?.trim() && user !== "linuxdo_user");
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };

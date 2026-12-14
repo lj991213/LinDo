@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getVersion as getTauriAppVersion } from "@tauri-apps/api/app";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.62";
+export const DESKTOP_APP_VERSION = "1.1.62-beta.8";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";
@@ -549,13 +549,16 @@ export function diagLog(
   const list = ensureLoaded();
   const nowMs = Date.now();
   const safeSummary = redactDiagText(summary).slice(0, 360);
+  const safeDetail = detail ? redactDiagText(detail).slice(0, 4000) : undefined;
   const foldKey = `${level}|${category}|${tag}|${normalizeSummaryForFoldKey(safeSummary)}`;
   if (
     lastFoldMeta &&
     lastFoldMeta.key === foldKey &&
     nowMs - lastFoldMeta.windowStartMs <= DUPLICATE_FOLD_WINDOW_MS &&
     list.length > 0 &&
-    list[0].id === lastFoldMeta.entryId
+    list[0].id === lastFoldMeta.entryId &&
+    // Keep distinct response evidence (ray, route, request stage) during a burst.
+    ((tag !== "SiteWindow" && ![403, 429].includes(meta?.status ?? 0)) || list[0].detail === safeDetail)
   ) {
     lastFoldMeta.count += 1;
     list[0] = {
@@ -573,7 +576,7 @@ export function diagLog(
     category,
     tag,
     summary: safeSummary,
-    detail: detail ? redactDiagText(detail).slice(0, 4000) : undefined,
+    detail: safeDetail,
     ...(meta?.method ? { method: meta.method.toUpperCase() } : {}),
     ...(meta?.path ? { path: redactDiagText(meta.path).slice(0, 260) } : {}),
     ...(typeof meta?.status === "number" ? { status: meta.status } : {}),

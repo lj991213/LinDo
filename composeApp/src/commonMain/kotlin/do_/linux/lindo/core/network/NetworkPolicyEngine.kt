@@ -602,7 +602,9 @@ class PriorityGate(
     suspend fun acquire(priority: RequestPriority, nowMs: Long = System.currentTimeMillis()): Permit {
         val waiter: Waiter = synchronized(lock) {
             val isLow = priority == RequestPriority.LOW
-            val canEnter = inflight < maxInflight && (!isLow || lowInflight < maxLowInflight) && waiters.isEmpty()
+            // A queue of LOW requests at its own cap cannot use a free foreground slot.
+            val canEnter = inflight < maxInflight && (!isLow || lowInflight < maxLowInflight) &&
+                (waiters.isEmpty() || pickNextEligibleIndexLocked(nowMs) < 0)
             if (canEnter) {
                 inflight += 1
                 if (isLow) lowInflight += 1
@@ -780,6 +782,11 @@ class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
 
     @Volatile var targetDispatched: Boolean? = null
     @Volatile var challengeHeader: Boolean = false
+    @Volatile var requestTag: String? = null
+    @Volatile var responseSource: String? = null
+    @Volatile var rateLimitReset: String? = null
+    @Volatile var queueWaitMs: Long? = null
+    @Volatile var readyWaitMs: Long? = null
     @Volatile var cfRay: String? = null
     @Volatile var server: String? = null
     @Volatile var retryAfter: String? = null
@@ -789,12 +796,19 @@ class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
     @Volatile var refPath: String? = null
     @Volatile var isBackground: Boolean? = null
 
+    // HTML heuristics can also trigger the local classifier. Only a captured
+    // response header can be reported as evidence from the server.
+    internal fun challengeEvidence(): String =
+        if (challengeHeader) "cfMitigated=challenge" else "challengeSource=client"
+
     fun formatCompactMeta(): String = buildList {
         cfTag?.takeIf { it.isNotBlank() }?.let { add("cf=$it") }
         hasRt?.let { add("rt=$it") }
         csrfMode?.takeIf { it.isNotBlank() }?.let { add("csrf=$it") }
-        retryAfter?.takeIf { it.isNotBlank() }?.let { add("retryAfter=$it") } ?: add("retryAfter=none")
-        server?.takeIf { it.isNotBlank() }?.let { add("server=$it") }
+        requestTag?.let { add("request=$it") }
+        add("source=${responseSource ?: "unknown"}")
+        queueWaitMs?.let { add("bridgeQueueMs=$it") }
+        readyWaitMs?.let { add("bridgeReadyMs=$it") }
         refPath?.takeIf { it.isNotBlank() }?.let { add("ref=$it") }
         isBackground?.let { add("bg=$it") }
         targetDispatched?.let { add("targetDispatched=$it") }
@@ -1828,7 +1842,7 @@ object NetworkPolicyEngine {
     }
 
     /**
-     * 完整 4 来源 `Retry-After` 解析（与 PC Rust `parse_retry_after_secs` 完全对齐）：
+     * 按与桌面端相同的优先级选择首个正等待时长。
      * 1. `Retry-After` 响应头（秒数或 RFC-7231 HTTP-Date）；
      * 2. `X-RateLimit-Reset` 响应头（Unix epoch 秒或相对秒数）；
      * 3. Discourse JSON `extras.wait_seconds` / `extras.time_left`；
@@ -1842,6 +1856,19 @@ object NetworkPolicyEngine {
     ): Long = serverRetryAfterMillis(retryAfterHeader, rateLimitResetHeader, bodyText, nowMs) ?: 2_000L
 
 
+    // Consumers with a single Retry-After slot must never treat a reset epoch as a duration.
+    // Keep the raw pair separately for diagnostics.
+    internal fun effectiveRetryAfter(
+        status: Int,
+        retryAfter: String,
+        rateLimitReset: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (status != 429) return retryAfter
+        val wait = serverRetryAfterMillis(retryAfter, rateLimitReset, nowMs = nowMs) ?: return ""
+        return (wait / 1000L).toString()
+    }
+
     /** Returns null when the response gives no usable wait duration. */
     fun serverRetryAfterMillis(
         retryAfterHeader: String? = null,
@@ -1854,24 +1881,16 @@ object NetworkPolicyEngine {
         // 1. Retry-After header (seconds, RFC-7231 HTTP-Date, or RFC 3339 timestamp)
         val ra = retryAfterHeader?.trim().orEmpty()
         if (ra.isNotEmpty()) {
-            ra.toLongOrNull()?.let { secs ->
-                if (secs >= 0) return secs.coerceAtMost(604_800L) * 1000L
+            // Match Rust's whole-second clock. A zero or expired hint must not mask a
+            // positive reset window or Discourse wait_seconds in the same response.
+            val seconds = ra.toLongOrNull() ?: run {
+                val target = runCatching {
+                    ZonedDateTime.parse(ra, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()
+                }.getOrNull() ?: runCatching { OffsetDateTime.parse(ra).toEpochSecond() }.getOrNull()
+                    ?: runCatching { Instant.parse(ra).epochSecond }.getOrNull()
+                target?.minus(nowSec)
             }
-            runCatching {
-                val targetMs = ZonedDateTime.parse(ra, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
-                return diff
-            }
-            runCatching {
-                val targetMs = OffsetDateTime.parse(ra).toInstant().toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
-                return diff
-            }
-            runCatching {
-                val targetMs = Instant.parse(ra).toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
-                return diff
-            }
+            if (seconds != null && seconds > 0L) return seconds.coerceAtMost(604_800L) * 1000L
         }
 
         // 2. X-RateLimit-Reset header (Unix epoch or delta seconds)

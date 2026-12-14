@@ -95,6 +95,7 @@ export function createDefaultState() {
     cf429RetryAfterSec: 0,
     discourse429Remaining: 0,
     discourse429WaitSec: 12,
+    discourse429ResetSec: null,
     loggedOutHeaderRemaining: 0,
     stale404OnChallenge: false,
     extraReplies: [],
@@ -189,6 +190,7 @@ export async function startChaosEdgeServer(initialConfig = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    if (initialConfig.closeConnections) res.setHeader("Connection", "close");
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
@@ -357,7 +359,9 @@ export async function startChaosEdgeServer(initialConfig = {}) {
           error_type: "rate_limit",
           extras: { wait_seconds: state.discourse429WaitSec },
         },
-        { "Retry-After": String(state.discourse429WaitSec) }
+        state.discourse429ResetSec == null
+          ? { "Retry-After": String(state.discourse429WaitSec) }
+          : { "Retry-After": "0", "X-RateLimit-Reset": String(state.discourse429ResetSec) }
       );
     }
 

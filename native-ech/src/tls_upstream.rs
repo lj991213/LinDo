@@ -849,11 +849,18 @@ impl UpstreamPool {
         &self,
         host: &str,
     ) -> Result<EstablishedTls, String> {
+        let lookup_gen = net_bind::network_gen();
         let (mut os_fallback_addrs, mut target_addr, mut ech_list) =
             if let Some(ref ov) = self.test_override {
                 (Vec::new(), ov.addr, ov.ech_config_list.clone())
             } else {
-                match self.doh.get_ech_and_sticky_ip().await {
+                let resolved = self.doh.get_ech_and_sticky_ip().await;
+                // A route change invalidates the lookup. It is not a DoH outage
+                // and must not initiate ordinary TLS fallback on the new route.
+                if net_bind::network_gen() != lookup_gen {
+                    return Err("network changed during ECH lookup".into());
+                }
+                match resolved {
                     Ok((list, sticky)) => (
                         Vec::new(),
                         SocketAddr::new(IpAddr::V4(sticky), 443),
@@ -898,6 +905,9 @@ impl UpstreamPool {
         };
 
         for attempt in 0..2 {
+            if net_bind::network_gen() != lookup_gen {
+                return Err("network changed before TLS handshake".into());
+            }
             let dial_addr = self.map_dial_addr(target_addr);
             let hedged_backup_ip = if attempt == 0
                 && self.test_override.is_none()
@@ -957,6 +967,9 @@ impl UpstreamPool {
                     .await
             };
 
+            if net_bind::network_gen() != lookup_gen {
+                return Err("network changed during TLS handshake".into());
+            }
             match outcome {
                 Ok(conn) => return Ok(conn),
                 Err(SingleHandshakeError::EchRejected { retry_configs }) if attempt == 0 => {

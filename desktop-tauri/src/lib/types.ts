@@ -25,7 +25,6 @@ export interface SavedAccountEntry {
 
 export type EchRoutingModePref =
   | "smart_auto"
-  | "ech_priority"
   | "system_default";
 
 export type ThemeStylePref = "standard" | "lightweight";
@@ -54,7 +53,7 @@ export interface UserPreferences {
   floatingRefreshYRatio?: number;
   navOrder?: string[];
   discoverSectionOrder?: DiscoverSectionId[];
-  echRoutingMode?: EchRoutingModePref | "smart_bypass" | "direct_only";
+  echRoutingMode?: EchRoutingModePref | "smart_bypass" | "direct_only" | "ech_priority";
 }
 
 export interface LocalDraftRecord {
@@ -118,6 +117,13 @@ export interface BootstrapPayload {
 }
 
 export interface SiteHttpDiag {
+  responseSource?: "csrf" | "target" | "guest" | "local";
+  targetDispatched?: boolean;
+  sharedCsrf?: boolean;
+  rateLimitReset?: string | null;
+  waitSource?: "retry-after" | "rate-limit-reset" | "body";
+  routeStart?: string;
+  routeEnd?: string;
   cfRay?: string | null;
   cfMitigated?: string | null;
   retryAfter?: string | null;

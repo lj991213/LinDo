@@ -44,6 +44,15 @@ describe("Desktop diagnostics forensics & strict privacy redaction", () => {
     expect(report).not.toContain("alice_real");
   });
 
+  it("retains distinct login and verification stages even within one fold window", () => {
+    for (const state of ["previous_document", "interstitial", "forum"]) {
+      diagLog("INFO", "AUTH", "SiteWindow", "安全确认窗口页面状态", JSON.stringify({state}));
+    }
+    expect(getDiagEntries("AUTH").map(e => JSON.parse(e.detail!).state)).toEqual([
+      "forum", "interstitial", "previous_document",
+    ]);
+  });
+
   it("folds consecutive duplicate entries within 30s so root causes are not evicted", () => {
     diagLog("WARN", "NETWORK", "RateLimit", "GET /latest.json -> HTTP 429");
     diagLog("WARN", "NETWORK", "RateLimit", "GET /latest.json -> HTTP 429");

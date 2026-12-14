@@ -660,7 +660,18 @@ describe("Desktop CPU optimization regressions", () => {
         );
       });
 
-      // Offscreen initially: 0 animated fetches, 0 .lindo-avatar-anim, 0 .lindo-avatar-halo
+      // Idle and brief pointer crossings never start a decoder, observer or IPC.
+      const avatar = activeContainer.querySelector(".lindo-avatar-wrap")!;
+      expect(observedTargets.size).toBe(0);
+      vi.useFakeTimers();
+      const hover = () => avatar.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      act(() => {
+        hover();
+        avatar.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+        vi.advanceTimersByTime(200);
+      });
+      expect(observedTargets.size).toBe(0);
+      act(() => { hover(); vi.advanceTimersByTime(200); });
       expect(observedTargets.size).toBe(1);
       expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(0);
       expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(0);
@@ -745,7 +756,13 @@ describe("Desktop CPU optimization regressions", () => {
       triggerIntersection(false);
       expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(0);
       expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(0);
+      triggerIntersection(true);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(1);
+      act(() => { vi.advanceTimersByTime(5000); });
+      expect(observedTargets.size).toBe(0);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-anim, .lindo-avatar-halo")).toHaveLength(0);
     } finally {
+      vi.useRealTimers();
       stopScrollActivity();
       setModalMotionPaused(false, "composer");
       setWindowFocusedState(true);

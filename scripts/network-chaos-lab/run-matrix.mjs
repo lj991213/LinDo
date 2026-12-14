@@ -559,7 +559,7 @@ async function runRealDesktopUiChecks(edge, proxy, outDir) {
     // 1. Wait for Home Feed + Topic Reader to render from Chaos Edge
     const t0 = Date.now();
     await cdp.waitFor(
-      `document.body.innerText.includes("Chaos Lab 测试主题") && !!document.querySelector(".lindo-reader-scroll")`,
+      `document.body?.innerText.includes("Chaos Lab 测试主题") && !!document.querySelector(".lindo-reader-scroll")`,
       { timeoutMs: 12_000, label: "Home feed & TopicReader render" }
     );
     const homeShot = await cdp.screenshot(path.join(shotsDir, "01-standard-dark-reader.png"));

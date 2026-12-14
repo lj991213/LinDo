@@ -31,7 +31,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
     return () => { subscriptions.delete(ch); };
   });
   let count = 0;
-  let unavailable = false;
+  let unavailable: number | null = null;
   let reads = 0;
   let historyReads = 0;
   const opened: string[] = [];
@@ -48,7 +48,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
       }
       if (path === "/chat/api/me/channels") {
         reads++;
-        if (unavailable) return { status: 503, body: "" };
+        if (unavailable !== null) return { status: unavailable, body: "" };
         return { status: 200, body: JSON.stringify(report(count)) };
       }
       return { status: 200, body: "{}" };
@@ -99,16 +99,28 @@ it("shows incoming direct chat on both entry points until the server confirms it
     expect(historyReads).toBe(1);
     expect(reads).toBe(2);
 
-    unavailable = true;
+    unavailable = 503;
     subscriptions.get("/chat/user-tracking-state/42")!({ channel_id: 7 }, 12);
     await tick(8100);
     expect(dots()).toBe(2);
-    unavailable = false;
+    unavailable = null;
     count = 0;
     subscriptions.get("/chat/bulk-user-tracking-state/42")!({}, 13);
     await tick(61_000);
     expect(dots()).toBe(0);
     expect(reads).toBe(4);
+    const reconnect = () => window.dispatchEvent(new Event("online"));
+    for (const status of [0, 429]) {
+      unavailable = status;
+      subscriptions.get("/chat/user-tracking-state/42")!({}, 15);
+      await tick(8100);
+      const afterFailure = reads;
+      unavailable = null;
+      reconnect(); reconnect();
+      await tick(1200);
+      expect(reads).toBe(afterFailure + (status === 0 ? 1 : 0));
+    }
+    expect(reads).toBe(7);
   } finally {
     await act(async () => root.unmount());
     expect(subscriptions.has("/chat/7/new-messages")).toBe(false);

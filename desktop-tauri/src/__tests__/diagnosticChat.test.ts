@@ -41,7 +41,7 @@ beforeEach(() => {
 });
 afterEach(() => act(() => root.unmount()));
 
-it("preselects sharing, honours opt-out and hides sharing for guests and self", async () => {
+it("preselects sharing, honours opt-out and hides sharing for guests and placeholder accounts", async () => {
   render();
   invoke.mockClear(); // clearDiagEntries also clears the native startup ring
   await click("导出日志");
@@ -61,7 +61,7 @@ it("preselects sharing, honours opt-out and hides sharing for guests and self", 
   expect(checkbox()?.checked).toBe(false);
   await click("导出");
   expect(args("export_diagnostic_log")).toHaveLength(1);
-  for (const user of ["", "Jedilus"]) {
+  for (const user of ["", "linuxdo_user"]) {
     render(user);
     await click("导出日志");
     expect(checkbox()).toBeNull();
@@ -69,8 +69,8 @@ it("preselects sharing, honours opt-out and hides sharing for guests and self", 
   }
   expect(args("site_request")).toHaveLength(0);
 });
-it("saves once, shares only the same redacted file on explicit confirmation and opens the verified chat", async () => {
-  render();
+it.each(["alice", "Jedilus"])("shares the redacted file only after confirmation from %s and opens the verified chat", async (user) => {
+  render(user);
   await click("导出日志");
   expect(document.body.textContent).toContain("导出并发给 @jedilus");
   expect(checkbox()?.checked).toBe(true);
@@ -86,11 +86,12 @@ it("saves once, shares only the same redacted file on explicit confirmation and 
   expect(args("site_request")[0].form).toEqual({"target_usernames[]":"jedilus"});
   expect(args("site_request")[1].form["upload_ids[]"]).toBe("17");
   for (const p of [...args("site_request"), ...args("site_upload")]) {
-    expect(p.expectedSession).toEqual({username:"alice", generation:19});
+    expect(p.expectedSession).toEqual({username:user, generation:19});
   }
   expect(opened).toHaveBeenCalledExactlyOnceWith(42);
 });
 it.each([
+  [ok({channel:{...chat, chatable:{group:false, users:[]}}}), "已导出，未发送"],
   [ok({channel:{...chat, chatable_type:"Category"}}), "已导出，未发送"],
   [ok({channel:{...chat, chatable:{group:true, users:[{username:"jedilus"}]}}}), "已导出，未发送"],
   [ok({channel:{...chat, chatable:{group:false, users:[{username:"other"}]}}}), "已导出，未发送"],

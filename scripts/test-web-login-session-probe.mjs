@@ -135,3 +135,30 @@ test('Android reuses a successful session lookup while the page completes',async
  assert.equal(p.poll('a',false,true).user.id,user.id);
  assert.equal(p.calls,1);
 });
+
+test('login challenges are observable without sending a session lookup or leaving login',()=>{
+ for(const path of ['/login','/session/otp/redacted']){
+  const p=page({path,challenge:true});
+  assert.equal(p.poll().state,'login');
+  assert.equal(p.poll().challengePage,true);
+  assert.equal(p.calls,0);
+  assert.equal(page({path}).poll().challengePage,false);
+ }
+});
+test('session lookup skips a zero or stale Retry-After before choosing a reset or body hint',async()=>{
+ for(const [retry,reset,seconds,source] of [
+  ['0','8',8,'rate-limit-reset'],['Wed, 21 Oct 2015 07:28:00 GMT','1900000008',8,'rate-limit-reset'],
+  ['2','8',2,'retry-after'],['0','0',7,'body']
+ ]){
+  const p=page({response:()=>({status:429,
+   headers:new Headers({'Retry-After':retry,'X-RateLimit-Reset':reset}),
+   json:async()=>({extras:{wait_seconds:6.5}})})});
+  p.tick(1900000000000);
+  p.poll();await flush();
+  assert.equal(p.poll().waitSource,source);
+  assert.equal(p.poll().waitMs,seconds*1000);
+  p.tick(seconds*1000-1);p.poll();assert.equal(p.calls,1);
+  p.tick(1);p.poll();await flush();assert.equal(p.calls,2);
+  assert.equal(p.poll().state,'error');
+ }
+});

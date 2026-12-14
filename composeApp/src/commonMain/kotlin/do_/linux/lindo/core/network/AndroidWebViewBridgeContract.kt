@@ -39,6 +39,13 @@ data class AndroidHttpBridgeConfig(
 )
 
 object AndroidWebViewBridgeContract {
+    internal fun effectiveRetryAfter(
+        status: Int,
+        retryAfter: String,
+        rateLimitReset: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String = NetworkPolicyEngine.effectiveRetryAfter(status, retryAfter, rateLimitReset, nowMs)
+
     private val forbiddenJsHeaders = setOf(
         "accept-charset", "accept-encoding", "access-control-request-headers",
         "access-control-request-method", "connection", "content-length",
@@ -168,11 +175,12 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
     let timedOutByJs = false;
     let hardCapFired = false;
 
-    function reportHttp(status, body, cfMitigated, retryAfter, loggedOutHeader, cfRay, serverHdr, csrfSrc, responseSource) {
+    function reportHttp(status, body, cfMitigated, retryAfter, loggedOutHeader, cfRay, serverHdr, csrfSrc, responseSource, headers) {
         if (cancelledByKotlin || reported) return;
         reported = true;
         if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultDiag) {
-            window.LinDoJsBridge.onHttpResultDiag(reqKey, status, body || '', cfMitigated || '', retryAfter || '', loggedOutHeader || '', cfRay || '', serverHdr || '', csrfSrc || '', responseSource || 'local', targetDispatched);
+            const reset = headers && (headers.get('x-ratelimit-reset') || headers.get('ratelimit-reset') || headers.get('x-rate-limit-reset'));
+            window.LinDoJsBridge.onHttpResultDiag(reqKey, status, body || '', cfMitigated || '', retryAfter || '', loggedOutHeader || '', cfRay || '', serverHdr || '', csrfSrc || '', responseSource || 'local', targetDispatched, reset || '');
         } else if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultFull) {
             window.LinDoJsBridge.onHttpResultFull(reqKey, status, body || '', cfMitigated || '', retryAfter || '', loggedOutHeader || '');
         } else if (window.LinDoJsBridge && window.LinDoJsBridge.onHttpResultWithRetryAfter) {
@@ -278,10 +286,12 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
         let csrfLastBody = '';
         let csrfLastMitigated = '';
         let csrfLastRetryAfter = '';
+        let csrfLastHeaders;
         let csrfLastCfRay = '';
         let csrfLastServer = '';
         let csrfLastErr = '';
         let csrfTimedOut = false;
+        let sharedCsrfFailure = false;
         let csrfSource = (window.__lindoCsrf && String(window.__lindoCsrf).length > 0) ? 'cached' : 'none';
 
         async function refreshCsrfToken(force) {
@@ -293,15 +303,21 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
                 return null;
             }
             if (window.__lindoCsrfPromise) {
-                try {
-                    const shared = await window.__lindoCsrfPromise;
-                    if (shared) return shared;
-                } catch (_) {}
+                // A failed refresh is a result too. Never start a new preflight
+                // for each waiter after a single challenge or rate limit.
+                bridgePhase = 'csrf_shared';
+                const shared = await window.__lindoCsrfPromise;
+                if (shared.token) return shared.token;
+                sharedCsrfFailure = true;
+                ({ csrfLastStatus, csrfLastBody, csrfLastMitigated, csrfLastRetryAfter,
+                   csrfLastHeaders, csrfLastCfRay, csrfLastServer, csrfLastErr, csrfTimedOut } = shared);
+                return null;
             }
             const maxAttempts = Math.max(1, cfg.csrfMaxAttempts || 1);
-            window.__lindoCsrfPromise = (async function() {
+            const pending = (async function() {
                 for (let attempt = 0; attempt < maxAttempts; attempt++) {
-                    if (cancelledByKotlin || hardCapFired || remainingHardCapMs() < 600) break;
+                    if (cancelledByKotlin || hardCapFired || remainingHardCapMs() < 600 ||
+                        window.__lindoCsrfCookieOwner !== currentOwner) break;
                     try {
                         const csrfOpts = {
                             headers: {
@@ -320,7 +336,9 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
                             cfg.csrfBodyTimeoutMs || 2500,
                             'csrf_fetch'
                         );
+                        if (window.__lindoCsrfCookieOwner !== currentOwner || window.__lindoCsrfPromise !== pending) break;
                         const csrfResp = csrfOut.resp;
+                        csrfLastHeaders = csrfResp.headers;
                         csrfLastStatus = csrfResp.status || 0;
                         csrfLastMitigated = (csrfResp.headers && csrfResp.headers.get('cf-mitigated')) || '';
                         csrfLastRetryAfter = (csrfResp.headers && csrfResp.headers.get('Retry-After')) || '';
@@ -356,11 +374,13 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
                     }
                 }
                 return null;
-            })();
+            })().then(token => ({ token, csrfLastStatus, csrfLastBody, csrfLastMitigated, csrfLastRetryAfter,
+                                  csrfLastHeaders, csrfLastCfRay, csrfLastServer, csrfLastErr, csrfTimedOut }));
+            window.__lindoCsrfPromise = pending;
             try {
-                return await window.__lindoCsrfPromise;
+                return (await pending).token;
             } finally {
-                window.__lindoCsrfPromise = null;
+                if (window.__lindoCsrfPromise === pending) window.__lindoCsrfPromise = null;
             }
         }
 
@@ -371,11 +391,15 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
                 ? null
                 : (window.__lindoCsrf || (!window.__lindoIgnoreDomCsrf && metaCsrf && metaCsrf.content));
             const token = cachedCsrf || (isMessageBusPoll ? null : (await refreshCsrfToken(isOtpExchange)));
-            csrfSource = cachedCsrf ? 'cached' : (token ? 'fetched' : 'none');
+            if (window.__lindoCsrfCookieOwner !== currentOwner) {
+                reportHttp(0, '[BRIDGE_DIAG:csrf_failed] phase=csrf_owner_changed', '', '', '');
+                return;
+            }
+            csrfSource = sharedCsrfFailure ? 'shared' : cachedCsrf ? 'cached' : (token ? 'fetched' : 'none');
             if (!token && !isMessageBusPoll) {
                 if (csrfLastStatus > 0) {
                     const body = csrfLastBody || JSON.stringify({ errors: [cfg.csrfFallbackErr || 'CSRF token unavailable'] });
-                    reportHttp(csrfLastStatus, body, csrfLastMitigated, csrfLastRetryAfter, '', csrfLastCfRay, csrfLastServer, csrfSource, 'csrf');
+                    reportHttp(csrfLastStatus, body, csrfLastMitigated, csrfLastRetryAfter, '', csrfLastCfRay, csrfLastServer, csrfSource, 'csrf', csrfLastHeaders);
                 } else {
                     const csrfTag = csrfLastErr === 'CsrfCooldownActive'
                         ? 'csrf_cooldown'
@@ -429,7 +453,7 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
             reportHttp(302, '', '', '', '', cfRay, serverHdr, csrfSource, 'target');
             return;
         }
-        reportHttp(resp.status, text, cfMitigated, resp.headers ? resp.headers.get('Retry-After') : '', loggedOutHeader, cfRay, serverHdr, csrfSource, 'target');
+        reportHttp(resp.status, text, cfMitigated, resp.headers ? resp.headers.get('Retry-After') : '', loggedOutHeader, cfRay, serverHdr, csrfSource, 'target', resp.headers);
     } catch (err) {
         const errName = (err && err.name) ? String(err.name) : 'Error';
         const errMsg = (err && err.message) ? String(err.message) : String(err || '');

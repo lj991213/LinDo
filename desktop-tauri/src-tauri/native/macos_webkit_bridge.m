@@ -484,6 +484,49 @@ __attribute__((visibility("default"))) int lindo_macos_test_dns_digest_safety(vo
     }
 }
 
+// Follow the first route for this destination, including system exclusions. Do not
+// execute PAC scripts or treat SOCKS or a later fallback as an HTTP CONNECT proxy.
+static int lindoAttachmentProxy(NSURL *url, NSDictionary *settings, char *host, size_t len) {
+    if (!url || !settings || !host || len == 0) return 0;
+    NSArray *proxies = CFBridgingRelease(CFNetworkCopyProxiesForURL(
+        (__bridge CFURLRef)url, (__bridge CFDictionaryRef)settings));
+    NSDictionary *proxy = proxies.firstObject;
+    NSString *type = proxy[(__bridge NSString *)kCFProxyTypeKey];
+    if (![type isEqualToString:(__bridge NSString *)kCFProxyTypeHTTP] &&
+        ![type isEqualToString:(__bridge NSString *)kCFProxyTypeHTTPS]) return 0;
+    NSString *name = proxy[(__bridge NSString *)kCFProxyHostNameKey];
+    NSInteger port = [proxy[(__bridge NSString *)kCFProxyPortNumberKey] integerValue];
+    if (![name isKindOfClass:NSString.class] || !name.length || port < 1 || port > 65535) return 0;
+    return [name getCString:host maxLength:len encoding:NSUTF8StringEncoding] ? (int)port : 0;
+}
+
+__attribute__((visibility("default"))) int lindo_macos_attachment_proxy(const char *origin, char *host, size_t len) {
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:origin]];
+        NSDictionary *settings = CFBridgingRelease(CFNetworkCopySystemProxySettings());
+        return lindoAttachmentProxy(url, settings, host, len);
+    }
+}
+
+__attribute__((visibility("default"))) int lindo_macos_test_attachment_proxy(void) {
+    @autoreleasepool {
+        NSDictionary *settings = @{
+            (__bridge NSString *)kCFNetworkProxiesHTTPSEnable: @1,
+            (__bridge NSString *)kCFNetworkProxiesHTTPSProxy: @"127.0.0.1",
+            (__bridge NSString *)kCFNetworkProxiesHTTPSPort: @9001,
+            (__bridge NSString *)kCFNetworkProxiesExceptionsList: @[@"cdn.example.org"],
+        };
+        char host[64] = {0};
+        NSURL *origin = [NSURL URLWithString:@"https://example.org"];
+        NSURL *cdn = [NSURL URLWithString:@"https://cdn.example.org"];
+        if (lindoAttachmentProxy(origin, settings, host, sizeof(host)) != 9001) return 1;
+        if (strcmp(host, "127.0.0.1") != 0) return 2;
+        if (lindoAttachmentProxy(cdn, settings, host, sizeof(host)) != 0) return 3;
+        if (lindoAttachmentProxy(origin, settings, host, 2) != 0) return 4;
+        return 0;
+    }
+}
+
 __attribute__((visibility("default"))) void lindo_macos_detect_proxy_json(const char *local_ip_utf8, char *buf, size_t buf_len) {
     if (!buf || buf_len == 0) return;
     buf[0] = '\0';
@@ -917,6 +960,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 @property NSString *navigationError;
 @property WKNavigation *activeMainNavigation;
 @property BOOL observedMainFrameChallenge;
+// Navigation decisions only. Never collect frame URLs, query strings or page contents.
+@property NSUInteger subframeAllowed;
+@property NSUInteger subframeBlocked;
 @property id<NSObject> activityToken;
 @property NSMutableSet<NSNumber *> *activeBridgeRequests;
 @property NSUInteger activityLeaseGen;
@@ -1575,7 +1621,10 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decision {
     if (action.targetFrame && !action.targetFrame.isMainFrame) {
-        decision(lindoIsProtectedSubframeNavigation(action.request.URL) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+        BOOL allowed = lindoIsProtectedSubframeNavigation(action.request.URL);
+        if (allowed) self.subframeAllowed += 1;
+        else self.subframeBlocked += 1;
+        decision(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
         return;
     }
     NSURL *url = action.request.URL;
@@ -2352,6 +2401,8 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 @"mainFrameStatus": @(gHost.lastMainFrameHttpStatus),
                 @"mainFrameChallenge": @(gHost.lastMainFrameWasCfChallenge),
                 @"observedMainFrameChallenge": @(gHost.observedMainFrameChallenge),
+                @"subframeAllowed": @(gHost.subframeAllowed),
+                @"subframeBlocked": @(gHost.subframeBlocked),
                 @"originCommitted": @(gHost.lastMainFrameOriginCommitted),
                 @"userReloading": @(gHost.userReloading),
                 @"reloadEpoch": @(gHost.reloadEpoch),
@@ -2378,6 +2429,8 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             gHost.navigationError = nil;
             gHost.activeMainNavigation = nil;
             gHost.observedMainFrameChallenge = NO;
+            gHost.subframeAllowed = 0;
+            gHost.subframeBlocked = 0;
             gHost.processTerminated = NO;
             gHost.challengeOriginReached = NO;
             gHost.challengeInteractiveRequired = NO;

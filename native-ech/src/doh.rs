@@ -84,6 +84,13 @@ pub struct ParsedDnsResponse {
     pub min_ttl_secs: u32,
 }
 
+#[derive(Clone, Copy)]
+enum DnsGoal {
+    Ipv4,
+    AddressHints,
+    Ech,
+}
+
 #[derive(Clone)]
 pub struct EchBootstrap {
     pub ech_config_list: Vec<u8>,
@@ -101,9 +108,21 @@ struct HostCacheEntry {
     expires_at: Instant,
 }
 
+struct BootstrapFailure {
+    network_gen: u64,
+    finished_at: Instant,
+    error: String,
+}
+
+impl BootstrapFailure {
+    fn covers(&self, network_gen: u64, requested_at: Instant) -> bool {
+        self.network_gen == network_gen && requested_at < self.finished_at
+    }
+}
+
 pub struct DohResolver {
     tls_connector: Arc<SslConnector>,
-    bootstrap_flight: tokio::sync::Mutex<()>,
+    bootstrap_flight: tokio::sync::Mutex<Option<BootstrapFailure>>,
     ech_cache: Mutex<Option<EchBootstrap>>,
     host_cache: Mutex<HashMap<String, HostCacheEntry>>,
     last_sticky_ip: Mutex<Option<(u64, Ipv4Addr)>>,
@@ -128,7 +147,7 @@ impl DohResolver {
         let _ = builder.set_alpn_protos(b"\x08http/1.1");
         Ok(Arc::new(Self {
             tls_connector: Arc::new(builder.build()),
-            bootstrap_flight: tokio::sync::Mutex::new(()),
+            bootstrap_flight: tokio::sync::Mutex::new(None),
             ech_cache: Mutex::new(None),
             host_cache: Mutex::new(HashMap::new()),
             last_sticky_ip: Mutex::new(None),
@@ -151,8 +170,11 @@ impl DohResolver {
             }
         }
 
-        let _flight = self.bootstrap_flight.lock().await;
-        let cur_gen = net_bind::network_gen();
+        let requested_at = Instant::now();
+        let mut flight = self.bootstrap_flight.lock().await;
+        if net_bind::network_gen() != cur_gen {
+            return Err("network changed while waiting for DoH bootstrap".into());
+        }
         if let Some(ref cached) = *self.ech_cache.lock() {
             if cached.network_gen == cur_gen
                 && cached.fetched_at.elapsed() < cached.ttl
@@ -162,33 +184,48 @@ impl DohResolver {
             }
         }
 
-        let (https_res, a_res) = tokio::join!(
-            self.query_first("cloudflare-ech.com", QTYPE_HTTPS),
-            self.query_first("linux.do", QTYPE_A)
-        );
-
-        let mut ech_list = https_res
-            .as_ref()
-            .ok()
-            .and_then(|r| r.ech_configs.first().cloned())
-            .unwrap_or_default();
-        if ech_list.is_empty() {
-            if let Ok(r2) = self.query_first("linux.do", QTYPE_HTTPS).await {
-                if let Some(first) = r2.ech_configs.into_iter().next() {
-                    ech_list = first;
-                }
+        // The successful result is already shared via ech_cache. Also share an
+        // outage with callers that queued behind this lookup, but never suppress
+        // a subsequent independent retry or carry a failure across networks.
+        if let Some(failure) = flight.as_ref() {
+            if failure.covers(cur_gen, requested_at) {
+                return Err(failure.error.clone());
             }
         }
-        if ech_list.is_empty() {
-            return Err("no valid ECHConfigList returned by DoH".to_string());
+        let result = self.resolve_bootstrap(cur_gen).await;
+        *flight = result.as_ref().err().map(|error| BootstrapFailure {
+            network_gen: cur_gen,
+            finished_at: Instant::now(),
+            error: error.clone(),
+        });
+        result
+    }
+
+    async fn resolve_bootstrap(&self, cur_gen: u64) -> Result<(Vec<u8>, Ipv4Addr), String> {
+        let (https_res, a_res) = tokio::join!(
+            self.query_first("cloudflare-ech.com", DnsGoal::Ech),
+            self.query_first("linux.do", DnsGoal::Ipv4)
+        );
+        if net_bind::network_gen() != cur_gen {
+            return Err("network changed during DoH bootstrap".into());
         }
+        let https = match https_res {
+            Ok(response) => response,
+            Err(_) => self.query_first("linux.do", DnsGoal::Ech).await?,
+        };
+        if net_bind::network_gen() != cur_gen {
+            return Err("network changed during fallback DoH lookup".into());
+        }
+        let ech_list = https
+            .ech_configs
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no valid ECHConfigList returned by DoH".to_string())?;
 
         let mut candidates: Vec<Ipv4Addr> = Vec::new();
-        if let Ok(ref h) = https_res {
-            for &ip in &h.ipv4_hints {
-                if is_cloudflare_for_linux_do(ip) && !candidates.contains(&ip) {
-                    candidates.push(ip);
-                }
+        for ip in https.ipv4_hints {
+            if is_cloudflare_for_linux_do(ip) && !candidates.contains(&ip) {
+                candidates.push(ip);
             }
         }
         if let Ok(ref a) = a_res {
@@ -217,34 +254,20 @@ impl DohResolver {
         };
 
         let sticky_ip = race_fastest_cf_ip(race_pool).await.unwrap_or(race_pool[0]);
-        let ttl_secs = https_res
-            .as_ref()
-            .ok()
-            .map(|r| r.min_ttl_secs)
-            .unwrap_or(180)
-            .clamp(60, 600);
-
-        {
-            let mut guard = self.ech_cache.lock();
-            let newer_present = guard
-                .as_ref()
-                .map(|c| c.network_gen > cur_gen && !c.ech_config_list.is_empty())
-                .unwrap_or(false);
-            if !newer_present && net_bind::network_gen() == cur_gen {
-                *self.last_sticky_ip.lock() = Some((cur_gen, sticky_ip));
-                *guard = Some(EchBootstrap {
-                    ech_config_list: ech_list.clone(),
-                    sticky_ip,
-                    candidates,
-                    network_gen: cur_gen,
-                    fetched_at: Instant::now(),
-                    ttl: Duration::from_secs(ttl_secs as u64),
-                });
-            } else if let Some(ref existing) = *guard {
-                return Ok((existing.ech_config_list.clone(), existing.sticky_ip));
-            }
+        let ttl_secs = https.min_ttl_secs.clamp(60, 600);
+        let mut guard = self.ech_cache.lock();
+        if net_bind::network_gen() != cur_gen {
+            return Err("network changed during DoH bootstrap".into());
         }
-
+        *self.last_sticky_ip.lock() = Some((cur_gen, sticky_ip));
+        *guard = Some(EchBootstrap {
+            ech_config_list: ech_list.clone(),
+            sticky_ip,
+            candidates,
+            network_gen: cur_gen,
+            fetched_at: Instant::now(),
+            ttl: Duration::from_secs(ttl_secs as u64),
+        });
         Ok((ech_list, sticky_ip))
     }
 
@@ -488,8 +511,8 @@ impl DohResolver {
 
         let cf_zone = is_cloudflare_zone_host(&clean);
         let (a_res, https_res) = tokio::join!(
-            self.query_first(&clean, QTYPE_A),
-            self.query_first(&clean, QTYPE_HTTPS)
+            self.query_first(&clean, DnsGoal::Ipv4),
+            self.query_first(&clean, DnsGoal::AddressHints)
         );
         if a_res.is_err() && https_res.is_err() {
             return Err(a_res.err().unwrap_or_else(|| format!("DoH failed for {clean}")));
@@ -553,7 +576,11 @@ impl DohResolver {
 
         let ordered = order_candidates_by_fast_tcp(&candidates, 443).await;
         let ttl = Duration::from_secs(min_ttl_secs.clamp(60, 600) as u64);
-        self.host_cache.lock().insert(
+        let mut cache = self.host_cache.lock();
+        if net_bind::network_gen() != cur_gen {
+            return Err("network changed during address resolution".into());
+        }
+        cache.insert(
             clean,
             HostCacheEntry {
                 ips: ordered.clone(),
@@ -586,7 +613,31 @@ impl DohResolver {
         });
     }
 
-    async fn query_first(&self, domain: &str, qtype: u16) -> Result<ParsedDnsResponse, String> {
+    // HTTPS records can contain just hints or just ECH. Only cancel the other
+    // providers once the response is useful for this particular lookup.
+    fn usable_response(&self, goal: DnsGoal, answer: &mut ParsedDnsResponse) -> bool {
+        match goal {
+            DnsGoal::Ipv4 => !answer.ipv4.is_empty(),
+            DnsGoal::AddressHints => !answer.ipv4_hints.is_empty() || !answer.ipv4.is_empty(),
+            DnsGoal::Ech => {
+                answer.ech_configs.retain(|list| {
+                    crate::tls_upstream::is_valid_ech_config_list(list)
+                        && self
+                            .tls_connector
+                            .configure()
+                            .and_then(|mut cfg| cfg.set_ech_config_list(list))
+                            .is_ok()
+                });
+                !answer.ech_configs.is_empty()
+            }
+        }
+    }
+
+    async fn query_first(&self, domain: &str, goal: DnsGoal) -> Result<ParsedDnsResponse, String> {
+        let qtype = match goal {
+            DnsGoal::Ipv4 => QTYPE_A,
+            DnsGoal::AddressHints | DnsGoal::Ech => QTYPE_HTTPS,
+        };
         let query: Arc<[u8]> = Arc::from(build_dns_query(domain, qtype).into_boxed_slice());
         let waves: [&[DohUpstream]; 2] = [
             // Wave 1: race diverse primary resolvers (AliDNS + DNSPod + Cloudflare) concurrently
@@ -610,15 +661,12 @@ impl DohResolver {
                     continue;
                 };
                 match res {
-                    Ok(parsed) => {
-                        if (qtype == QTYPE_A && !parsed.ipv4.is_empty())
-                            || (qtype == QTYPE_HTTPS
-                                && (!parsed.ech_configs.is_empty() || !parsed.ipv4_hints.is_empty()))
-                        {
+                    Ok(mut parsed) => {
+                        if self.usable_response(goal, &mut parsed) {
                             set.abort_all();
                             return Ok(parsed);
                         }
-                        last_err = format!("{} returned empty answers for {domain}", upstream.ip);
+                        last_err = format!("{} returned no usable answers for {domain}", upstream.ip);
                     }
                     Err(err) => {
                         last_err = format!("{}: {err}", upstream.ip);
@@ -1167,5 +1215,53 @@ fn skip_dns_name(pkt: &[u8], mut off: usize) -> Result<usize, String> {
         if jumped > 128 {
             return Err("dns name too deep".to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn bootstrap_failure_is_limited_to_overlapping_lookups_on_the_same_network() {
+        let request = Instant::now();
+        let failure = BootstrapFailure {
+            network_gen: 2,
+            finished_at: request + Duration::from_millis(50),
+            error: "fixture offline".into(),
+        };
+        assert!(failure.covers(2, request));
+        assert!(!failure.covers(3, request));
+        assert!(!failure.covers(2, failure.finished_at));
+        assert!(!failure.covers(2, failure.finished_at + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn hints_alone_cannot_win_an_ech_race() {
+        let resolver = DohResolver::new().unwrap();
+        let mut response = ParsedDnsResponse {
+            ipv4_hints: vec![CURATED_CF_IPS[0]],
+            ..Default::default()
+        };
+        assert!(resolver.usable_response(DnsGoal::AddressHints, &mut response));
+        assert!(!resolver.usable_response(DnsGoal::Ech, &mut response));
+        assert!(!resolver.usable_response(DnsGoal::Ipv4, &mut response));
+    }
+
+    #[test]
+    fn malformed_configs_are_removed_before_selecting_or_caching_an_answer() {
+        let resolver = DohResolver::new().unwrap();
+        let mut response = ParsedDnsResponse {
+            ech_configs: vec![vec![0xfe, 13, 255, 255, 255], vec![0, 5, 0xfe, 13, 0, 1, 0]],
+            ..Default::default()
+        };
+        assert!(!resolver.usable_response(DnsGoal::Ech, &mut response));
+        let valid = base64::engine::general_purpose::STANDARD
+            .decode("AD7+DQA6AAAgACC7Lynj4wV+BBnVL8X0QRh3b422HOpP33YHm5NgbFpiSAAIAAEAAQABAAMAB2VjaC5jb20AAA==")
+            .unwrap();
+        response.ech_configs = vec![vec![0], valid.clone()];
+        assert!(resolver.usable_response(DnsGoal::Ech, &mut response));
+        assert_eq!(response.ech_configs, vec![valid]);
     }
 }

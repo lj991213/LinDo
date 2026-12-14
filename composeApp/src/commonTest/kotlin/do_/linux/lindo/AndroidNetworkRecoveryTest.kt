@@ -845,18 +845,110 @@ class AndroidNetworkRecoveryTest {
             )
         )
 
-        // User passes Turnstile -> Cloudflare forwards /challenge?__cf_chl_tk=... to Discourse origin (non-challenge 404)
-        // with fresh cf_clearance -> completes immediately without redirecting back to /!
+        // Build 185: the 404 and healthy cookie were observed while page 2 was still current.
+        // onPageStarted(page 3) followed 11 ms after the decision. Only page 3 can finish.
+        gate.onMainFrameFinished(e2)
+        val target = "https://linux.do/challenge?__cf_chl_tk=passed_tok"
+        gate.onMainFrameHttpError(target, statusCode = 404, challenged = false)
+        assertNull(gate.claimChallengeRoute404())
+        val e3 = gate.onPageStarted(target)
+        assertEquals(e3, gate.claimChallengeRoute404())
+        gate.onMainFrameFinished(e3)
+        assertTrue(gate.isChallengeRoute404(e3))
+        assertFalse(gate.shouldEvaluateCommittedForum(e3))
+        assertNull(gate.claimChallengeRoute404())
         assertEquals(
             AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE,
             AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
-                url = "https://linux.do/challenge?__cf_chl_tk=passed_tok",
+                url = target,
                 statusCode = 404,
                 challenged = false,
                 challengeObserved = true,
                 hasHealthyClearance = true
             )
         )
+    }
+
+    @Test fun challenge404BeforeStartBelongsToNextEpochEvenIfPreviousPageFinishesLate() {
+        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        val url = "https://linux.do/challenge"
+        val challenged = gate.onPageStarted(url)
+        gate.onMainFrameHttpError(url, 403, challenged = true)
+        gate.onMainFrameHttpError(url, 404, challenged = false)
+        assertNull(gate.claimChallengeRoute404())
+        gate.onMainFrameFinished(challenged)
+        val origin = gate.onPageStarted(url)
+        assertEquals(origin, gate.claimChallengeRoute404())
+        assertFalse(gate.isEpochChallenged(origin))
+        gate.onMainFrameFinished(origin)
+        assertTrue(gate.isChallengeRoute404(origin))
+        assertNull(gate.claimChallengeRoute404())
+        assertFalse(gate.shouldEvaluateCommittedForum(origin))
+        gate.onPageStarted(url)
+        assertFalse(gate.isChallengeRoute404(origin))
+        assertNull(gate.claimChallengeRoute404())
+    }
+
+    @Test fun challenge404AfterStartIsConsumedOnceAndCancelledOnFailureOrNewNavigation() {
+        val url = "https://linux.do/challenge?redirect=1"
+        for (committed in listOf(false, true)) {
+            val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+            val epoch = gate.onPageStarted(url)
+            if (committed) gate.onMainFrameCommitted(epoch)
+            gate.onMainFrameHttpError(url, 404, challenged = false)
+            assertEquals(epoch, gate.claimChallengeRoute404())
+            assertNull(gate.claimChallengeRoute404())
+            gate.onMainFrameNetworkError(epoch)
+            assertFalse(gate.isChallengeRoute404(epoch))
+            gate.onPageStarted(url)
+            assertNull(gate.claimChallengeRoute404())
+        }
+    }
+
+    @Test fun challenge404DoesNotAcceptAnotherHostTopicOrChallengedResponse() {
+        for (url in listOf("https://linux.do/t/777", "https://other.invalid/challenge", "https://linux.do/challenge")) {
+            val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+            gate.onMainFrameHttpError(url, 404, challenged = url == "https://linux.do/challenge")
+            gate.onPageStarted(url)
+            assertNull(gate.claimChallengeRoute404())
+        }
+    }
+
+    @Test fun challenge404WaitsForSlowCookieAndNeverAcceptsAChangingOrLateValueOnTimeout() {
+        val budget = AndroidVerificationEnginePolicy.POST_CHALLENGE_SETTLE_404_BUDGET_MS
+        fun observation() = AndroidVerificationEnginePolicy.ClearanceSettleTracker(
+            setOf("old"), 0L, maxBudgetMs = budget
+        )
+        val slow = observation()
+        assertFalse(slow.evaluate("old", 2_500L))
+        assertFalse(slow.evaluateAll(listOf("old", "new"), 4_000L))
+        assertFalse(slow.evaluate("new", 5_249L))
+        assertTrue(slow.evaluate("new", 5_250L))
+        assertEquals("new", slow.settledClearance)
+
+        val changing = observation()
+        assertFalse(changing.evaluate("first", budget - 1_000))
+        assertTrue(changing.evaluate("second", budget))
+        assertNull(changing.settledClearance)
+        val stale = observation()
+        assertTrue(stale.evaluate("old", budget))
+        assertNull(stale.settledClearance)
+    }
+
+    @Test fun postChallenge404RequiresFreshUnchallengedEvidenceEvenAfterSettleTimeout() {
+        val policy = AndroidVerificationEnginePolicy
+        val initial = policy.clearanceValues("cf_clearance=old", listOf("cf_clearance=partitioned; Partitioned"))
+        fun accepts(current: String, observed: Boolean = true): Boolean {
+            val usable = policy.hasUsableClearance(listOf(current), initial) { it == "rejected" }
+            return policy.evaluateChallengeRouteOriginResponse(
+                policy.CHALLENGE_FALLBACK_URL, 404, false, observed, usable
+            ) == AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE
+        }
+        val tracker = AndroidVerificationEnginePolicy.ClearanceSettleTracker(initial, 0L)
+        assertTrue(tracker.evaluate("old", policy.POST_CHALLENGE_SETTLE_MAX_BUDGET_MS))
+        for (value in listOf("", "old", "partitioned", "rejected")) assertFalse(accepts(value))
+        assertFalse(accepts("fresh", observed = false))
+        assertTrue(accepts("fresh"))
     }
 
     @Test fun unchallengedForumAndFallbackDoNotReportVerificationPassed() {

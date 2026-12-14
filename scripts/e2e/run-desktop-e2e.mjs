@@ -6,19 +6,15 @@
  *  --mode=chaos (default, 100% automated, offline):
  *    Serves the real built `desktop-tauri/dist` bundle against the local Chaos Proxy +
  *    Chaos Edge server and executes real user interactions in Headless Chrome CDP:
- *      1. Home feed + Topic reader load & scroll-position stability on live reply
- *      2. Reply Composer 403 upload challenge -> styled Lindo banner -> verify ->
- *         one-shot auto-resume upload + zero auto-publish + html.lindo-composer-open
- *      3. Chat Workspace initial 403 challenge -> verify -> auto-reload history +
- *         attachment rendering + zero send replay
- *      4. Settings -> Diagnostics -> Export Log modal (3x2 rounded chip selector,
- *         zero native <select> elements)
- *      5. Multi-theme visual capture (Standard/Lightweight x Dark/Light)
+ *      1. Home feed + Topic reader load
+ *      2. Discover ranking cache, scroll restoration, split reader and manual refresh
+ *      3. Reply Composer 403 upload challenge, verify, one-shot resume and zero auto-publish
+ *      4. Settings -> Diagnostics -> Export Log chip selector
  *
  *  --mode=live (uses persisted profile from `scripts/e2e/auth-bootstrap.mjs`):
  *    Runs low-frequency, strictly read-only authenticated smoke checks against real
  *    `https://linux.do`. Never solves/bypasses real Turnstile challenges; reports
- *    CHALLENGE_REQUIRED cleanly if human verification is needed.
+ *    BLOCKED if human verification is needed.
  *
  * Usage:
  *   node scripts/e2e/run-desktop-e2e.mjs [--mode=chaos|live] [--out <dir>]
@@ -60,6 +56,7 @@ const MIME_TYPES = {
 function parseArgs(argv) {
   const modeArg = argv.find((a) => a.startsWith("--mode="));
   const mode = modeArg ? modeArg.split("=")[1] : "chaos";
+  if (!["chaos", "live"].includes(mode)) throw new Error("Expected --mode=chaos or --mode=live");
   const outIdx = argv.indexOf("--out");
   const outDir =
     outIdx >= 0 && argv[outIdx + 1]
@@ -76,7 +73,7 @@ function classifyChallenge(status, headers, body) {
   return { isChallenge, isChallenge429: status === 429 && isChallenge };
 }
 
-function startDistChaosServer(proxyUrl, edgeOrigin) {
+export function startDistChaosServer(proxyUrl, edgeOrigin, { forward = fetch, distDir = DIST_DIR } = {}) {
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
     if (reqUrl.pathname === "/__tauri_bridge__") {
@@ -88,7 +85,7 @@ function startDistChaosServer(proxyUrl, edgeOrigin) {
       const headers = { ...(payload.headers || {}) };
       delete headers.host;
       try {
-        const upstream = await fetch(`${base}${targetUrl.pathname}${targetUrl.search}`, {
+        const upstream = await forward(`${base}${targetUrl.pathname}${targetUrl.search}`, {
           method: payload.method || "GET",
           headers,
           body: payload.body,
@@ -116,8 +113,8 @@ function startDistChaosServer(proxyUrl, edgeOrigin) {
 
     let relPath = decodeURIComponent(reqUrl.pathname);
     if (relPath === "/") relPath = "/index.html";
-    const fullPath = path.resolve(DIST_DIR, "." + relPath);
-    if (!fullPath.startsWith(DIST_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+    const fullPath = path.resolve(distDir, "." + relPath);
+    if (!fullPath.startsWith(distDir + path.sep) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
       res.writeHead(404);
       res.end("Not found");
       return;
@@ -142,15 +139,16 @@ function startDistChaosServer(proxyUrl, edgeOrigin) {
   });
 }
 
-function buildBridgeInitScript() {
+export function buildBridgeInitScript({ enableAnimations = false } = {}) {
   return `(() => {
     const preferences = {
       appearance: "dark",
       themeStyle: "standard",
       autoOpenFirstTopic: true,
-      enableAnimations: false,
+      enableAnimations: ${Boolean(enableAnimations)},
       keepOpenTopics: true,
     };
+    window.__lindoFeedRequests = { latest: 0, top: 0 };
     const eventListeners = new Map();
     const callbacks = new Map();
     let nextCbId = 1;
@@ -212,6 +210,9 @@ function buildBridgeInitScript() {
         if (cmd === "save_local_draft" || cmd === "delete_local_draft") return {};
         if (cmd === "get_ech_status") return { mode: "smart_auto", active: false, port: 0, proxyOrVpn: false };
         if (cmd === "site_request") {
+          const { pathname } = new URL(args.url);
+          if (pathname === "/top.json") window.__lindoFeedRequests.top++;
+          if (pathname === "/latest.json") window.__lindoFeedRequests.latest++;
           const r = await fetch("/__tauri_bridge__", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -297,11 +298,59 @@ async function runChaosMode(outDir) {
 
     await recordStep("feed-and-reader", "首页与话题阅读加载", async () => {
       await cdp.waitFor(
-        `document.body.innerText.includes("Chaos Lab 测试主题") && !!document.querySelector(".lindo-reader-scroll")`,
+        `document.body?.innerText.includes("Chaos Lab 测试主题") && !!document.querySelector(".lindo-reader-scroll")`,
         { timeoutMs: 12_000, label: "Feed and TopicReader" }
       );
       const shot = await cdp.screenshot(path.join(shotsDir, "01-feed-reader.png"));
       return { summary: "Loaded HomeFeed & Topic #711", screenshot: path.relative(outDir, shot) };
+    });
+
+    await recordStep("discover-ranking-cache", "热门话题跨页切换、分栏阅读与手动刷新", async () => {
+      const tab = async (name) => {
+        await cdp.eval(`[...document.querySelectorAll("aside button")].find(b => b.textContent.trim() === "${name}").click()`);
+      };
+      const ranking = `document.querySelector('[data-discover-section="hot-topics"]')`;
+      const ready = `${ranking}?.textContent.includes("Chaos Lab 测试主题") && document.querySelector('[title="刷新热门"]')?.disabled === false`;
+      const scroll = `document.querySelector("[data-discover-scroll]")`;
+      const counts = () => cdp.eval("window.__lindoFeedRequests");
+      const before = await counts();
+      assert.equal(before.top, 0);
+      for (let i = 0; i < 3; i++) {
+        if (i > 0) {
+          await tab("首页");
+          await cdp.waitFor(`!${ranking}`, { label: "Home active" });
+        }
+        await tab("发现");
+        await cdp.waitFor(ready, { label: "Discover ranking ready" });
+        if (i === 0) {
+          await cdp.eval(`new Promise(resolve => {
+            const list = ${scroll};
+            list.addEventListener("scroll", () => resolve(true), { once: true });
+            list.scrollTop = 80;
+            if (!list.scrollTop) resolve(false);
+          })`);
+        }
+        assert.equal(await cdp.eval(`${scroll}.scrollTop`), 80, "Discover must restore the scroll offset");
+      }
+      await cdp.eval(`${scroll}.scrollTop = 0`);
+      assert.deepEqual(await counts(), { latest: before.latest, top: 1 });
+      await cdp.eval(`[...${ranking}.querySelectorAll("button")].find(b => b.textContent.includes("Chaos Lab")).click()`);
+      await cdp.waitFor(`${ranking}?.querySelector('[aria-current="true"]') && !!document.querySelector('[data-pane="right"] .lindo-reader-scroll')`, { label: "Discover split view" });
+      const toggle = action => `document.querySelector('[aria-label="${action}右侧阅读栏"]')`;
+      const normal = await cdp.eval(`getComputedStyle(${toggle("收起")}).color`);
+      await cdp.eval(`${toggle("收起")}.click()`);
+      await cdp.waitFor(`!!${toggle("展开")} && !document.querySelector('[data-pane="right"]')`, {label: "Discover collapsed"});
+      assert.equal(await cdp.eval(`getComputedStyle(${toggle("展开")}).color`), normal);
+      await cdp.eval(`${toggle("展开")}.click()`);
+      await cdp.waitFor(`${ranking}?.querySelector('[aria-current="true"]') && !!document.querySelector('[data-pane="right"] .lindo-reader-scroll')`, {label: "Reopened reader"});
+      assert.deepEqual(await counts(), { latest: before.latest, top: 1 });
+      const shot = await cdp.screenshot(path.join(shotsDir, "discover-split.png"));
+      await cdp.eval(`document.querySelector('[title="刷新热门"]').click()`);
+      await cdp.waitFor(`window.__lindoFeedRequests.top >= 2 && ${ready}`, { label: "Manual refresh" });
+      assert.deepEqual(await counts(), { latest: before.latest, top: 2 });
+      await tab("首页");
+      await cdp.waitFor(`!${ranking} && !!document.querySelector(".lindo-reader-scroll")`, { label: "Return to Home" });
+      return { summary: "3 visits, scrollTop=80, 1 ranking request + 1 manual refresh, no extra Home requests", screenshot: path.relative(outDir, shot) };
     });
 
     await recordStep("composer-upload-403-auto-resume", "回复框附件 403 弹盾 + 验证后自动续传 + 性能隔离", async () => {
@@ -421,84 +470,33 @@ async function runChaosMode(outDir) {
   return checks;
 }
 
-async function runLiveMode(outDir) {
-  const siteOrigin = process.env.LINDO_E2E_ORIGIN || "https://linux.do";
+async function runLiveMode(siteOrigin) {
   if (!fs.existsSync(DEFAULT_PROFILE_DIR)) {
-    throw new Error(
-      `No persisted login profile found at ${DEFAULT_PROFILE_DIR}. Run: node scripts/e2e/auth-bootstrap.mjs`
-    );
+    return [{ id: "live-session", label: "独立测试登录态", status: "BLOCKED", durationMs: 0,
+      summary: "Missing isolated browser profile. Run scripts/e2e/auth-bootstrap.mjs first." }];
   }
-  const chrome = await launchChrome({
-    headless: true,
-    userDataDir: DEFAULT_PROFILE_DIR,
-    windowSize: "1320,840",
-    startUrl: `${siteOrigin}/latest`,
-  });
-  const shotsDir = path.join(outDir, "screenshots");
-  const checks = [];
-
+  const { checkLiveSession, openLivePage } = await import("./live-smoke.mjs");
+  const chrome = await launchChrome({ headless: true, userDataDir: DEFAULT_PROFILE_DIR });
+  const { cdp } = chrome;
   try {
-    const { cdp } = chrome;
-    await new Promise((r) => setTimeout(r, 2500));
-
-    const endpoints = [
-      { id: "live-session", path: "/session/current.json", label: "持久化登录态 (/session/current.json)" },
-      { id: "live-latest", path: "/latest.json?no_definitions=true", label: "首页列表 (/latest.json)" },
-      { id: "live-chat-list", path: "/chat/api/me/channels", label: "聊天列表 (/chat/api/me/channels)" },
-    ];
-
-    for (const ep of endpoints) {
-      const t0 = Date.now();
-      const res = await cdp.eval(`(async () => {
-        const r = await fetch(${JSON.stringify(`${siteOrigin}${ep.path}`)}, {
-          credentials: "include",
-          headers: { Accept: "application/json", "Discourse-Background": "true" },
-        });
-        const ct = (r.headers.get("content-type") || "").toLowerCase();
-        const cf = (r.headers.get("cf-mitigated") || "").toLowerCase();
-        const text = await r.text();
-        return { status: r.status, ct, cf, bytes: text.length, preview: text.slice(0, 140) };
-      })()`);
-      const isChallenge = res.cf.includes("challenge") || res.ct.includes("text/html");
-      if (isChallenge) {
-        checks.push({
-          id: ep.id,
-          label: ep.label,
-          status: "BLOCKED",
-          durationMs: Date.now() - t0,
-          summary: `Cloudflare challenge encountered (HTTP ${res.status}). Re-run auth-bootstrap.mjs interactively.`,
-        });
-        break;
-      }
-      const ok = res.status === 200 && res.ct.includes("application/json");
-      checks.push({
-        id: ep.id,
-        label: ep.label,
-        status: ok ? "PASS" : "FAIL",
-        durationMs: Date.now() - t0,
-        summary: `HTTP ${res.status}, ${res.bytes} bytes`,
-      });
-      await new Promise((r) => setTimeout(r, 1200)); // gentle rate pacing for live site
-    }
-    const shot = await cdp.screenshot(path.join(shotsDir, "live-home.png"));
-    checks.push({
-      id: "live-screenshot",
-      label: "真实站点状态截图",
-      status: "PASS",
-      durationMs: 0,
-      summary: "Captured live authenticated session snapshot",
-      screenshot: path.relative(outDir, shot),
-    });
+    // Capture the navigation itself. A challenge page must not be counted as a
+    // successful login just because a screenshot was created.
+    const issue = await openLivePage(cdp, siteOrigin);
+    if (issue) return [issue];
+    return await checkLiveSession(cdp, siteOrigin);
+  } catch {
+    return [{ id: "live-page", label: "站点页面", status: "FAIL", durationMs: 0,
+      summary: "Failed to open the test site or evaluate the session check" }];
   } finally {
     await chrome.close();
   }
-  return checks;
 }
 
 async function main() {
   const { mode, outDir } = parseArgs(process.argv.slice(2));
   fs.mkdirSync(outDir, { recursive: true });
-  const checks = mode === "live" ? await runLiveMode(outDir) : await runChaosMode(outDir);
+  const origin = mode === "live" ? new URL(process.env.LINDO_E2E_ORIGIN || "https://linux.do").origin : null;
+  const checks = origin ? await runLiveMode(origin) : await runChaosMode(outDir);
 
   const passed = checks.filter((c) => c.status === "PASS").length;
   const failed = checks.filter((c) => c.status === "FAIL").length;
@@ -506,6 +504,8 @@ async function main() {
 
   const report = {
     mode,
+    target: !origin ? "local-chaos" : origin === "https://linux.do" ? "linux.do" : "custom-origin",
+    coverage: origin ? "Chrome API reads only, no native client or message send" : "Desktop UI with simulated IPC",
     generatedAt: new Date().toISOString(),
     summary: { total: checks.length, passed, failed, blocked },
     checks,
@@ -518,7 +518,7 @@ async function main() {
   if (failed > 0 || blocked > 0) process.exitCode = 1;
 }
 
-main().catch((err) => {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

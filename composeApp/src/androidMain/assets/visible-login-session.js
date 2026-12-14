@@ -2,7 +2,9 @@
     if (location.origin !== 'https://linux.do') return JSON.stringify({state:'idle'});
     var path = location.pathname || '';
     if (/^\/(login|user-api-key|session\/otp|session\/sso|auth)(\/|$)/.test(path))
-        return JSON.stringify({state:'login'});
+        // Preserve the login state. Report a visible challenge marker without polling
+        // the session endpoint, transferring the page URL or replaying an OTP.
+        return JSON.stringify({state:'login', challengePage:inspectForumDocument(document, true, false, true).challenge === true});
     var page = inspectForumDocument(document);
     if (page.challenge) return JSON.stringify({state:'challenge'});
     if (document.readyState === 'loading') return JSON.stringify({state:'idle'});
@@ -75,10 +77,37 @@
             if (response.headers.get('cf-mitigated') === 'challenge') { probe.state='lookupChallenge'; return; }
             if (response.status === 403) { probe.state='denied'; return; }
             if (response.status === 429) {
-                var retry = response.headers.get('Retry-After') || '';
-                var wait = retry.trim() && isFinite(Number(retry)) ? Number(retry)*1000 : Date.parse(retry)-Date.now();
-                if (!isFinite(wait) || wait <= 0) wait=2000;
-                probe.retryAfter=retry; probe.rateLimitAttempt=probe.attempts;
+                var retry = (response.headers.get('Retry-After') || '').trim();
+                var reset = (response.headers.get('X-RateLimit-Reset') || response.headers.get('RateLimit-Reset') ||
+                    response.headers.get('X-Rate-Limit-Reset') || '').trim();
+                var nowSec = Math.floor(Date.now()/1000);
+                var seconds = /^\d+$/.test(retry) ? Number(retry) :
+                    (/[a-z]/i.test(retry) ? Math.floor(Date.parse(retry)/1000)-nowSec : 0);
+                var source = 'retry-after';
+                if (!(seconds > 0) && /^\d+$/.test(reset)) {
+                    seconds = Number(reset);
+                    if (seconds > 1000000000) seconds -= nowSec;
+                    source = 'rate-limit-reset';
+                }
+                if (!(seconds > 0) && typeof response.json === 'function') {
+                    try {
+                        var data = await response.json();
+                        var extras = data && (data.extras || data);
+                        for (var key of ['wait_seconds','time_left']) {
+                            var value = extras && extras[key];
+                            if (typeof value !== 'number' && typeof value !== 'string') continue;
+                            var hint = Number(value);
+                            if (isFinite(hint) && hint > 0) {
+                                seconds = Math.ceil(hint);
+                                source = 'body';
+                                break;
+                            }
+                        }
+                    } catch (_) {}
+                }
+                if (!(seconds > 0)) { seconds = 2; source = 'local'; }
+                var wait = Math.min(seconds,604800)*1000;
+                probe.waitSource=source; probe.waitMs=wait; probe.rateLimitAttempt=probe.attempts;
                 probe.nextAt=Date.now()+wait;
                 probe.state=probe.attempts < 2 && wait <= 10000 ? 'waiting' : 'error';
                 return;

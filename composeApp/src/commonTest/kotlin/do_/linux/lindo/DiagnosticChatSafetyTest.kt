@@ -34,15 +34,30 @@ class DiagnosticChatSafetyTest {
     private suspend fun send(generation: Long = auth.sessionGeneration) =
         repo.sendDiagnosticReport("alice", generation, "file.log", "data")
 
-    @Test fun staleSessionAndAuthorAccountCannotSend() = runBlocking {
+    @Test fun staleSessionAndPreviousOwnerCannotSend() = runBlocking {
         val stale = assertFailsWith<DiagnosticSendException> { send(auth.sessionGeneration + 1) }
         assertEquals("已导出，账号已切换", stale.notice)
         auth.restorePersistedSession(AuthenticatedUserProfile(2, "Jedilus", "J"), null, "_t=author")
-        assertNull(repo.diagnosticSender())
+        assertEquals("Jedilus", repo.diagnosticSender())
         val authorErr = assertFailsWith<DiagnosticSendException> { send() }
         assertEquals("已导出，账号已切换", authorErr.notice)
         assertEquals(0, uploads)
         assertTrue(requests.isEmpty())
+    }
+
+    @Test fun authorCanSendOnlyToAnExplicitSelfDm() = runBlocking {
+        auth.restorePersistedSession(AuthenticatedUserProfile(2, "Jedilus", "J"), null, "_t=author; cf_clearance=fixture")
+        suspend fun share() = repo.sendDiagnosticReport("Jedilus", auth.sessionGeneration, "file.log", "data")
+        auth.webViewHttpExecutor = { _, _, _, _ -> 200 to dm.replace("jedilus", "other") }
+        assertFailsWith<DiagnosticSendException> { share() }
+        assertEquals(0, uploads)
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            requests.add(url)
+            if (url.endsWith("direct-message-channels")) 200 to dm else 200 to """{"message_id":18}"""
+        }
+        assertEquals(44, share())
+        assertEquals(1, uploads)
+        assertEquals(listOf("https://linux.do/chat/api/direct-message-channels", "https://linux.do/chat/44.json"), requests)
     }
 
     @Test fun rejectsGroupsOtherPeersAndChallengeWithoutUploading() = runBlocking {
