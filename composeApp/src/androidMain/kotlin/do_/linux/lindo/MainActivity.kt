@@ -5716,7 +5716,7 @@ class MainActivity : ComponentActivity() {
         LinDoDiagnosticLogger.recordBreadcrumb("Lifecycle", "onPause")
         sampleRuntimeCookie("pause")
         lastPausedAtEpochMs = System.currentTimeMillis()
-        val firstPoppedBatch = ScreenTrackEngine.flushCurrentTopic()
+        ScreenTrackEngine.enqueueCurrentTopic()
         UserPresenceService.setAppForeground(false)
         postOnCookieIo {
             runCatching {
@@ -5745,15 +5745,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        val hasTimingFlush = firstPoppedBatch != null || ScreenTrackEngine.hasPendingWork()
+        val hasTimingFlush = ScreenTrackEngine.hasPendingWork()
         pauseWebViewJob?.cancel()
         if (hasTimingFlush && UserApiKeyAuthManager.isAuthorized() && apiWebView != null) {
             pauseWebViewJob = activityScope.launch {
                 try {
                     withTimeoutOrNull(500L) {
-                        var next = firstPoppedBatch ?: ScreenTrackEngine.popNextSendableBatch()
-                        while (next != null) {
-                            val batch = next
+                        while (true) {
+                            val batch = LinuxDoRepository.pollReadingTimings() ?: break
                             var status: Int? = null
                             try {
                                 status = LinuxDoRepository.sendTopicTimings(batch)
@@ -5761,7 +5760,6 @@ class MainActivity : ComponentActivity() {
                                 ScreenTrackEngine.onBatchSendResult(batch, status)
                             }
                             if (status == null || status !in 200..299) break
-                            next = ScreenTrackEngine.popNextSendableBatch()
                         }
                     }
                 } finally {
@@ -5772,13 +5770,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } else {
-            if (firstPoppedBatch != null) {
-                ScreenTrackEngine.consolidateBatch(
-                    firstPoppedBatch.topicId,
-                    firstPoppedBatch.topicTimeMs,
-                    firstPoppedBatch.timingsMs
-                )
-            }
             runCatching { apiWebView?.onPause() }
             runCatching { activeModalWebView?.onPause() }
         }
@@ -6242,13 +6233,13 @@ internal fun AndroidWebLoginModal(
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
                     "SiteVerify",
-                    "Visible verification page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, forumReached=$completed, challengeObserved=$sawChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted)"
+                    "Visible verification page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, forumReached=$completed, closeRequested=$dismissed, challengeObserved=$sawChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted)"
                 )
             } else if (login) {
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.AUTH,
                     "WebLogin",
-                    "Visible login page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, authenticated=$completed, host=$host, viewportPx=${webViewRef?.width ?: 0}x${webViewRef?.height ?: 0}, imeVisible=$imeVisibleLatest)"
+                    "Visible login page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, authenticated=$completed, closeRequested=$dismissed, host=$host, viewportPx=${webViewRef?.width ?: 0}x${webViewRef?.height ?: 0}, imeVisible=$imeVisibleLatest)"
                 )
             }
         }
@@ -6596,7 +6587,9 @@ internal fun AndroidWebLoginModal(
                                         LinDoDiagnosticLogger.warn(
                                             if (verifying) DiagnosticCategory.NETWORK else DiagnosticCategory.AUTH,
                                             if (verifying) "SiteVerifyConsole" else "WebLoginConsole",
-                                            "JS ERROR ($srcHost:${consoleMessage.lineNumber()}): $safeMsg"
+                                            if (safeMsg.startsWith("[Report Only]", ignoreCase = true))
+                                                "CSP report-only ($srcHost:${consoleMessage.lineNumber()})"
+                                            else "JS ERROR ($srcHost:${consoleMessage.lineNumber()}): $safeMsg"
                                         )
                                     }
                                 }
@@ -6809,7 +6802,8 @@ internal fun AndroidWebLoginModal(
                                             LinDoDiagnosticLogger.warn(
                                                 if (verifying) DiagnosticCategory.NETWORK else DiagnosticCategory.AUTH,
                                                 if (verifying) "SiteVerify" else "WebLogin",
-                                                "Modal HTTP ${response.statusCode} (main=${request.isForMainFrame}, path=$normPath, ray=${ray ?: "none"})"
+                                                "Modal HTTP ${response.statusCode} (main=${request.isForMainFrame}, path=$normPath, ray=${ray ?: "none"}) " +
+                                                    LinDoDiagnosticLogger.modalHttpEvidence(response.responseHeaders.orEmpty())
                                             )
                                         }
                                     }
@@ -6818,7 +6812,7 @@ internal fun AndroidWebLoginModal(
                                     request.url.scheme != "https" || request.url.host != "linux.do"
                                 ) return
                                 val challenged = response.responseHeaders.orEmpty().any { (name, value) ->
-                                    name.equals("cf-mitigated", true) && value.equals("challenge", true)
+                                    name.equals("cf-mitigated", true) && value.trim().equals("challenge", true)
                                 }
                                 epochGate.onMainFrameHttpError(request.url.toString(), response.statusCode, challenged)
                                 val ray = response.responseHeaders.orEmpty().entries.firstOrNull { it.key.equals("cf-ray", true) }?.value
@@ -6833,7 +6827,8 @@ internal fun AndroidWebLoginModal(
                                 LinDoDiagnosticLogger.info(
                                     DiagnosticCategory.NETWORK,
                                     "SiteVerify",
-                                    "Visible page HTTP error (status=${response.statusCode}, challenge=$challenged, responses=$responseCountSnapshot, ray=${ray ?: "none"})"
+                                    "Visible page HTTP error (status=${response.statusCode}, challenge=$challenged, responses=$responseCountSnapshot, ray=${ray ?: "none"}) " +
+                                        LinDoDiagnosticLogger.modalHttpEvidence(response.responseHeaders.orEmpty())
                                 )
                                 val reqUrl = request.url.toString()
                                 handleChallengeRoute404(v)

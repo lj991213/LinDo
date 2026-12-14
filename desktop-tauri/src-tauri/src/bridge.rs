@@ -2086,6 +2086,7 @@ struct BridgeRuntime {
     last_expiry_check: Option<([u8; 32], Instant)>,
     rate_limit_until: Option<Instant>,
     background_read_wait_until: Option<Instant>,
+    last_passive_poll: Option<Instant>,
     upload_wait_until: Option<Instant>,
     rate_limit_epoch: u64,
     fg_challenge_until: Option<Instant>,
@@ -2103,6 +2104,25 @@ struct BridgeRuntime {
 }
 
 impl BridgeRuntime {
+    // Only optional refreshes share this interval. Autocomplete, explicit
+    // reads and writes (including chat receipts) keep their usual priority.
+    fn is_passive_poll(background: bool, method: &str, url: &str) -> bool {
+        if !background { return false; }
+        let Some(path) = url.strip_prefix("https://linux.do/") else { return false };
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        if method == "POST" { return path == "topics/timings"; }
+        method == "GET" && (matches!(path,
+            "latest.json" | "new.json" | "unread.json" | "session/current.json"
+            | "notifications.json" | "chat/api/me/channels")
+            || (path.starts_with("t/") && path.ends_with("/posts.json")))
+    }
+
+    fn passive_poll_wait(&self, now: Instant) -> Duration {
+        self.last_passive_poll.map_or(Duration::ZERO, |last| {
+            (last + Duration::from_millis(500)).saturating_duration_since(now)
+        })
+    }
+
     fn record_wait(&mut self, now: Instant, ms: u64, background: bool, upload: bool) {
         let wait = Duration::from_millis(ms);
         let slot = if background { &mut self.background_read_wait_until }
@@ -2253,6 +2273,7 @@ impl BridgeEngine {
                 last_expiry_check: None,
                 rate_limit_until: None,
                 background_read_wait_until: None,
+                last_passive_poll: None,
                 upload_wait_until: None,
                 rate_limit_epoch: 0,
                 fg_challenge_until: None,
@@ -3961,6 +3982,7 @@ impl BridgeEngine {
             is_background = true;
         }
         let is_write = method_upper != "GET" && method_upper != "HEAD";
+        let passive_poll = BridgeRuntime::is_passive_poll(is_background, &method_upper, url);
         let req_priority = if is_background || is_timings_req {
             RequestPriority::Low
         } else if is_write {
@@ -4142,7 +4164,14 @@ impl BridgeEngine {
                 let min_floor = if is_background || is_timings_req { 1.6 } else { 0.0 };
                 let window_wait = self.sliding_pacer.lock().unwrap().reserve(now_pace);
                 let bucket_wait = self.api_pacer.lock().unwrap().reserve(now_pace, min_floor);
-                let pace_wait = window_wait.max(bucket_wait);
+                // The low-priority gate serializes background dispatch, but
+                // fast replies can still bunch up on resume. Overlap all waits.
+                let poll_wait = if passive_poll {
+                    self.inner.lock().unwrap().passive_poll_wait(now_pace)
+                } else {
+                    Duration::ZERO
+                };
+                let pace_wait = window_wait.max(bucket_wait).max(poll_wait);
                 if !pace_wait.is_zero() {
                     pace_wait_ms += pace_wait.as_millis() as u64;
                     tokio::time::sleep(pace_wait).await;
@@ -4219,10 +4248,19 @@ impl BridgeEngine {
                 .await
             } else {
                 let _nav = self.nav_lock.read().await;
-                // Navigation can suspend after pacing. Skip stale background traffic at the last gate.
+                // A single low-priority permit is held through dispatch.
+                // Stamp actual bridge handoff, never a cancelled reservation.
                 if is_background {
-                    if let Some(response) = dispatch_backoff(&self.inner.lock().unwrap()) {
+                    let mut rt = self.inner.lock().unwrap();
+                    if let Some(response) = dispatch_backoff(&rt) {
                         return Ok(response);
+                    }
+                    if passive_poll {
+                        let now = Instant::now();
+                        if call_deadline.is_expired(now) {
+                            return Err("后台检查已超时，等待下次刷新".into());
+                        }
+                        rt.last_passive_poll = Some(now);
                     }
                 }
                 // Bootstrap may have navigated since the request started. Bind the response to the document that sent it.
@@ -9258,6 +9296,46 @@ mod tests {
         assert_eq!(fields["rateLimitReset"], "60");
         reply["retryAfter"] = json!("10");
         assert_eq!(server_wait_hint(&reply, 0), Some((10000, "retry-after")));
+    }
+
+    #[test]
+    fn resume_poll_spacing_excludes_manual_reads_search_and_user_writes() {
+        for url in [
+            "https://linux.do/chat/api/me/channels", "https://linux.do/latest.json?no_definitions=true",
+            "https://linux.do/t/42/posts.json?post_number=2&asc=true", "https://linux.do/session/current.json",
+            "https://linux.do/notifications.json", "https://linux.do/new.json", "https://linux.do/unread.json",
+        ] {
+            assert!(BridgeRuntime::is_passive_poll(true, "GET", url));
+            assert!(!BridgeRuntime::is_passive_poll(false, "GET", url));
+        }
+        assert!(BridgeRuntime::is_passive_poll(true, "POST", "https://linux.do/topics/timings"));
+        for url in ["https://linux.do/search.json?q=x", "https://linux.do/t/42.json"] {
+            assert!(!BridgeRuntime::is_passive_poll(true, "GET", url));
+        }
+        for url in ["https://linux.do/chat/api/channels/1/messages", "https://linux.do/posts.json"] {
+            assert!(!BridgeRuntime::is_passive_poll(true, "POST", url));
+            assert!(!BridgeRuntime::is_passive_poll(false, "POST", url));
+        }
+    }
+
+    #[test]
+    fn resume_poll_spacing_uses_actual_handoffs_and_preserves_longer_waits() {
+        let eng = BridgeEngine::new(PersistedState::default());
+        let mut rt = eng.inner.lock().unwrap();
+        let t = Instant::now();
+        let mut sent = Vec::new();
+        for ms in [312, 1011, 1211, 1509, 3011] {
+            let now = t + Duration::from_millis(ms);
+            let dispatch = now + rt.passive_poll_wait(now);
+            rt.last_passive_poll = Some(dispatch);
+            sent.push(dispatch.duration_since(t).as_millis());
+        }
+        assert_eq!(sent, [312, 1011, 1511, 2011, 3011]);
+        let at = rt.last_passive_poll.unwrap();
+        rt.record_wait(at, 8_000, true, false);
+        assert_eq!(rt.passive_poll_wait(at + Duration::from_millis(500)), Duration::ZERO);
+        assert_eq!(rt.background_backoff(at + Duration::from_secs(1)).unwrap().rate_limited_ms, Some(7_000));
+        assert!(rt.request_backoff_for(at, Some(42)).is_none());
     }
 
     #[test]

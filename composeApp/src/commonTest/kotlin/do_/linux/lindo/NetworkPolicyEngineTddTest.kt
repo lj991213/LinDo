@@ -574,6 +574,22 @@ class NetworkPolicyEngineTddTest {
     }
 
     @Test
+    fun simultaneousReservationsStaggerOnlyTheQueuedTail() {
+        val pacer = do_.linux.lindo.core.network.SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
+        val departures = (0 until 15).map { pacer.reserveDelayMs(1_000L) }
+        assertEquals(List(6) { 0L }, departures.take(6))
+        assertEquals(listOf(3000L, 3100L, 3200L), departures.drop(6).take(3))
+        assertTrue(departures.drop(6).zipWithNext().all { (a, b) -> b - a >= 100L })
+        assertTrue(departures.windowed(7).all { it.last() - it.first() >= 3000L })
+        pacer.reset()
+        repeat(6) { assertEquals(0L, pacer.reserveDelayMs(1_000L)) }
+        assertEquals(3000L, pacer.reserveDelayMs(1_000L))
+        // Original six reservations expired, but the waiting seventh is just waking.
+        assertEquals(100L, pacer.reserveDelayMs(4_000L))
+        assertEquals(0L, pacer.reserveDelayMs(8_000L))
+    }
+
+    @Test
     fun t14_slidingWindowPacer_foregroundPacing_and_messageBus404Stop(): Unit = runBlocking {
         // 1. SlidingWindowPacer: first 6 requests in 3s wait 0ms; 7th & 8th stagger cleanly to enforce <= 6 req / 3s
         val pacer = do_.linux.lindo.core.network.SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)

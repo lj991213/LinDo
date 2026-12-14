@@ -530,14 +530,14 @@ class AdaptiveTokenBucket(
 /**
  * 精确滑动时间窗速率限制器（3s 滑窗最多 6 个请求）：
  * - 任意 3s 窗口内的前 6 个请求 0ms 零延迟直通，兼顾首屏/点帖秒开体感；
- * - 第 7 个及以上请求按最早槽位虚拟时间平滑排期（并发协程自动阶梯错峰，无惊群），
- *   从根源杜绝密集请求触发 `linux.do` Cloudflare `HTTP 429 [cf-mitigated: challenge]` 速率限制盾。
+ * - 超出预算的请求按最早可用时间排队，避免等待结束后同时唤醒。
  */
 class SlidingWindowPacer(
     private val maxPerWindow: Int = 6,
     private val windowMs: Long = 3_000L
 ) {
     private val scheduledDeparturesMs = ArrayDeque<Long>()
+    private var nextQueuedSlotMs: Long? = null
 
     @Synchronized
     fun reserveDelayMs(nowMs: Long = System.currentTimeMillis()): Long {
@@ -545,19 +545,20 @@ class SlidingWindowPacer(
         while (scheduledDeparturesMs.isNotEmpty() && scheduledDeparturesMs.first() <= cutoff) {
             scheduledDeparturesMs.removeFirst()
         }
-        if (scheduledDeparturesMs.size < maxPerWindow) {
-            scheduledDeparturesMs.addLast(nowMs)
-            return 0L
-        }
-        val oldest = scheduledDeparturesMs.removeFirst()
-        val departureAt = max(nowMs, oldest + windowMs)
+        val available = if (scheduledDeparturesMs.size >= maxPerWindow)
+            scheduledDeparturesMs.removeFirst() + windowMs else nowMs
+        // Equal timestamps expire together. Space only the queued tail, including
+        // arrivals just as a delayed request wakes. Leave the idle burst intact.
+        val departureAt = maxOf(nowMs, available, nextQueuedSlotMs ?: nowMs)
+        nextQueuedSlotMs = if (departureAt > nowMs) departureAt + 100L else null
         scheduledDeparturesMs.addLast(departureAt)
-        return (departureAt - nowMs).coerceAtLeast(0L)
+        return departureAt - nowMs
     }
 
     @Synchronized
     fun reset() {
         scheduledDeparturesMs.clear()
+        nextQueuedSlotMs = null
     }
 }
 

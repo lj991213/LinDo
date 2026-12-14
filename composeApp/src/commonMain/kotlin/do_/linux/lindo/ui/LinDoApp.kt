@@ -4472,7 +4472,7 @@ internal fun LinDoApp(
         }
         suspend fun flushPendingBatchesOnce() {
             while (isAuthorized) {
-                val batch = ScreenTrackEngine.popNextSendableBatch() ?: break
+                val batch = LinuxDoRepository.pollReadingTimings() ?: break
                 var status: Int? = null
                 try { status = LinuxDoRepository.sendTopicTimings(batch) }
                 finally { ScreenTrackEngine.onBatchSendResult(batch, status) }
@@ -18970,7 +18970,7 @@ internal fun CommunityProfileScreen(
                                     }
                                 }.onFailure {
                                     if (AppUpdateManager.latestInfo?.hasUpdate != true) {
-                                        updateCheckFeedback = "检查失败"
+                                        updateCheckFeedback = AppUpdateManager.checkFailureLabel(it, "检查失败")
                                     }
                                 }
                             }

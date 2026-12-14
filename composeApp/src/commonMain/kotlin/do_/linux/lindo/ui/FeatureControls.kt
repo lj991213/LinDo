@@ -116,7 +116,7 @@ internal fun BetaCheckPrompt(close: () -> Unit, feedback: (String?) -> Unit) {
                                     feedback("当前已是最新测试版")
                                 else -> feedback("当前暂无可用的新版 Beta 测试版")
                             }
-                        }.onFailure { feedback("检查失败，请稍后重试") }
+                        }.onFailure { feedback(AppUpdateManager.checkFailureLabel(it, "检查失败，请稍后重试")) }
                     } finally { checking = false; close() }
                 }
             }

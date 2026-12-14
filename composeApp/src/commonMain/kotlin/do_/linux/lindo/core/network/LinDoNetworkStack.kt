@@ -1595,7 +1595,7 @@ object UserApiKeyAuthManager {
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.AUTH,
                 "Session",
-                "Server confirmed session expired for ${expiredName ?: "account"}; switching to guest"
+                "Server confirmed session expired, switching to guest"
             )
             SavedAccounts.markExpired(currentUser)
             // null means deliberate logout. Confirmed expiry may precede profile loading.
@@ -3455,7 +3455,7 @@ object LinuxDoRepository {
     internal var postForegroundBgGateMs: Long = 3_000L
 
     // Jobs waiting for the foreground quiet period can wake in the same frame.
-    // Space only optional background reads, before acquiring a network permit.
+    // Space optional background reads and Android reading reports before acquiring a permit.
     private val homeReadMutex = Mutex()
     private var lastHomeReadGeneration = -1L
     private var lastHomeReadNs = 0L
@@ -3463,7 +3463,7 @@ object LinuxDoRepository {
     private suspend fun spaceHomeRead(url: String, generation: Long) {
         val path = url.removePrefix("https://linux.do").substringBefore('?')
         if (path != "/notifications.json" && path != "/chat/api/me/channels" && path != "/site.json" &&
-            !path.startsWith("/posts/by_number/") &&
+            !path.startsWith("/posts/by_number/") && path != "/topics/timings" &&
             !(path.startsWith("/u/") && path.endsWith("/card.json"))) return
         homeReadMutex.withLock {
             if (generation != UserApiKeyAuthManager.sessionGeneration) return
@@ -4441,6 +4441,41 @@ object LinuxDoRepository {
         val isLogoutExempt = NetworkPolicyEngine.isLogoutExemptFromSessionRecovery(method, url)
         var incrementedForeground = false
         var foregroundEnteredNetwork = false
+        var attemptNumber = 1
+        var lastPaceWaitMs = 0L
+
+        suspend fun waitForApiSlot(): Boolean {
+            val window = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
+            val bucket = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = 1.0)
+            val waitMs = maxOf(window, bucket)
+            if (waitMs >= deadline.remainingMs()) return false
+            val before = System.nanoTime()
+            if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
+            lastPaceWaitMs = (System.nanoTime() - before) / 1_000_000L
+            return !deadline.isExpired()
+        }
+
+        // An idempotent retry still occupies a new HTTP slot. A sibling may
+        // have learned about a server wait while this request was backing off.
+        suspend fun allowReadRetry(): Boolean {
+            if (!isReadMethod || deadline.isExpired()) return false
+            if (explicitAuthExchange || !NetworkRecoveryPolicy.enabled) {
+                attemptNumber++
+                lastPaceWaitMs = 0L
+                return true
+            }
+            fun paused() = entrySessionGen != UserApiKeyAuthManager.sessionGeneration ||
+                NetworkRecoveryPolicy.verifying || isRateLimitedNow() || hasActiveServerRateLimitWait() ||
+                isChallengeCooldownActive() || backgroundPause() != null
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (paused() || !waitForApiSlot() || paused()) return false
+            attemptNumber++
+            return true
+        }
+
+        fun dispatchTiming() = LinDoDiagnosticLogger.DispatchTiming(
+            attemptNumber, deadline.elapsedActiveMs(), lastPaceWaitMs
+        )
         var gatePermit: PriorityGate.Permit? = null
         try {
             if (isForegroundRequest) {
@@ -4465,7 +4500,9 @@ object LinuxDoRepository {
                         if (budgetLeft <= 0L) break
                         kotlinx.coroutines.delay(minOf(remainQuietMs.coerceIn(50L, 150L), budgetLeft))
                     }
-                    if (isReadMethod) spaceHomeRead(url, entrySessionGen)
+                    if (isReadMethod || (isSilentTiming && NetworkRecoveryPolicy.androidEnabled)) {
+                        spaceHomeRead(url, entrySessionGen)
+                    }
                 } else if (method.equals("GET", ignoreCase = true)) {
                     var waited = 0L
                     while (waited < 600L && inFlightForegroundApiCount.get() > 0) {
@@ -4486,13 +4523,7 @@ object LinuxDoRepository {
             if (!explicitAuthExchange) {
                 // A cooldown may have started while queued. Don't spend a shared slot on a skipped poll.
                 backgroundPause()?.let { return@withContext if (preserveFailure) it else null }
-                val pacerCost = 1.0
-                val windowDelayMs = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
-                val bucketDelayMs = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = pacerCost)
-                val pacerDelayMs = maxOf(windowDelayMs, bucketDelayMs)
-                if (pacerDelayMs > 0L && !deadline.isExpired() && (!isSilentTiming || deadline.remainingMs() > 1_500L)) {
-                    kotlinx.coroutines.delay(pacerDelayMs.coerceAtMost(deadline.remainingMs()))
-                }
+                if (!waitForApiSlot()) return@withContext null
                 if (!isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
                     return@withContext null
                 }
@@ -4516,6 +4547,7 @@ object LinuxDoRepository {
                 lastWebViewDiagReason = null
                 val routeAtStart = EchRoutingPolicy.snapshot
                 val diagSink = BridgeCallDiagSink()
+                val dispatch = dispatchTiming()
                 lastWebViewDiagSink = diagSink
                 return try {
                     val rawResult = withContext(ActiveCallDeadlineContext(deadline, manualKey) + diagSink) {
@@ -4613,6 +4645,7 @@ object LinuxDoRepository {
                             statusCode = result?.first ?: 0,
                             transport = "WebView",
                             routeAtStart = routeAtStart,
+                            dispatch = dispatch,
                             inferredChallenge = looksLikeCloudflareChallenge(result?.second),
                             rateLimitReset = diagSink.rateLimitReset,
                             elapsedMs = elapsedMs,
@@ -4624,7 +4657,7 @@ object LinuxDoRepository {
                             retryAfter = diagSink.retryAfter,
                             server = diagSink.server
                         )
-                    } else if (!isLocalSyntheticPause && result != null && !isSilentTiming) {
+                    } else if (!isLocalSyntheticPause && result != null && (!isSilentTiming || result.first in 200..299)) {
                         LinDoDiagnosticLogger.recordHttpObservation(
                             method = method,
                             url = url,
@@ -4632,6 +4665,7 @@ object LinuxDoRepository {
                             elapsedMs = elapsedMs,
                             transport = "WebView",
                             isChallenge = diagSink.challengeHeader,
+                            dispatch = dispatch,
                             background = overrideHeaders["Discourse-Background"].equals("true", ignoreCase = true)
                         )
                     }
@@ -4647,6 +4681,7 @@ object LinuxDoRepository {
                             transport = "WebView",
                             elapsedMs = System.currentTimeMillis() - startMs,
                             routeAtStart = routeAtStart,
+                            dispatch = dispatch,
                             diagnosticMeta = diagSink.formatCompactMeta(),
                             error = err
                         )
@@ -4730,13 +4765,15 @@ object LinuxDoRepository {
             var firstBrowserResult: Pair<Int, String>? = null
             if (UserApiKeyAuthManager.webViewHttpExecutor != null) {
                 for (attempt in 0 until maxReadAttempts) {
-                    if (attempt > 0 && deadline.isExpired()) break
+                    if (attempt > 0 && !allowReadRetry()) break
                     val rateLimitEpochAtDispatch = rateLimitEpoch.get()
                     var candidate = callWebView()
                     if (candidate != null && !isSessionProbeUrl && isDiscourseNotLoggedInResponse(candidate.first, candidate.second)) {
                         if (entrySessionGen != UserApiKeyAuthManager.sessionGeneration) return@withContext null
                         scheduleAuthVerificationIfNeeded(passive = !isForegroundRequest && isAuthOnlyReadUrl(url))
-                        if (!connectionProbe && isReadMethod && mergedHeaders.containsKey("Discourse-Logged-In") && !isAuthOnlyReadUrl(url)) {
+                        if (!connectionProbe && isReadMethod && mergedHeaders.containsKey("Discourse-Logged-In") &&
+                            !isAuthOnlyReadUrl(url) && allowReadRetry()
+                        ) {
                             val guestHeaders = mergedHeaders.toMutableMap().apply { remove("Discourse-Logged-In") }
                             val strippedRetry = callWebView(guestHeaders)
                             // Keep the original auth error for restricted topics, but never discard
@@ -4864,6 +4901,7 @@ object LinuxDoRepository {
 
             var lastResponse: Pair<Int, String>? = null
             for (attempt in 0 until maxReadAttempts) {
+                if (attempt > 0 && !allowReadRetry()) break
                 val attemptStartMs = System.currentTimeMillis()
                 val attemptRoute = EchRoutingPolicy.snapshot
                 val rateLimitEpochAtDispatch = rateLimitEpoch.get()
@@ -4925,7 +4963,7 @@ object LinuxDoRepository {
                     if (status == 403 && !looksLikeCloudflareChallenge(text) &&
                         requestHeaders.containsKey("Discourse-Logged-In") &&
                         method.equals("GET", true) &&
-                        !isAuthOnlyReadUrl(url)
+                        !connectionProbe && !isAuthOnlyReadUrl(url) && allowReadRetry()
                     ) {
                         if (!isSessionProbeUrl && isDiscourseNotLoggedInResponse(status, text)) {
                             scheduleAuthVerificationIfNeeded()
@@ -10444,10 +10482,9 @@ object LinuxDoRepository {
                 // executeHttp 已统一上报 noteBackgroundChallenge，此处直接返回避免单次摘要请求重复计次
                 return@withPermit null
             }
-            if (statusCode == 429) {
-                noteRateLimitHit()
-                return@withPermit null
-            }
+            // executeHttp already applied background backoff. Do not turn a
+            // local pause or a preview's 429 into a new foreground cooldown.
+            if (statusCode == 429) return@withPermit null
             if (statusCode in 200..299 && fastBody != null && fastBody.trimStart().startsWith("{")) {
                 val fastExtracted = runCatching {
                     val root = json.parseToJsonElement(fastBody).jsonObject
@@ -10505,6 +10542,19 @@ object LinuxDoRepository {
         } catch (_: Throwable) {
             ""
         }
+    }
+
+    /** Keep pending reports mergeable while the user opens topics. A local
+     * deferral must not consume a retry or masquerade as another HTTP 429. */
+    internal fun pollReadingTimings(nowMs: Long = System.currentTimeMillis()): ConsolidatedTimingBatch? {
+        if (!NetworkRecoveryPolicy.androidEnabled) return ScreenTrackEngine.popNextSendableBatch(nowMs)
+        val last = lastForegroundRequestFinishedAtMs.get()
+        if (hasInFlightForegroundApi() || (last > 0L && nowMs - last in 0L until postForegroundBgGateMs) ||
+            NetworkRecoveryPolicy.androidSigningIn || shouldPauseBackgroundSideTraffic() ||
+            isBackgroundReadWaiting(nowMs) || isBackgroundChallengeCooldownActive(nowMs) ||
+            hasActiveServerRateLimitWait(nowMs) || getTransientRateLimitRemainingMs(nowMs) > 0L
+        ) return null
+        return ScreenTrackEngine.popNextSendableBatch(nowMs, minSpacingMs = 3_000L)
     }
 
     /**

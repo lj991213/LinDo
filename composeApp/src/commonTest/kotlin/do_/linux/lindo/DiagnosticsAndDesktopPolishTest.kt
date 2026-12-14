@@ -82,6 +82,27 @@ class DiagnosticsAndDesktopPolishTest {
     }
 
     @Test
+    fun loginAndVerifyOnlyRecordObservedHeadersAndSafeRouteEvidence() {
+        val log = LinDoDiagnosticLogger
+        val info = log.modalHttpEvidence(mapOf(
+            "CF-Mitigated" to "Challenge", "retry-after" to "0", "X-RATELIMIT-RESET" to "8",
+            "Set-Cookie" to "untrusted-cookie", "Server" to "untrusted-server"
+        ))
+        assertTrue(info.contains("challengeHeader=true"))
+        assertTrue(info.contains("waitSource=rate-limit-reset waitHintMs=8000"))
+        assertTrue(info.contains("routeAtResponse="))
+        assertFalse(info.contains("untrusted"))
+        assertTrue(log.modalHttpEvidence(emptyMap()).contains("challengeHeader=false waitSource=none"))
+        log.recordHttpFailure(
+            method = "GET", url = "https://linux.do/u/private_user/bookmarks.json?page=1",
+            statusCode = 404, transport = "Bookmarks", elapsedMs = 10
+        )
+        val entry = log.snapshot().first { it.tag == "Bookmarks" }
+        assertFalse(entry.summary.contains("private_user"))
+        assertTrue(entry.summary.contains("/u/:user/bookmarks.json"))
+    }
+
+    @Test
     fun zeroRetryPreservesBothRawHeadersAndCreditsReset() {
         val log = LinDoDiagnosticLogger
         log.recordHttpFailure(

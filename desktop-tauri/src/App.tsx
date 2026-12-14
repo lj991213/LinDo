@@ -587,6 +587,7 @@ export const App: React.FC = () => {
   const [lastVerifiedAtMs, setLastVerifiedAtMs] = useState<number | null>(null);
   const lastFeedSyncedAtRef = useRef<number>(Date.now());
   const backgroundPollInFlightRef = useRef(false);
+  const feedPollSchedule = useRef({ resumeAt: 0, retryAt: 0, failures: 0 });
 
   const [checkingBetaUpdate, setCheckingBetaUpdate] = useState(false);
   const [betaModalInfo, setBetaModalInfo] = useState<DesktopUpdateInfo | null>(null);
@@ -851,6 +852,7 @@ export const App: React.FC = () => {
       setLoginHint("none");
       verificationBlocked.current = { feed: "idle", more: "idle", reader: false, message: false };
       ++feedGenerationRef.current;
+      feedPollSchedule.current = { resumeAt: 0, retryAt: 0, failures: 0 };
       ++topicReqSeqRef.current;
       ++msgReqSeqRef.current;
       setHomeReadyAccount(undefined);
@@ -982,6 +984,8 @@ export const App: React.FC = () => {
         setFeedPage(0);
         setHasMoreTopics(res.hasMore);
         lastFeedSyncedAtRef.current = Date.now();
+        feedPollSchedule.current.failures = 0;
+        feedPollSchedule.current.retryAt = 0;
       } catch (err: any) {
         if (reqGen !== feedGenerationRef.current) return;
         const waitingForVerification = err instanceof SiteError && err.retryReadAfterVerification;
@@ -2646,6 +2650,8 @@ export const App: React.FC = () => {
     }
   }, [inMainApp, isWideLayout, homeReaderCollapsed, preferences.autoOpenFirstTopic, activeSummary, topics, currentTab, openTopic, isAuthorized, categories, resumeAfterLogin]);
 
+  const deferHomePoll = !homeReady || switchingBusy || authCompleting || verifyActive || pauseTimings ||
+    hasBlockingOverlay || (visibleReader.current && (readerLoading || readerErrorIsChallenge429));
   const feedPollCtxRef = useRef({
     currentTab,
     currentSort,
@@ -2654,7 +2660,8 @@ export const App: React.FC = () => {
     topics,
     isAuthorized,
     feedError,
-    readerError,
+    deferHomePoll,
+    readerRetryAt,
     feedLoading,
     loadingMoreTopics,
   });
@@ -2666,14 +2673,20 @@ export const App: React.FC = () => {
     topics,
     isAuthorized,
     feedError,
-    readerError,
+    deferHomePoll,
+    readerRetryAt,
     feedLoading,
     loadingMoreTopics,
   };
 
-  const checkPendingNewFeedSilently = useCallback(async () => {
-    if (document.hidden || backgroundPollInFlightRef.current) return;
+  const checkPendingNewFeedSilently = useCallback(async (source: "resume" | "interval" | "home") => {
+    if (document.hidden || backgroundPollInFlightRef.current || manualVerifyInFlight.current) return;
     const ctx = feedPollCtxRef.current;
+    const now = Date.now();
+    const schedule = feedPollSchedule.current;
+    const lastSync = Math.max(lastFeedSyncedAtRef.current, pendingFeedRef.current.fetchedAtMs);
+    if (ctx.deferHomePoll || ctx.readerRetryAt > now || (visibleReader.current && verificationBlocked.current.reader) ||
+        now < schedule.resumeAt || now < schedule.retryAt || now - lastSync < 60_000) return;
     if (
       ctx.currentTab !== "HOME" ||
       (ctx.currentSort !== "latest" &&
@@ -2694,6 +2707,7 @@ export const App: React.FC = () => {
     }
     const genBefore = feedGenerationRef.current;
     backgroundPollInFlightRef.current = true;
+    recordBreadcrumb("Feed", "backgroundCheck(" + source + ")");
     try {
       const latest = await fetchTopicFeed({
         sort: ctx.currentSort,
@@ -2702,9 +2716,11 @@ export const App: React.FC = () => {
         tag: ctx.selectedTag,
         background: true,
       });
+      if (genBefore !== feedGenerationRef.current) return;
+      schedule.failures = 0;
+      schedule.retryAt = Date.now() + 60_000;
       const latestCtx = feedPollCtxRef.current;
       if (
-        genBefore === feedGenerationRef.current &&
         !latestCtx.feedLoading &&
         !latestCtx.loadingMoreTopics &&
         latestCtx.currentSort === ctx.currentSort &&
@@ -2722,8 +2738,15 @@ export const App: React.FC = () => {
         );
       }
       // 未读消息角标由独立前景同步循环维护（覆盖全部 Tab、90s 稳态轮询与窗口焦点 1.5s 避让补检），此处不再重复请求 current.json
-    } catch {
-      // silent background check
+    } catch (err) {
+      if (genBefore !== feedGenerationRef.current) return;
+      // A failed check leaves the feed stale. All three passive triggers must
+      // still honor its backoff. A manual refresh goes through loadFeed.
+      schedule.failures = Math.min(4, schedule.failures + 1);
+      const wait = Math.min(300_000, 60_000 * 2 ** (schedule.failures - 1));
+      const serverWait = err instanceof SiteError ? err.retryAfterMs : 0;
+      schedule.retryAt = Date.now() + Math.max(wait, serverWait);
+      recordBreadcrumb("Feed", "backgroundDeferred(" + source + ", waitMs=" + Math.max(wait, serverWait) + ")");
     } finally {
       backgroundPollInFlightRef.current = false;
     }
@@ -2834,24 +2857,22 @@ export const App: React.FC = () => {
     };
   }, [inMainApp, isAuthorized, homeReady, currentUser?.userId, syncUnreadNotificationsSilently]);
 
-  // Stable 75s background poll for `N 条新动态` capsule & unread notifications (never reset by pagination or topic clicks!)
+  // Leave the first seconds after resume to visible reads. A simultaneous
+  // interval or HOME event goes through the same freshness and retry checks.
   useEffect(() => {
     if (!inMainApp) return;
-    const timer = setInterval(() => {
-      void checkPendingNewFeedSilently();
-    }, 75000);
+    let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setInterval(() => { void checkPendingNewFeedSilently("interval"); }, 75_000);
     const onVisibility = () => {
-      const latestSyncOrPollMs = Math.max(
-        lastFeedSyncedAtRef.current,
-        pendingFeedRef.current.fetchedAtMs
-      );
-      if (!document.hidden && Date.now() - latestSyncOrPollMs >= 60000) {
-        void checkPendingNewFeedSilently();
-      }
+      clearTimeout(resumeTimer);
+      if (document.hidden) return;
+      feedPollSchedule.current.resumeAt = Date.now() + 3_000;
+      resumeTimer = setTimeout(() => { void checkPendingNewFeedSilently("resume"); }, 3_000);
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       clearInterval(timer);
+      clearTimeout(resumeTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [inMainApp, checkPendingNewFeedSilently]);
@@ -2865,7 +2886,7 @@ export const App: React.FC = () => {
     );
     if (Date.now() - latestSyncOrPollMs >= 60000) {
       const t = setTimeout(() => {
-        void checkPendingNewFeedSilently();
+        void checkPendingNewFeedSilently("home");
       }, 450);
       return () => clearTimeout(t);
     }

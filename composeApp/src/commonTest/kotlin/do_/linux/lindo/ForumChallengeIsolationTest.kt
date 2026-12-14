@@ -1,8 +1,10 @@
 package do_.linux.lindo
 
+import do_.linux.lindo.core.connect.ScreenTrackEngine
 import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.*
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.test.*
 
@@ -133,6 +135,122 @@ class ForumChallengeIsolationTest {
         repo.fetchCurrentUserProfile()
         assertEquals(listOf("true", "foreground"), calls)
         assertTrue(auth.isAuthorized())
+    }
+
+    @Test fun eachTransientRetryReservesAnotherSlotAndAppearsInTheTrafficTrail() = runBlocking {
+        val window = NetworkPolicyEngine.slidingWindowPacer
+        window.reset()
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            calls += url
+            if (calls.size == 1) 503 to "unavailable" else 200 to """{"id":42,"post_number":2,"username":"reader","cooked":"<p>ok</p>"}"""
+        }
+        assertNotNull(repo.fetchPostByNumber(42, 2))
+        assertEquals(2, calls.size)
+        val now = System.currentTimeMillis()
+        repeat(4) { assertEquals(0L, window.reserveDelayMs(now)) }
+        assertTrue(window.reserveDelayMs(now) > 0)
+        LinDoDiagnosticLogger.recordHttpFailure(
+            method = "GET", url = "https://linux.do/latest.json", statusCode = 429,
+            transport = "Test", elapsedMs = 20L
+        )
+        val trail = LinDoDiagnosticLogger.snapshot().first { it.tag == "Test" }.detail.orEmpty()
+        assertTrue(trail.contains("attempt=2,beforeBridgeMs="))
+        assertTrue(trail.contains("paceMs="))
+    }
+
+    @Test fun aServerWaitLearnedDuringTransientFailureStopsItsRetry() = runBlocking {
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            calls += url
+            repo.recordServerRateLimit("12", null)
+            503 to "unavailable"
+        }
+        assertNull(repo.fetchPostByNumber(42, 2))
+        assertEquals(1, calls.size)
+        assertTrue(repo.hasActiveServerRateLimitWait())
+    }
+
+    @Test fun leavingTheReaderCancelsAQueuedSecondAttempt() = runBlocking {
+        val first = kotlinx.coroutines.CompletableDeferred<Unit>()
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            calls += url
+            first.complete(Unit)
+            503 to "unavailable"
+        }
+        val read = launch { repo.fetchPostByNumber(42, 2) }
+        kotlinx.coroutines.withTimeout(3_000) { first.await() }
+        read.cancel()
+        read.join()
+        assertEquals(1, calls.size)
+        assertFalse(repo.hasInFlightForegroundApi())
+        assertTrue(NetworkRecoveryPolicy.reads.isEmpty())
+    }
+
+    @Test fun verificationOpeningBetweenAttemptsStopsRetryAndKeepsSession() = runBlocking {
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            calls += url
+            NetworkRecoveryPolicy.androidVerifying = true
+            503 to "unavailable"
+        }
+        assertNull(repo.fetchPostByNumber(42, 2))
+        assertEquals(1, calls.size)
+        assertTrue(auth.isAuthorized())
+    }
+
+    @Test fun successfulTimingsAppearInNextChallengeWithoutLoggingTheirContent() = runBlocking {
+        auth.webViewHttpExecutor = { _, method, _, _ -> if (method == "POST") 200 to "{}" else hit }
+        val batch = do_.linux.lindo.core.connect.ConsolidatedTimingBatch(42, 1057, mutableMapOf(1 to 1057))
+        assertEquals(200, repo.sendTopicTimings(batch))
+        repo.fetchPostByNumber(42, 2)
+        val trail = LinDoDiagnosticLogger.snapshot().first { it.tag == "WebView" }.detail.orEmpty()
+        assertTrue(trail.contains("POST /topics/timings->200"))
+        assertTrue(trail.contains(",bg,bridgeStartAgoMs="))
+        assertFalse(trail.contains("topic_time"))
+    }
+
+    @Test fun rapidTopicSwitchesKeepReadingReportsMergeableUntilQuiet() = runBlocking {
+        repo.postForegroundBgGateMs = 3_000
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            calls += url
+            200 to """{"id":42,"title":"topic","post_stream":{"stream":[],"posts":[]}}"""
+        }
+        val queue = ScreenTrackEngine
+        queue.consolidateBatch(41, 1200, mapOf(1 to 1200))
+        repo.fetchTopicDetail(42)
+        val now = System.currentTimeMillis()
+        assertNull(repo.pollReadingTimings(now))
+        queue.consolidateBatch(41, 800, mapOf(1 to 800))
+        queue.consolidateBatch(42, 1000, mapOf(2 to 1000))
+        assertEquals(1, calls.size)
+        val first = assertNotNull(repo.pollReadingTimings(now + 3000))
+        assertEquals(41, first.topicId)
+        assertEquals(2000, first.timingsMs[1])
+        queue.onBatchSendResult(first, 200, now + 3010)
+        assertNull(repo.pollReadingTimings(now + 5999))
+        assertEquals(42, repo.pollReadingTimings(now + 6000)?.topicId)
+        assertFalse(queue.hasPendingWork())
+    }
+
+    @Test fun verificationAndBackgroundWaitDoNotConsumeQueuedReportsOrBlockManualReads() = runBlocking {
+        ScreenTrackEngine.consolidateBatch(41, 1500, mapOf(2 to 1500))
+        NetworkRecoveryPolicy.androidVerifying = true
+        assertNull(repo.pollReadingTimings())
+        NetworkRecoveryPolicy.androidVerifying = false
+        repo.recordBackgroundReadRateLimit("8", null)
+        repeat(6) { assertNull(repo.pollReadingTimings()) }
+        assertFalse(repo.isRateLimitedNow())
+        auth.webViewHttpExecutor = { url, _, _, _ -> calls += url; 200 to "{}" }
+        repo.fetchPostByNumber(41, 1)
+        assertEquals(1, calls.size)
+        assertEquals(41, repo.pollReadingTimings(System.currentTimeMillis() + 8000)?.topicId)
+    }
+
+    @Test fun deferredExcerptDoesNotPromoteABackgroundWaitToForeground() = runBlocking {
+        repo.recordBackgroundReadRateLimit("8", null)
+        auth.webViewHttpExecutor = { url, _, _, _ -> calls += url; 200 to "{}" }
+        assertNull(repo.fetchTopicExcerpt(751351))
+        assertTrue(calls.isEmpty())
+        assertFalse(repo.isRateLimitedNow())
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
     }
 
     @Test fun liveEditsStayInBackgroundAndManualOpenKeepsVisitTracking() = runBlocking {

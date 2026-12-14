@@ -774,7 +774,7 @@ describe("Desktop CPU optimization regressions", () => {
   });
 
   it("caps infinite decorative animations to stepped ~24-30fps and disables animated avatars with display:none under composer/modal overlays", () => {
-    const css = fs.readFileSync(path.resolve(__dirname, "../styles/app.css"), "utf8");
+    const css = fs.readFileSync(path.resolve(__dirname, "../styles/app.css"), "utf8").replace(/\r\n/g, "\n");
     expect(css).toContain("animation: lindo-avatar-glow-pulse 3s steps(72, end) infinite;");
     expect(css).toContain("animation: lindo-avatar-glow-pulse 5s steps(120, end) infinite;");
     expect(css).toContain("animation: lindo-shimmer-sweep 1.65s steps(48, end) infinite;");

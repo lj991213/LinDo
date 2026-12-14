@@ -62,8 +62,8 @@ data class DiagnosticLogEntry(
  * 3. 本地双文件滚动持久化（上限约 1.5 MB），支持跨重启保留上次崩溃现场，并支持一键导出 `.log` 或在清理缓存时一并清空。
  */
 object LinDoDiagnosticLogger {
-    const val DEFAULT_APP_VERSION_NAME: String = "1.1.62-beta.8"
-    const val DEFAULT_APP_BUILD: Int = 186
+    const val DEFAULT_APP_VERSION_NAME: String = "1.1.62-beta.9"
+    const val DEFAULT_APP_BUILD: Int = 187
 
     @Volatile
     var APP_VERSION_NAME: String = DEFAULT_APP_VERSION_NAME
@@ -102,6 +102,9 @@ object LinDoDiagnosticLogger {
         var suppressedCount: Int
     )
 
+    /** Elapsed from repository entry to bridge invocation. This is not a wire timestamp. */
+    data class DispatchTiming(val attempt: Int, val beforeBridgeMs: Long, val paceMs: Long)
+
     private data class HttpTrafficSample(
         val timestampMs: Long,
         val method: String,
@@ -110,7 +113,8 @@ object LinDoDiagnosticLogger {
         val elapsedMs: Long,
         val transport: String,
         val isChallenge: Boolean,
-        val background: Boolean
+        val background: Boolean,
+        val dispatch: DispatchTiming?
     )
 
     private data class BreadcrumbEntry(
@@ -457,7 +461,8 @@ object LinDoDiagnosticLogger {
         elapsedMs: Long,
         transport: String,
         isChallenge: Boolean = false,
-        background: Boolean = false
+        background: Boolean = false,
+        dispatch: DispatchTiming? = null
     ) {
         val now = clockMsProvider()
         val normPath = normalizePathForTelemetry(url)
@@ -474,6 +479,7 @@ object LinDoDiagnosticLogger {
                     elapsedMs = clampedMs,
                     transport = cleanTransport,
                     isChallenge = isChallenge,
+                    dispatch = dispatch,
                     background = background
                 )
             )
@@ -523,6 +529,10 @@ object LinDoDiagnosticLogger {
             val flag = buildString {
                 if (s.isChallenge) append(",chl")
                 if (s.background) append(",bg")
+                s.dispatch?.let {
+                    val startAgo = (nowMs - s.timestampMs).coerceAtLeast(0L) + s.elapsedMs
+                    append(",bridgeStartAgoMs=$startAgo,attempt=${it.attempt},beforeBridgeMs=${it.beforeBridgeMs},paceMs=${it.paceMs}")
+                }
             }
             "-${ageSec}s ${s.method} ${s.normPath}->${s.statusCode}(${s.elapsedMs}ms$flag)"
         }
@@ -732,6 +742,17 @@ object LinDoDiagnosticLogger {
             "ipv4=$hasIpv4Route,privateDns=$privateDnsActive"
     }
 
+    /** Browser error callbacks expose headers, not the document body or a negotiated route. */
+    internal fun modalHttpEvidence(headers: Map<String, String>): String {
+        fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() }
+        val challenge = header("cf-mitigated").equals("challenge", ignoreCase = true)
+        val reset = header("X-RateLimit-Reset") ?: header("RateLimit-Reset") ?: header("X-Rate-Limit-Reset")
+        val wait = waitEvidence(header("Retry-After"), reset, null, challenge)
+        val route = routeContext(do_.linux.lindo.core.network.EchRoutingPolicy.snapshot)
+        return "challengeHeader=$challenge $wait routeAtResponse=[$route]"
+    }
+
     private fun waitEvidence(retry: String?, reset: String?, body: String?, challenge: Boolean): String {
         fun hint(source: String, ms: Long) = "waitSource=$source waitHintMs=$ms"
         NetworkPolicyEngine.serverRetryAfterMillis(retryAfterHeader = retry)?.let { return hint("retry-after", it) }
@@ -758,14 +779,16 @@ object LinDoDiagnosticLogger {
         server: String? = null,
         inferredChallenge: Boolean = false,
         rateLimitReset: String? = null,
-        routeAtStart: EchRuntimeSnapshot? = null
+        routeAtStart: EchRuntimeSnapshot? = null,
+        dispatch: DispatchTiming? = null
     ) {
         val headerChallenge = cfMitigated?.trim().equals("challenge", ignoreCase = true)
         val isChallengeEvent = headerChallenge || inferredChallenge
         val sensitive = isChallengeEvent || statusCode == 403 || statusCode == 429 || statusCode == 401 ||
             url.contains("/session/") || url.contains("/uploads")
         val pathOnly = url.substringBefore('?').substringBefore('#')
-        val safeUrl = if (sensitive && !topicDirectPathRegex.matches(pathOnly.removePrefix("https://linux.do"))) {
+        val path = pathOnly.removePrefix("https://linux.do")
+        val safeUrl = if (userProfilePathRegex.matches(path) || (sensitive && !topicDirectPathRegex.matches(path))) {
             normalizePathForTelemetry(url)
         } else sanitizeUrl(pathOnly)
         val statusLabel = when {
@@ -810,6 +833,7 @@ object LinDoDiagnosticLogger {
                     elapsedMs = elapsedMs.coerceAtLeast(0L),
                     transport = transport.replace('|', '/').trim().ifBlank { "HTTP" }.take(28),
                     isChallenge = isChallengeEvent,
+                    dispatch = dispatch,
                     background = isBackgroundReq
                 )
             )
