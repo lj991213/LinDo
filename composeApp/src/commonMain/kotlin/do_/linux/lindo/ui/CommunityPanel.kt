@@ -167,6 +167,7 @@ internal class CommunityPanelState(val owner: String) {
         if (idx < 0) return
         val cur = list[idx]
         if ((cur.lastId ?: 0L) >= message.id) return
+        val wasCovered = remaining(cur) <= cur.threadUnread
         val previewText = (message.text.trim().ifEmpty { message.attachments.firstOrNull()?.name.orEmpty() })
             .ifEmpty { cur.preview }
             .take(160)
@@ -174,6 +175,7 @@ internal class CommunityPanelState(val owner: String) {
             .trim()
         val updated = cur.copy(
             lastId = message.id,
+            unread = if (wasCovered) cur.threadUnread else cur.unread,
             preview = previewText,
             date = message.date.ifBlank { cur.date }
         )

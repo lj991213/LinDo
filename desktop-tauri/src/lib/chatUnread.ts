@@ -103,10 +103,12 @@ export function useDirectChatUnread(
       if (idx < 0) return prev;
       const target = prev.channels[idx];
       if ((target.lastId ?? 0) >= last.id) return prev;
+      const wasCovered = remainingUnread(target, receipts.confirmed.get(channelId)) <= (target.threadUnread || 0);
       const previewText = (last.text?.trim() || last.attachments?.[0]?.name || target.preview || "").slice(0, 160);
       const updated: Channel = {
         ...target,
         lastId: last.id,
+        unread: wasCovered ? (target.threadUnread || 0) : target.unread,
         preview: previewText,
         date: last.date || target.date,
       };
@@ -114,7 +116,7 @@ export function useDirectChatUnread(
       nextChannels[idx] = updated;
       return { ...prev, channels: nextChannels };
     });
-  }, [owner]);
+  }, [owner, receipts]);
   useEffect(() => {
     busActiveRef.current = false;
   }, [owner]);
