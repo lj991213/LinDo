@@ -59,6 +59,12 @@
   --solved-rail: rgba(52, 211, 153, 0.62);
 }
 
+:root {
+  --win-caption-width: 0px;
+  --win-ctrl-hover-bg: rgba(255, 255, 255, 0.085);
+  --win-ctrl-active-bg: rgba(255, 255, 255, 0.14);
+}
+
 html:not(.dark) {
   --reading-tracking: 0.008em;
   --feed-title-tracking: 0.006em;
@@ -66,6 +72,8 @@ html:not(.dark) {
   --solved-fg: #059669;
   --solved-bg: rgba(5, 150, 105, 0.1);
   --solved-rail: rgba(5, 150, 105, 0.55);
+  --win-ctrl-hover-bg: rgba(15, 23, 42, 0.065);
+  --win-ctrl-active-bg: rgba(15, 23, 42, 0.12);
 }
 
 html[data-platform="windows"] {
@@ -73,6 +81,59 @@ html[data-platform="windows"] {
   --font-weight-semibold: 600;
   --font-weight-bold: 700;
   --font-weight-extrabold: 700;
+  --win-caption-width: 132px;
+}
+
+.lindo-win-caption-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 1300;
+  display: flex;
+  align-items: stretch;
+  height: 38px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lindo-win-caption-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 38px;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.lindo-win-caption-btn:hover {
+  background-color: var(--win-ctrl-hover-bg);
+  color: var(--ink-primary);
+}
+
+.lindo-win-caption-btn:active {
+  background-color: var(--win-ctrl-active-bg);
+}
+
+.lindo-win-caption-btn--close:hover {
+  background-color: #c42b1c;
+  color: #ffffff;
+}
+
+.lindo-win-caption-btn--close:active {
+  background-color: #b22518;
+  color: #ffffff;
+}
+
+html[data-platform="windows"] .lindo-win-top-edge {
+  padding-right: var(--win-caption-width);
+}
+
+html[data-platform="windows"] .lindo-win-reader-header {
+  padding-right: var(--win-caption-width);
 }
 
 html[data-platform="linux"],

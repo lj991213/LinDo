@@ -3721,7 +3721,9 @@ class MainActivity : ComponentActivity() {
                     LinuxDoRepository.isDiscourseNotLoggedInResponse(status, body)
                 }
                 if (unauthenticated) {
-                    val token = dispatchedT ?: CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value
+                    // Only mark a token suspect when it was actually dispatched on this request;
+                    // never poison CookieSentinel's saved _t if the request went out with dispatchedT == null.
+                    val token = dispatchedT
                     if (!token.isNullOrBlank() && token != "demo_session_token") {
                         LinuxDoRepository.sessionReseedGuard.noteSuspect(token, requestAccount)
                         LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "SessionReseed",
@@ -5792,6 +5794,10 @@ class MainActivity : ComponentActivity() {
                             var status: Int? = null
                             try {
                                 status = LinuxDoRepository.sendTopicTimings(batch)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                status = null
                             } finally {
                                 ScreenTrackEngine.onBatchSendResult(batch, status)
                             }

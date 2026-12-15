@@ -1,10 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { handleTitlebarMouseDown } from "../lib/api";
 import { isImeComposingEvent } from "../lib/imeGuard";
 import type { TopicSummary } from "../lib/types";
 import { LinDoIcons } from "./LinDoIcons";
 
-export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = false }: {
+export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = false, topEdge = false }: {
   blocked?: boolean;
+  topEdge?: boolean;
   topics: TopicSummary[];
   activeId?: number;
   onSelect: (topic: TopicSummary) => void;
@@ -98,12 +100,17 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
     if (view) view.scrollBy({ left: direction * view.clientWidth * 0.8, behavior: "auto" });
   };
   if (!hasTopics) return null;
-  return <nav ref={shell} aria-label="打开的帖子" className="lindo-topic-tabs">
+  return <nav
+    ref={shell}
+    aria-label="打开的帖子"
+    onMouseDown={topEdge ? handleTitlebarMouseDown : undefined}
+    className={`lindo-topic-tabs${topEdge ? " lindo-win-top-edge" : ""}`}
+  >
     <div ref={viewport} className="lindo-tab-viewport no-scrollbar">
       <div ref={track} className="lindo-tab-track">
         {topics.map(topic => {
           const active = activeId === topic.id;
-          return <div key={topic.id} ref={active ? selected : undefined} data-active={active} className="lindo-topic-tab lindo-glass-pill">
+          return <div key={topic.id} ref={active ? selected : undefined} data-active={active} className="lindo-no-drag lindo-topic-tab lindo-glass-pill">
             <button type="button" aria-current={active ? "page" : undefined} title={topic.title}
               className="lindo-tab-title" onClick={() => { if (!active) onSelect(topic); }}>{topic.title}</button>
             <button type="button" aria-label={`关闭帖子：${topic.title}`} title={active ? `关闭帖子（${mac ? "⌘W" : "Ctrl+W"}）` : "关闭帖子"} className="lindo-tab-close"
@@ -113,7 +120,7 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
         })}
       </div>
     </div>
-    {overflow && <div className="lindo-tab-arrows">
+    {overflow && <div className="lindo-no-drag lindo-tab-arrows">
       <button type="button" aria-label="向左滚动帖子" disabled={!edges.left} onClick={() => page(-1)}><LinDoIcons.ChevronLeft size={16} /></button>
       <button type="button" aria-label="向右滚动帖子" disabled={!edges.right} onClick={() => page(1)}><LinDoIcons.ChevronRight size={16} /></button>
     </div>}

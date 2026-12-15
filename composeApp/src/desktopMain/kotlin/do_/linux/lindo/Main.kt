@@ -1592,6 +1592,10 @@ private fun flushDesktopStateBeforeQuit() {
                     var status: Int? = null
                     try {
                         status = LinuxDoRepository.sendTopicTimings(batch)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        status = null
                     } finally {
                         ScreenTrackEngine.onBatchSendResult(batch, status)
                     }

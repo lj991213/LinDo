@@ -72,6 +72,7 @@ interface HomeFeedPaneProps {
   onTriggerVerify: () => void;
   networkSettings?: React.ReactNode;
   readerCollapsed?: boolean;
+  winCaptionInset?: boolean;
   centeredFeedMaxWidthPx?: number;
   scrollToTopNonce?: number;
   onToggleReaderCollapse?: () => void;
@@ -391,6 +392,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   onTriggerVerify,
   networkSettings,
   readerCollapsed = false,
+  winCaptionInset = false,
   centeredFeedMaxWidthPx,
   scrollToTopNonce = 0,
   onToggleReaderCollapse,
@@ -773,11 +775,15 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
 
   const topBar = (
     <div ref={header.ref} className="pointer-events-none sticky top-0 z-20 flex shrink-0 flex-col">
-      <div className="lindo-feed-header lindo-hairline-b pointer-events-auto select-none">
+      <div
+        onMouseDown={handleTitlebarMouseDown}
+        className="lindo-feed-header lindo-hairline-b pointer-events-auto select-none"
+      >
         <div className="lindo-feed-centered-track px-4 pt-3 pb-2" style={centeredTrackStyle}>
         <div
-          onMouseDown={handleTitlebarMouseDown}
-          className="flex items-center justify-between gap-2"
+          className={`flex items-center justify-between gap-2${
+            winCaptionInset ? " lindo-win-top-edge" : ""
+          }`}
         >
           <div className="flex min-w-0 items-center gap-2">
             <BrandMarkIcon sizePx={30} alt="Lindo" className="shrink-0" />

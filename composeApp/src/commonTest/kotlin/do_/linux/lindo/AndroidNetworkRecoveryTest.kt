@@ -1170,4 +1170,81 @@ class AndroidNetworkRecoveryTest {
             LinuxDoRepository.clearTransientRateLimit()
         }
     }
+
+    @Test fun missingBrowserSessionCredentialNeverCrashesBackgroundOrBooleanMutations() = runBlocking {
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val auth = UserApiKeyAuthManager
+        val repo = LinuxDoRepository
+        try {
+            auth.restorePersistedSession(
+                AuthenticatedUserProfile(42, "wind", "Wind"),
+                null,
+                "_t=saved_cookie_token; cf_clearance=fixture"
+            )
+            var executorCalls = 0
+            auth.webViewHttpExecutor = { _, _, _, _ ->
+                executorCalls++
+                repo.requireBrowserWriteCredential(hasToken = false, hasApiKeyHeader = false)
+                200 to "{}"
+            }
+
+            // 1. Background timings & MessageBus poll must degrade cleanly (no uncaught ApiMutationException on @main)
+            val batch = do_.linux.lindo.core.connect.ConsolidatedTimingBatch(
+                topicId = 3364890,
+                topicTimeMs = 1_500,
+                timingsMs = mutableMapOf(1 to 1_500)
+            )
+            assertNull(repo.sendTopicTimings(batch))
+            assertNull(repo.pollMessageBus("cid-test", mapOf("/latest" to 1L)))
+
+            // 2. Result-object & Boolean UI mutations must return failure cleanly instead of crashing UI coroutines
+            val reaction = repo.togglePostReactionDetailed(100, "heart")
+            assertFalse(reaction.ok)
+            assertTrue(reaction.errorMessage.orEmpty().contains("浏览器登录状态已丢失"))
+
+            val boost = repo.createPostBoost(100, "nice")
+            assertFalse(boost.ok)
+            assertTrue(boost.errorMessage.orEmpty().contains("浏览器登录状态已丢失"))
+
+            val delBoost = repo.deletePostBoost(100, 1L)
+            assertFalse(delBoost.ok)
+            assertTrue(delBoost.errorMessage.orEmpty().contains("浏览器登录状态已丢失"))
+
+            assertFalse(repo.setTopicNotificationLevel(3364890, 2))
+            assertTrue(repo.lastMutationErrorOr("").contains("浏览器登录状态已丢失"))
+
+            assertFalse(repo.toggleFollowUser("jedilus", follow = true))
+            assertTrue(repo.lastMutationErrorOr("").contains("浏览器登录状态已丢失"))
+
+            assertFalse(repo.markNotificationsRead())
+            assertFalse(repo.markSingleNotificationRead(501))
+            assertFalse(repo.deletePost(100))
+            assertFalse(repo.deleteBookmark(10))
+            assertFalse(repo.deleteBookmarkById(10))
+            assertNull(repo.saveBookmarkWithReminder(100, "memo"))
+            assertFalse(repo.acceptPostSolution(100))
+            assertFalse(repo.unacceptPostSolution(100))
+            assertFalse(repo.flagPost(100, 4, "spam"))
+            assertFalse(repo.inviteUserToPm(10, "jedilus"))
+            assertFalse(repo.removeUserFromPm(10, "jedilus"))
+            assertFalse(repo.revokeUserApiKeySilently("temp-key"))
+
+            // 3. Diagnostic report send surfaces an actionable login-state notice instead of opaque failure
+            val diagErr = assertFailsWith<DiagnosticSendException> {
+                repo.sendDiagnosticReport("wind", auth.sessionGeneration, "diag.log", "log body")
+            }
+            assertEquals("已导出，登录状态异常，请重新登录后再发送", diagErr.notice)
+            assertTrue(executorCalls >= 15)
+
+            // 4. Once SessionReseedGuard pauses a suspect token, sendTopicTimings skips before touching WebView
+            val callsBeforeGuard = executorCalls
+            repo.sessionReseedGuard.noteSuspect("saved_cookie_token", auth.sessionGeneration)
+            assertNull(repo.sendTopicTimings(batch))
+            assertEquals(callsBeforeGuard, executorCalls, "sendTopicTimings should skip locally while reseed is paused")
+        } finally {
+            auth.webViewHttpExecutor = prevExec
+            auth.logout()
+            CookieSentinel.clearAll()
+        }
+    }
 }

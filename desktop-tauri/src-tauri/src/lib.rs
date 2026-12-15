@@ -4330,6 +4330,14 @@ pub fn run() {
                 main_win.with_webview(|webview| unsafe {
                     lindo_macos_protect_main_webview(webview.inner());
                 })?;
+                #[cfg(target_os = "windows")]
+                {
+                    // Remove the native Win32 caption bar ("大额头") while retaining Windows 10/11
+                    // native DWM shadow, rounded corners, resize borders, and Aero Snap via tao's
+                    // borderless WM_NCCALCSIZE implementation.
+                    let _ = main_win.set_decorations(false);
+                    let _ = main_win.set_shadow(true);
+                }
                 let init_appearance = {
                     app.try_state::<Arc<BridgeEngine>>()
                         .map(|e| e.state.lock().unwrap().preferences.appearance.clone())

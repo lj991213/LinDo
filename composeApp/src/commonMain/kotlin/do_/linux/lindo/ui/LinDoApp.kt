@@ -4497,6 +4497,8 @@ internal fun LinDoApp(
                 val batch = LinuxDoRepository.pollReadingTimings() ?: break
                 var status: Int? = null
                 try { status = LinuxDoRepository.sendTopicTimings(batch) }
+                catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (_: Exception) { status = null }
                 finally { ScreenTrackEngine.onBatchSendResult(batch, status) }
                 if (status == null || status !in 200..299) break
             }

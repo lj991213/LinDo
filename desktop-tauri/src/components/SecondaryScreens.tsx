@@ -1492,9 +1492,10 @@ export const WelcomeLoginScreen: React.FC<{
       {showHeader && (
         <header
           onMouseDown={handleTitlebarMouseDown}
-          className={`flex h-12 w-full items-center justify-between pr-4 ${
+          className={`flex h-12 w-full items-center justify-between ${
             isMacos ? "pl-[80px]" : "pl-5"
           }`}
+          style={{ paddingRight: "calc(16px + var(--win-caption-width))" }}
         >
           <div className="flex items-center gap-2">
             <BrandMarkIcon sizePx={28} alt="Lindo" />
@@ -1685,6 +1686,7 @@ export function createDiscoverSession() {
 export const DiscoverView: React.FC<{
   session?: ReturnType<typeof createDiscoverSession>;
   readerCollapsed?: boolean;
+  winCaptionInset?: boolean;
   onToggleReaderCollapse?: () => void;
   selectedTopicId?: number;
   categories: CategoryMeta[];
@@ -1707,6 +1709,7 @@ export const DiscoverView: React.FC<{
 }> = ({
   session,
   readerCollapsed = false,
+  winCaptionInset = false,
   onToggleReaderCollapse,
   selectedTopicId,
   categories,
@@ -1863,7 +1866,10 @@ export const DiscoverView: React.FC<{
     >
       <header
         onMouseDown={handleTitlebarMouseDown}
-        className="lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between px-5"
+        className="lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between pl-5"
+        style={{
+          paddingRight: winCaptionInset ? "calc(20px + var(--win-caption-width))" : "20px",
+        }}
       >
         <h1
           className="text-[19px] font-bold tracking-tight"
@@ -2326,6 +2332,7 @@ export const MessagesView: React.FC<{
   cfAttentionNeeded?: boolean;
   lastVerifiedAtMs?: number | null;
   readerCollapsed?: boolean;
+  winCaptionInset?: boolean;
   centeredFeedMaxWidthPx?: number;
   onToggleReaderCollapse?: () => void;
 }> = ({
@@ -2354,6 +2361,7 @@ export const MessagesView: React.FC<{
   onTriggerVerify,
   lastVerifiedAtMs = null,
   readerCollapsed = false,
+  winCaptionInset = false,
   centeredFeedMaxWidthPx,
   onToggleReaderCollapse,
 }) => {
@@ -2991,7 +2999,11 @@ export const MessagesView: React.FC<{
         className="lindo-hairline-b shrink-0"
       >
         <div className="lindo-feed-centered-track px-4 pt-3 pb-0" style={centeredTrackStyle}>
-        <div className="flex h-9 items-center justify-between">
+        <div
+          className={`flex h-9 items-center justify-between${
+            winCaptionInset ? " lindo-win-top-edge" : ""
+          }`}
+        >
           <h2
             className="text-[19px] font-bold tracking-tight"
             style={{ color: "var(--ink-primary)" }}
@@ -5373,7 +5385,8 @@ export const ProfileSettingsView: React.FC<{
       {/* 顶栏：我的 + 昼夜切换 */}
       <header
         onMouseDown={handleTitlebarMouseDown}
-        className="lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between px-5"
+        className="lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between pl-5"
+        style={{ paddingRight: "calc(20px + var(--win-caption-width))" }}
       >
         <h1
           className="text-[19px] font-bold tracking-tight"

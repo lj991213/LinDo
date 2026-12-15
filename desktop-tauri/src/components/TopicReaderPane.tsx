@@ -172,6 +172,7 @@ interface TopicReaderPaneProps {
   cfAttentionNeeded?: boolean;
   onDismissCfAttention?: () => void;
   onFloorSeen: (topicId: number, floor: number) => void;
+  winCaptionInset?: boolean;
 }
 
 const REACTION_LABEL_MAP: Record<string, string> = {
@@ -888,6 +889,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   cfAttentionNeeded = false,
   onDismissCfAttention,
   onFloorSeen,
+  winCaptionInset = true,
 }) => {
   const { hideMascot } = useUiVisualMode();
   const onOpenComposer = useCallback(
@@ -3238,9 +3240,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const readerLabel = isPrivateMessage ? "私信" : summaryFilter ? "热门回复" : "话题";
 
   const topBar = (
-    <div ref={header.ref} className="sticky top-0 z-20">
+    <div
+      ref={header.ref}
+      onMouseDown={handleTitlebarMouseDown}
+      className={`${winCaptionInset ? "lindo-win-reader-header " : ""}sticky top-0 z-20`}
+    >
       <header
-        onMouseDown={handleTitlebarMouseDown}
         className="lindo-reader-header-track flex items-center justify-between gap-2 px-3 py-1.5"
         style={{ maxWidth: "940px" }}
       >

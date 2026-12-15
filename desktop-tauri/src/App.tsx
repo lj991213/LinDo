@@ -10,6 +10,7 @@ import { CommunityPanel } from "./components/CommunityPanel";
 import { recordApp, type CommunityRoute } from "./lib/communityTools";
 import { useDirectChatUnread } from "./lib/chatUnread";
 import { OpenTopicBar } from "./components/OpenTopicBar";
+import { WindowsWindowControls } from "./components/WindowsWindowControls";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -3589,8 +3590,9 @@ export const App: React.FC = () => {
     } else close();
   };
 
-  const renderOpenTopics = (activeId?: number) => preferences.keepOpenTopics && (
-    <OpenTopicBar topics={openTopics} activeId={activeId}
+  const hasOpenTopicBar = Boolean(preferences.keepOpenTopics && openTopics.length > 0);
+  const renderOpenTopics = (activeId?: number, topEdge = false) => preferences.keepOpenTopics && (
+    <OpenTopicBar topics={openTopics} activeId={activeId} topEdge={topEdge}
       blocked={Boolean(community || (isWideLayout && readerCollapsed) || composerReq || showGlobalSearch ||
         lightboxState || showAuthModal || showQrLoginModal || showLogoutConfirm || showSiteBadgesModal ||
         inspectedUsername || inspectedBadge || guestPrompt || betaModalInfo || update.detailsOpen)}
@@ -3901,6 +3903,7 @@ export const App: React.FC = () => {
 
   return (
     <UiVisualModeProvider value={uiVisualMode}>
+    <WindowsWindowControls enabled={platform === "windows"} />
     <div
       className="flex h-screen w-screen overflow-hidden"
       style={{ backgroundColor: "var(--canvas)", color: "var(--ink-primary)" }}
@@ -4107,6 +4110,9 @@ export const App: React.FC = () => {
                 const leftSplitPx = Math.max(320, Math.round(workspaceWidthPx * safeSplitFraction));
                 const rightSplitPx = Math.max(360, workspaceWidthPx - leftSplitPx);
                 const centeredFeedMaxWidthPx = readerCollapsed ? 820 : Math.max(leftSplitPx, 820);
+                const winCenteredTrackNeedsInset = readerCollapsed && workspaceWidthPx < 1100;
+                const rightPaneEffectiveWidthPx = feedCollapsed ? workspaceWidthPx : rightSplitPx;
+                const winReaderNeedsInset = !hasOpenTopicBar && rightPaneEffectiveWidthPx < 1220;
                 const lockLeftInnerWidth = !isDraggingSplit && (feedCollapsed || paneAnimKind === "feed");
                 const lockRightInnerWidth = !isDraggingSplit && (readerCollapsed || paneAnimKind === "reader");
                 return (
@@ -4152,6 +4158,7 @@ export const App: React.FC = () => {
                       key={communityOwner}
                       session={discoverSession}
                       readerCollapsed={readerCollapsed}
+                      winCaptionInset={readerCollapsed}
                       onToggleReaderCollapse={canToggleReader ? toggleReaderCollapse : undefined}
                       selectedTopicId={discoverReading ? activeSummary?.id : undefined}
                       categories={categories}
@@ -4232,6 +4239,7 @@ export const App: React.FC = () => {
                       cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                       lastVerifiedAtMs={lastVerifiedAtMs}
                       readerCollapsed={readerCollapsed}
+                      winCaptionInset={winCenteredTrackNeedsInset}
                       centeredFeedMaxWidthPx={centeredFeedMaxWidthPx}
                       onToggleReaderCollapse={toggleReaderCollapse}
                     />
@@ -4290,6 +4298,7 @@ export const App: React.FC = () => {
                       onOpenAuth={() => requestGuestLogin()}
                       onTriggerVerify={handleReactiveVerify}
                       readerCollapsed={readerCollapsed}
+                      winCaptionInset={winCenteredTrackNeedsInset}
                       centeredFeedMaxWidthPx={centeredFeedMaxWidthPx}
                       onToggleReaderCollapse={toggleReaderCollapse}
                     />
@@ -4389,8 +4398,9 @@ export const App: React.FC = () => {
                           }
                     }
                   >
-                    {renderOpenTopics(activeRightSummary?.id)}
+                    {renderOpenTopics(activeRightSummary?.id, true)}
                     <TopicReaderPane
+                      winCaptionInset={winReaderNeedsInset}
                       showExactPostTime={preferences.showExactPostTime === true}
                       expandFloorRepliesByDefault={preferences.expandFloorRepliesByDefault === true}
                       compactAdjacentReplyQuote={preferences.compactAdjacentReplyQuote !== false}
@@ -4570,6 +4580,7 @@ export const App: React.FC = () => {
                 onTriggerVerify={handleReactiveVerify}
                 cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                 lastVerifiedAtMs={lastVerifiedAtMs}
+                winCaptionInset
               />
             ) : (
               <HomeFeedPane
@@ -4620,6 +4631,7 @@ export const App: React.FC = () => {
                 }}
                 onOpenAuth={() => requestGuestLogin()}
                 onTriggerVerify={handleReactiveVerify}
+                winCaptionInset
               />
             )}
             {!isWideLayout && narrowShowingReader && activeSummary && (
@@ -4627,8 +4639,9 @@ export const App: React.FC = () => {
                 className="absolute inset-0 z-20 flex flex-col min-w-0 h-full"
                 style={{ backgroundColor: "var(--canvas)" }}
               >
-                {renderOpenTopics(activeSummary.id)}
+                {renderOpenTopics(activeSummary.id, true)}
                 <TopicReaderPane
+                  winCaptionInset={!hasOpenTopicBar}
                   showExactPostTime={preferences.showExactPostTime === true}
                   expandFloorRepliesByDefault={preferences.expandFloorRepliesByDefault === true}
                   compactAdjacentReplyQuote={preferences.compactAdjacentReplyQuote !== false}

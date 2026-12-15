@@ -4249,16 +4249,22 @@ object LinuxDoRepository {
             return@withContext 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}cooldown"
         }
         val form = cursors.mapValues { it.value.toString() }
-        executeHttp(
-            url = "https://linux.do/message-bus/${encodeUrlSegment(clientId)}/poll?dlp=t",
-            method = "POST",
-            formParams = form,
-            extraHeaders = mapOf(
-                "X-Silence-Logger" to "true",
-                "Discourse-Background" to "true"
-            ),
-            preserveFailure = true
-        )
+        try {
+            executeHttp(
+                url = "https://linux.do/message-bus/${encodeUrlSegment(clientId)}/poll?dlp=t",
+                method = "POST",
+                formParams = form,
+                extraHeaders = mapOf(
+                    "X-Silence-Logger" to "true",
+                    "Discourse-Background" to "true"
+                ),
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: ApiMutationException) {
+            null
+        }
     }
 
     internal fun shouldPauseForSiteVerification(url: String): Boolean {
@@ -6895,16 +6901,28 @@ object LinuxDoRepository {
         return false
     }
 
+    private suspend inline fun executeBooleanMutation(
+        block: suspend () -> Pair<Int, String>?
+    ): Boolean = try {
+        checkBooleanMutationResponse(block())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (err: ApiMutationException) {
+        recordBooleanMutationError(err.message)
+        false
+    }
+
     /**
      * 删除自己发布的评论楼层 (`DELETE /posts/{id}.json`)
      */
     suspend fun deletePost(postId: Int): Boolean = withContext(Dispatchers.IO) {
-        val res = executeHttp(
-            url = "https://linux.do/posts/$postId.json",
-            method = "DELETE",
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/posts/$postId.json",
+                method = "DELETE",
+                preserveFailure = true
+            )
+        }
     }
 
     /**
@@ -6994,12 +7012,13 @@ object LinuxDoRepository {
      */
     suspend fun deleteBookmark(bookmarkId: Int): Boolean = withContext(Dispatchers.IO) {
         if (bookmarkId <= 0) return@withContext false
-        val res = executeHttp(
-            url = "https://linux.do/bookmarks/$bookmarkId.json",
-            method = "DELETE",
-            preserveFailure = true
-        )
-        val ok = checkBooleanMutationResponse(res)
+        val ok = executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/bookmarks/$bookmarkId.json",
+                method = "DELETE",
+                preserveFailure = true
+            )
+        }
         if (ok) {
             topicBookmarkIdCache.entries.removeIf { it.value == bookmarkId }
         }
@@ -7332,7 +7351,9 @@ object LinuxDoRepository {
                 }
             }
             if (error is ApiMutationException) {
-                return DiagnosticSendException("已导出，未发送", error)
+                val msg = error.message.orEmpty()
+                val notice = if (msg.contains("登录")) "已导出，登录状态异常，请重新登录后再发送" else "已导出，未发送"
+                return DiagnosticSendException(notice, error)
             }
             return DiagnosticSendException(
                 if (duringMessagePost) "已导出，发送未确认，请查看聊天" else "已导出，未发送",
@@ -8267,13 +8288,14 @@ object LinuxDoRepository {
         val knownIds = synchronized(recentNotificationsLock) {
             recentNotificationsItems.map { it.id }
         }
-        val res = executeHttp(
-            url = "https://linux.do/notifications/mark-read.json",
-            method = "PUT",
-            formParams = emptyMap(),
-            preserveFailure = true
-        )
-        val ok = checkBooleanMutationResponse(res)
+        val ok = executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/notifications/mark-read.json",
+                method = "PUT",
+                formParams = emptyMap(),
+                preserveFailure = true
+            )
+        }
         if (ok) {
             val activeOwner = UserApiKeyAuthManager.currentUser?.username?.trim()
                 ?.takeIf { it.isNotEmpty() && it != "linuxdo_user" }
@@ -8368,13 +8390,19 @@ object LinuxDoRepository {
                     if (shouldDeferBackgroundNotificationDrain()) {
                         break
                     }
-                    val res = executeHttp(
-                        url = "https://linux.do/notifications/mark-read.json",
-                        method = "PUT",
-                        formParams = mapOf("id" to id.toString()),
-                        extraHeaders = mapOf("Discourse-Background" to "true"),
-                        preserveFailure = true
-                    )
+                    val res = try {
+                        executeHttp(
+                            url = "https://linux.do/notifications/mark-read.json",
+                            method = "PUT",
+                            formParams = mapOf("id" to id.toString()),
+                            extraHeaders = mapOf("Discourse-Background" to "true"),
+                            preserveFailure = true
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        break
+                    }
                     if (UserApiKeyAuthManager.sessionGeneration != startGen) {
                         break
                     }
@@ -8399,13 +8427,20 @@ object LinuxDoRepository {
     suspend fun markSingleNotificationRead(notificationId: Int): Boolean = withContext(Dispatchers.IO) {
         if (notificationId <= 0) return@withContext false
         recordLocalNotificationReadLocked(notificationId)
-        val res = executeHttp(
-            url = "https://linux.do/notifications/mark-read.json",
-            method = "PUT",
-            formParams = mapOf("id" to notificationId.toString()),
-            extraHeaders = mapOf("Discourse-Background" to "true"),
-            preserveFailure = true
-        )
+        val res = try {
+            executeHttp(
+                url = "https://linux.do/notifications/mark-read.json",
+                method = "PUT",
+                formParams = mapOf("id" to notificationId.toString()),
+                extraHeaders = mapOf("Discourse-Background" to "true"),
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: ApiMutationException) {
+            recordBooleanMutationError(err.message)
+            return@withContext false
+        }
         val ok = checkBooleanMutationResponse(res)
         if (ok) {
             NotificationReadCoordinator.onServerMarkReadConfirmed(notificationId)
@@ -8420,13 +8455,14 @@ object LinuxDoRepository {
      * `level`: 3=关注(Watching), 2=跟踪(Tracking), 1=常规(Normal), 0=免扰(Muted)
      */
     suspend fun setTopicNotificationLevel(topicId: Int, level: Int): Boolean = withContext(Dispatchers.IO) {
-        val res = executeHttp(
-            url = "https://linux.do/t/$topicId/notifications.json",
-            method = "POST",
-            formParams = mapOf("notification_level" to level.toString()),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/t/$topicId/notifications.json",
+                method = "POST",
+                formParams = mapOf("notification_level" to level.toString()),
+                preserveFailure = true
+            )
+        }
     }
 
     suspend fun setTopicNotificationLevel(topicId: Int, level: TopicNotificationLevel): Boolean =
@@ -8659,7 +8695,13 @@ object LinuxDoRepository {
         val cleanReaction = reactionId.trim().removeSurrounding(":").ifBlank { "heart" }
         val encodedReaction = java.net.URLEncoder.encode(cleanReaction, "UTF-8")
         val url = "https://linux.do/discourse-reactions/posts/$postId/custom-reactions/$encodedReaction/toggle.json"
-        val res = executeHttp(url = url, method = "PUT", formParams = emptyMap(), preserveFailure = true)
+        val res = try {
+            executeHttp(url = url, method = "PUT", formParams = emptyMap(), preserveFailure = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: ApiMutationException) {
+            return@withContext ReactionToggleResult(ok = false, errorMessage = err.message)
+        }
         if (res != null && isSuccessfulApiResponse(res.first, res.second)) {
             val trimmed = res.second.trimStart()
             if (trimmed.startsWith("{")) {
@@ -8694,15 +8736,21 @@ object LinuxDoRepository {
 
         // 仅当站点未挂载 discourse-reactions 路由 (404) 且点击的是红心时，回退至标准 post_actions 点赞接口
         if (cleanReaction == "heart" && res?.first == 404) {
-            val fallbackRes = executeHttp(
-                url = "https://linux.do/post_actions.json",
-                method = "POST",
-                formParams = mapOf(
-                    "id" to postId.toString(),
-                    "post_action_type_id" to "2"
-                ),
-                preserveFailure = true
-            )
+            val fallbackRes = try {
+                executeHttp(
+                    url = "https://linux.do/post_actions.json",
+                    method = "POST",
+                    formParams = mapOf(
+                        "id" to postId.toString(),
+                        "post_action_type_id" to "2"
+                    ),
+                    preserveFailure = true
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: ApiMutationException) {
+                return@withContext ReactionToggleResult(ok = false, errorMessage = err.message)
+            }
             if (fallbackRes != null && isSuccessfulApiResponse(fallbackRes.first, fallbackRes.second)) {
                 val trimmed = fallbackRes.second.trimStart()
                 if (trimmed.startsWith("{")) {
@@ -8779,13 +8827,22 @@ object LinuxDoRepository {
         }
 
         val cleanReferer = refererUrl?.trim()?.takeIf { it.startsWith("https://linux.do/") } ?: "https://linux.do/"
-        val res = executeHttp(
-            url = "https://linux.do/discourse-boosts/posts/$postId/boosts.json",
-            method = "POST",
-            formParams = mapOf("raw" to trimmed),
-            extraHeaders = mapOf("Referer" to cleanReferer),
-            preserveFailure = true
-        )
+        val res = try {
+            executeHttp(
+                url = "https://linux.do/discourse-boosts/posts/$postId/boosts.json",
+                method = "POST",
+                formParams = mapOf("raw" to trimmed),
+                extraHeaders = mapOf("Referer" to cleanReferer),
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: ApiMutationException) {
+            return@withContext BoostMutationResult(
+                ok = false,
+                errorMessage = err.message ?: LinDoNetworkCopy.BOOST_SEND_FAILED.text
+            )
+        }
         if (res != null && isSuccessfulApiResponse(res.first, res.second)) {
             val body = res.second.trimStart()
             var createdBoost: PostBoostItem? = null
@@ -8840,11 +8897,20 @@ object LinuxDoRepository {
      * 删除自己发送的小火箭 Boost (`DELETE /discourse-boosts/boosts/{boostId}.json`)
      */
     suspend fun deletePostBoost(postId: Int, boostId: Long): BoostMutationResult = withContext(Dispatchers.IO) {
-        val res = executeHttp(
-            url = "https://linux.do/discourse-boosts/boosts/$boostId.json",
-            method = "DELETE",
-            preserveFailure = true
-        )
+        val res = try {
+            executeHttp(
+                url = "https://linux.do/discourse-boosts/boosts/$boostId.json",
+                method = "DELETE",
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: ApiMutationException) {
+            return@withContext BoostMutationResult(
+                ok = false,
+                errorMessage = err.message ?: LinDoNetworkCopy.BOOST_DELETE_FAILED.text
+            )
+        }
         if (res != null && isSuccessfulApiResponse(res.first, res.second)) {
             postBoostSnapshots.computeIfPresent(postId) { _, snap ->
                 val remaining = snap.boosts.filterNot { it.id == boostId }
@@ -10654,6 +10720,12 @@ object LinuxDoRepository {
         if (isChallengeCooldownActive()) {
             return@withContext ScreenTrackEngine.STATUS_SITE_VERIFICATION_REQUIRED
         }
+        if (isAuthFailureCooldownActive() ||
+            uncertainSession.get()?.active() == true ||
+            (hasWebCookie && !hasApiKey && !sessionReseedGuard.canRestore(rawT, UserApiKeyAuthManager.sessionGeneration))
+        ) {
+            return@withContext null
+        }
 
         val headers = UserPresenceService.buildPresenceHeaders(isBackgroundTimingRequest = true, isLoggedIn = true) +
             ("Referer" to "https://linux.do/t/${batch.topicId}")
@@ -10662,13 +10734,19 @@ object LinuxDoRepository {
             put("topic_time", batch.topicTimeMs.toString())
             batch.timingsMs.forEach { (number, milliseconds) -> put("timings[$number]", milliseconds.toString()) }
         }
-        val res = executeHttp(
-            url = "https://linux.do/topics/timings",
-            method = "POST",
-            formParams = params,
-            extraHeaders = headers,
-            preserveFailure = true
-        )
+        val res = try {
+            executeHttp(
+                url = "https://linux.do/topics/timings",
+                method = "POST",
+                formParams = params,
+                extraHeaders = headers,
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: ApiMutationException) {
+            return@withContext null
+        }
         if (res != null && looksLikeCloudflareChallenge(res.second)) {
             // 后台阅读时长上报撞盾：ScreenTrackEngine 自身挂起 90s，executeHttp 已触发零 UI 预热；
             // 绝不 noteChallengeHit()，否则会把用户接下来 12s 内的所有前台请求短路成「需要完成站点验证」。
@@ -11050,13 +11128,14 @@ object LinuxDoRepository {
      */
     suspend fun toggleFollowUser(username: String, follow: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         if (username.isBlank()) return@withContext false
-        val res = executeHttp(
-            url = "https://linux.do/follow/${encodeUrlSegment(username)}.json",
-            method = if (follow) "PUT" else "DELETE",
-            formParams = emptyMap(),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/follow/${encodeUrlSegment(username)}.json",
+                method = if (follow) "PUT" else "DELETE",
+                formParams = emptyMap(),
+                preserveFailure = true
+            )
+        }
     }
 
     data class PollVoteSnapshot(
@@ -11169,26 +11248,28 @@ object LinuxDoRepository {
      * 采纳指定楼层为最佳解答 (`POST /solution/accept.json`)
      */
     suspend fun acceptPostSolution(postId: Int): Boolean = withContext(Dispatchers.IO) {
-        val res = executeHttp(
-            url = "https://linux.do/solution/accept.json",
-            method = "POST",
-            formParams = mapOf("id" to postId.toString()),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/solution/accept.json",
+                method = "POST",
+                formParams = mapOf("id" to postId.toString()),
+                preserveFailure = true
+            )
+        }
     }
 
     /**
      * 取消采纳最佳解答 (`POST /solution/unaccept.json`)
      */
     suspend fun unacceptPostSolution(postId: Int): Boolean = withContext(Dispatchers.IO) {
-        val res = executeHttp(
-            url = "https://linux.do/solution/unaccept.json",
-            method = "POST",
-            formParams = mapOf("id" to postId.toString()),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/solution/unaccept.json",
+                method = "POST",
+                formParams = mapOf("id" to postId.toString()),
+                preserveFailure = true
+            )
+        }
     }
 
     /**
@@ -11204,13 +11285,14 @@ object LinuxDoRepository {
                 put("message", message.trim())
             }
         }
-        val res = executeHttp(
-            url = "https://linux.do/post_actions.json",
-            method = "POST",
-            formParams = params,
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/post_actions.json",
+                method = "POST",
+                formParams = params,
+                preserveFailure = true
+            )
+        }
     }
 
     /**
@@ -12278,12 +12360,19 @@ object LinuxDoRepository {
             put("auto_delete_preference", "0")
         }
         val isUpdate = existingBookmarkId != null && existingBookmarkId > 0
-        val res = executeHttp(
-            url = if (isUpdate) "https://linux.do/bookmarks/$existingBookmarkId.json" else "https://linux.do/bookmarks.json",
-            method = if (isUpdate) "PUT" else "POST",
-            formParams = params,
-            preserveFailure = true
-        ) ?: return@withContext null
+        val res = try {
+            executeHttp(
+                url = if (isUpdate) "https://linux.do/bookmarks/$existingBookmarkId.json" else "https://linux.do/bookmarks.json",
+                method = if (isUpdate) "PUT" else "POST",
+                formParams = params,
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: ApiMutationException) {
+            recordBooleanMutationError(err.message)
+            return@withContext null
+        } ?: return@withContext null
         if (res.first !in 200..299 || looksLikeCloudflareChallenge(res.second)) return@withContext null
         runCatching {
             val obj = json.parseToJsonElement(res.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)).jsonObject
@@ -12293,13 +12382,14 @@ object LinuxDoRepository {
 
     suspend fun deleteBookmarkById(bookmarkId: Int): Boolean = withContext(Dispatchers.IO) {
         if (bookmarkId <= 0) return@withContext false
-        val res = executeHttp(
-            url = "https://linux.do/bookmarks/$bookmarkId.json",
-            method = "DELETE",
-            formParams = emptyMap(),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/bookmarks/$bookmarkId.json",
+                method = "DELETE",
+                formParams = emptyMap(),
+                preserveFailure = true
+            )
+        }
     }
 
     /**
@@ -12308,13 +12398,14 @@ object LinuxDoRepository {
     suspend fun inviteUserToPm(topicId: Int, username: String): Boolean = withContext(Dispatchers.IO) {
         val clean = username.trim().removePrefix("@")
         if (topicId <= 0 || clean.isEmpty()) return@withContext false
-        val res = executeHttp(
-            url = "https://linux.do/t/$topicId/invite.json",
-            method = "POST",
-            formParams = mapOf("user" to clean),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/t/$topicId/invite.json",
+                method = "POST",
+                formParams = mapOf("user" to clean),
+                preserveFailure = true
+            )
+        }
     }
 
     /**
@@ -12323,13 +12414,14 @@ object LinuxDoRepository {
     suspend fun removeUserFromPm(topicId: Int, username: String): Boolean = withContext(Dispatchers.IO) {
         val clean = username.trim().removePrefix("@")
         if (topicId <= 0 || clean.isEmpty()) return@withContext false
-        val res = executeHttp(
-            url = "https://linux.do/t/$topicId/remove-allowed-user.json",
-            method = "PUT",
-            formParams = mapOf("username" to clean),
-            preserveFailure = true
-        )
-        checkBooleanMutationResponse(res)
+        executeBooleanMutation {
+            executeHttp(
+                url = "https://linux.do/t/$topicId/remove-allowed-user.json",
+                method = "PUT",
+                formParams = mapOf("username" to clean),
+                preserveFailure = true
+            )
+        }
     }
 
     internal fun completeQrLogin(otp: String) {
@@ -12343,16 +12435,22 @@ object LinuxDoRepository {
     suspend fun revokeUserApiKeySilently(apiKey: String): Boolean = withContext(Dispatchers.IO) {
         val clean = apiKey.trim()
         if (clean.isEmpty()) return@withContext false
-        val res = executeHttp(
-            url = "https://linux.do/user-api-key/revoke.json",
-            method = "POST",
-            formParams = emptyMap(),
-            extraHeaders = mapOf(
-                "User-Api-Key" to clean,
-                "Discourse-Background" to "true"
-            ),
-            preserveFailure = true
-        )
+        val res = try {
+            executeHttp(
+                url = "https://linux.do/user-api-key/revoke.json",
+                method = "POST",
+                formParams = emptyMap(),
+                extraHeaders = mapOf(
+                    "User-Api-Key" to clean,
+                    "Discourse-Background" to "true"
+                ),
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: ApiMutationException) {
+            return@withContext false
+        }
         val ok = res != null && res.first in 200..299 && !looksLikeCloudflareChallenge(res.second)
         if (ok) {
             LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "QrLogin", "Temporary QR API key self-revoked")
