@@ -336,6 +336,17 @@ pub fn current_gateway_route_mode() -> Option<proxy::GatewayRouteMode> {
 /// background when in `EchDirect` mode (providing full `notify_network_changed` + `rotate_sticky_ip`
 /// semantics behind the existing `nativeRotateStickyIp` JNI entry point).
 pub fn rotate_sticky_ip() {
+    rotate_sticky_ip_with_ttl(doh::DEGRADED_STICKY_IP_TTL);
+}
+
+/// Rotates `sticky_ip` away from a Cloudflare Anycast edge that repeatedly triggered short-interval
+/// `HTTP 429 [cf-mitigated: challenge]`, penalizing that edge IP for 30 minutes (`CHALLENGE_DEGRADED_STICKY_IP_TTL`)
+/// so subsequent DoH re-races do not immediately snap back to the lowest-ping high-friction edge.
+pub fn rotate_sticky_ip_for_challenge() {
+    rotate_sticky_ip_with_ttl(doh::CHALLENGE_DEGRADED_STICKY_IP_TTL);
+}
+
+fn rotate_sticky_ip_with_ttl(degraded_ttl: std::time::Duration) {
     let meta = {
         let guard = gateway_lock().lock();
         guard.as_ref().map(|g| {
@@ -350,13 +361,13 @@ pub fn rotate_sticky_ip() {
     };
     if let Some((handle, bypass, is_ech_direct, doh, upstream)) = meta {
         if is_ech_direct {
-            doh.note_degraded_current_sticky_ip();
+            doh.note_degraded_current_sticky_ip_with_ttl(degraded_ttl);
         }
         net_bind::update_network(handle, bypass);
         let new_gen = net_bind::network_gen();
         upstream.clear_h2_pool();
         if is_ech_direct {
-            let _ = doh.try_advance_sticky_ip_for_gen_sync(new_gen);
+            let _ = doh.try_advance_sticky_ip_for_gen_with_ttl_sync(new_gen, degraded_ttl);
             if let Ok(rt) = runtime() {
                 rt.spawn(async move {
                     doh.refresh_sticky_ip_after_rotation().await;
@@ -659,6 +670,14 @@ pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeRotateSti
     _cls: JClass<'local>,
 ) {
     rotate_sticky_ip();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeRotateStickyIpForChallenge<'local>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) {
+    rotate_sticky_ip_for_challenge();
 }
 
 #[no_mangle]

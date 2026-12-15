@@ -120,3 +120,50 @@ it("honors a longer server hint even when the next 75-second poll is due", async
   await advance(75_000);
   expect(polls).toHaveLength(2);
 });
+
+it("auto-heals an empty offline home feed when returning to the window without firing during CF challenges", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  mockWindows("main");
+  let hidden = false;
+  vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  let online = false;
+  let feedCalls = 0;
+  let verifications = 0;
+  mockIPC(async (cmd, args: any) => {
+    if (cmd === "bootstrap_state") return {
+      platform: "macos", isAuthorized: true, state: {
+        currentUser: { userId: 42, username: "reader", displayName: "Reader", trustLevel: 3 },
+        preferences: { autoOpenFirstTopic: false },
+      },
+    };
+    if (cmd === "site_verify") { verifications++; return false; }
+    if (cmd !== "site_request") return {};
+    const path = new URL(args.url).pathname;
+    if (path === "/latest.json") {
+      feedCalls++;
+      if (!online) throw "站点连接失败：The Internet connection appears to be offline.";
+      return { status: 200, body: '{"users":[],"topic_list":{"topics":[{"id":512,"title":"断网重连后自动恢复的话题","posts_count":2}]}}' };
+    }
+    return { status: 200, body: "{}" };
+  }, { shouldMockEvents: true });
+
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  await act(async () => root.render(React.createElement(App)));
+  await advance(500);
+  expect(feedCalls).toBe(1);
+  expect(host.textContent).toContain("The Internet connection appears to be offline");
+
+  // Window goes hidden while VPN reconnects -> comes back to foreground -> auto-heals once!
+  hidden = true;
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  online = true;
+  hidden = false;
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  await advance(600);
+  expect(feedCalls).toBe(2);
+  expect(host.textContent).toContain("断网重连后自动恢复的话题");
+  expect(verifications).toBe(0);
+});

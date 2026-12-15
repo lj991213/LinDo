@@ -609,7 +609,7 @@ internal fun ChallengeLoopGuidanceNotice(
             "近期多次验证。请检查代理或 VPN 的分流规则，验证期间尽量保持同一出口。"
         ChallengeLoopNetworkEnv.DIRECT ->
             if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active) {
-                "近期多次验证。当前为直连/ECH 通道，运营商共享出口高频请求易触发限流验证，建议暂停刷新 30 秒、切换 Wi-Fi 或在网络设置中调整直连模式；若仍反复出现，请导出全部诊断日志。"
+                "近期多次验证。当前为直连/ECH 通道（已自动为您切换边缘节点），建议稍缓连续刷新；若路由器已开启透明代理（Redir-Host），请在网络设置切换为「跟随系统网络」。若仍反复出现，请导出全部诊断日志。"
             } else {
                 "近期多次验证。运营商共享出口高频请求可能触发限流验证，建议暂停刷新 30 秒或切换网络；若验证后仍反复出现，请导出全部诊断日志以便排查。"
             }

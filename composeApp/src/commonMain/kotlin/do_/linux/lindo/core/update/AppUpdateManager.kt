@@ -687,6 +687,22 @@ object AppUpdateManager {
             parseStaticManifestChannel(raw, betaChannel = false)?.let { return it }
         }
         val tag = resolveLatestTagVia302Redirect() ?: return null
+        val remoteSemver = tag.removePrefix("v").removePrefix("V").trim()
+        val currentSemver = LinDoDiagnosticLogger.APP_VERSION_NAME
+        if (remoteSemver.isNotEmpty() && compareSemver(remoteSemver, currentSemver) <= 0) {
+            return MobileUpdateInfo(
+                hasUpdate = false,
+                currentVersionName = currentSemver,
+                currentVersionCode = LinDoDiagnosticLogger.APP_BUILD,
+                latestVersionName = remoteSemver,
+                latestVersionCode = LinDoDiagnosticLogger.APP_BUILD,
+                apkUrl = "",
+                sha256 = "",
+                sizeBytes = 0L,
+                notes = emptyList(),
+                updatedAt = ""
+            )
+        }
         val sumsUrl = "https://github.com/lucaslus/LinDo/releases/download/$tag/SHA256SUMS.txt"
         val sumsRaw = fetchOptionalText(sumsUrl) ?: return null
         val synthJson = synthesizeReleaseJsonFromSums(tag, sumsRaw) ?: return null

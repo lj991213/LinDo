@@ -1132,12 +1132,13 @@ it("challenge-loop-hint banner displays env-specific actions, dismisses via comm
     );
     expect(node.textContent).toContain("TUN / 全局代理");
 
-    // 3. Direct env uses direct-network title (does not blame a proxy node)
+    // 3. Direct env uses direct-network title (does not blame a proxy node) and surfaces Redir-Host router hint
     await act(async () =>
       listener!({
         payload: { visible: true, env: "direct", echMode: "smart_auto" },
       })
     );
+    expect(node.textContent).toContain("Redir-Host");
     expect(node.textContent).toContain("导出全部诊断日志");
     expect(node.textContent).not.toContain("当前代理节点可能正被站点频繁风控");
 

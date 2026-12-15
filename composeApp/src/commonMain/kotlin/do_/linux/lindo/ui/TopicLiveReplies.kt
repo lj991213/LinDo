@@ -36,6 +36,7 @@ private class ReaderSyncClock {
     var retryAt = 0L
     var failures = 0
     var activeUntil = 0L
+    var idleEmptyPolls = 0
 }
 
 @Composable
@@ -76,7 +77,8 @@ internal fun rememberLiveTopicReplies(
                     reconcile = true
                 }
                 val now = System.currentTimeMillis()
-                wait = if (now < clock.activeUntil) activeInterval else quietInterval
+                val fallbackIdleInterval = (quietInterval * (clock.idleEmptyPolls + 1).coerceAtMost(5)).coerceAtMost(300_000L)
+                wait = if (now < clock.activeUntil) activeInterval else fallbackIdleInterval
                 if (!reconcile && !discourseMessageBus.topicFallbackNeeded) continue
                 val cooldown = maxOf(clock.retryAt - now, LinuxDoRepository.getTransientRateLimitRemainingMs())
                 if (cooldown > 0) {
@@ -104,6 +106,7 @@ internal fun rememberLiveTopicReplies(
                     val fresh = TopicTailRefresh.newLiveReplies(current, page, maxOf(after, TopicTailRefresh.liveTailFloor(current)))
                     reconcile = fresh.isNotEmpty()
                     if (fresh.isNotEmpty()) {
+                        clock.idleEmptyPolls = 0
                         if (!atCurrentTail(after)) {
                             val old = notice.value
                             notice.value = NewReplyNotice(
@@ -114,6 +117,9 @@ internal fun rememberLiveTopicReplies(
                             wait = activeInterval
                         }
                         applyPosts?.invoke(topicId, fresh)
+                    } else if (discourseMessageBus.topicFallbackNeeded) {
+                        clock.idleEmptyPolls = (clock.idleEmptyPolls + 1).coerceAtMost(4)
+                        wait = (quietInterval * (clock.idleEmptyPolls + 1)).coerceAtMost(300_000L)
                     }
                     clock.failures = 0
                     clock.retryAt = 0

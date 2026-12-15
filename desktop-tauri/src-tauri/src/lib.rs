@@ -1972,6 +1972,22 @@ async fn try_fetch_desktop_update_via_static_or_redirect(
     if tag.is_empty() {
         return None;
     }
+    let clean_tag_ver = tag.trim_start_matches(['v', 'V']).trim();
+    if !clean_tag_ver.is_empty()
+        && compare_semver(clean_tag_ver, current_version) != std::cmp::Ordering::Greater
+    {
+        return Some(DesktopUpdateInfo {
+            current_version: current_version.to_string(),
+            latest_version: clean_tag_ver.to_string(),
+            has_update: false,
+            arch: format!("{target_os}-{arch}"),
+            zip_url: String::new(),
+            dmg_url: String::new(),
+            sha256: String::new(),
+            updated_at: String::new(),
+            notes: Vec::new(),
+        });
+    }
     let sums_url = format!("{GITHUB_RELEASES_PAGE}/download/{tag}/SHA256SUMS.txt");
     let sums_resp = client
         .get(&sums_url)

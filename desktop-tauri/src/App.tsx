@@ -942,7 +942,7 @@ export const App: React.FC = () => {
       categoryId?: number | null;
       tag?: string | null;
       silent?: boolean;
-      reason?: "verification" | "manual";
+      reason?: "verification" | "manual" | "auto_recover";
       bypassShortCache?: boolean;
     }) => {
       const reqGen = ++feedGenerationRef.current;
@@ -2928,6 +2928,79 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [inMainApp, checkPendingNewFeedSilently]);
+
+  // Auto-heal an empty Home Feed stuck on a plain transport/offline error (e.g. VPN/TUN utun4 blip
+  // while window was hidden) upon window return, browser `online`, or debounced route update.
+  // Strictly excluded when blocked by CF verification, challenge-429, or server Retry-After cooldown.
+  const offlineAutoHealRef = useRef({ attempts: 0, lastAtMs: 0 });
+  useEffect(() => {
+    if (topics.length > 0 || !feedError) {
+      offlineAutoHealRef.current.attempts = 0;
+    }
+  }, [topics.length, feedError]);
+  useEffect(() => {
+    if (!inMainApp) return;
+    let healTimer: ReturnType<typeof setTimeout> | undefined;
+    let unsubEch: (() => void) | undefined;
+    let cancelled = false;
+    const tryAutoHealOfflineFeed = (resetAttempts: boolean, delayMs: number) => {
+      if (resetAttempts) {
+        offlineAutoHealRef.current.attempts = 0;
+      }
+      clearTimeout(healTimer);
+      healTimer = setTimeout(() => {
+        if (cancelled || (typeof document !== "undefined" && document.hidden)) return;
+        const ctx = feedPollCtxRef.current;
+        const now = Date.now();
+        if (
+          ctx.currentTab !== "HOME" ||
+          ctx.topics.length > 0 ||
+          !ctx.feedError ||
+          ctx.feedLoading ||
+          verificationBlocked.current.feed === "blocked" ||
+          feedErrorIsChallenge429 ||
+          pauseTimings ||
+          manualVerifyInFlight.current ||
+          now < feedRetryAt
+        ) {
+          return;
+        }
+        if (
+          offlineAutoHealRef.current.attempts >= 3 ||
+          now - offlineAutoHealRef.current.lastAtMs < 5_000
+        ) {
+          return;
+        }
+        offlineAutoHealRef.current.attempts += 1;
+        offlineAutoHealRef.current.lastAtMs = now;
+        void loadFeed({ reason: "auto_recover", bypassShortCache: true });
+      }, delayMs);
+    };
+    const onForegroundReturn = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      tryAutoHealOfflineFeed(false, 350);
+    };
+    const onBrowserOnline = () => {
+      tryAutoHealOfflineFeed(true, 1_500);
+    };
+    document.addEventListener("visibilitychange", onForegroundReturn);
+    window.addEventListener("focus", onForegroundReturn);
+    window.addEventListener("online", onBrowserOnline);
+    void listen("lindo://ech-updated", () => {
+      if (!cancelled) tryAutoHealOfflineFeed(true, 1_800);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unsubEch = fn;
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(healTimer);
+      unsubEch?.();
+      document.removeEventListener("visibilitychange", onForegroundReturn);
+      window.removeEventListener("focus", onForegroundReturn);
+      window.removeEventListener("online", onBrowserOnline);
+    };
+  }, [inMainApp, feedErrorIsChallenge429, pauseTimings, feedRetryAt, loadFeed]);
 
   // Also check quietly when switching back to HOME tab after >= 60s
   useEffect(() => {
@@ -5554,11 +5627,15 @@ export const App: React.FC = () => {
                 className="mt-1 text-[11.8px] leading-relaxed"
                 style={{ color: "var(--ink-secondary)" }}
               >
-                {challengeLoopHint.env === "tun"
-                  ? "请检查 TUN / 全局代理的分流规则，验证期间尽量保持同一出口。"
-                  : challengeLoopHint.env === "system_proxy"
-                    ? "请检查系统代理的分流规则，验证期间尽量保持同一出口。"
-                    : "若验证后仍反复出现，请导出全部诊断日志以便排查。"}
+                {challengeLoopHint.env === "fake_ip"
+                  ? "检测到路由器/网关透明代理（Fake-IP），请确认 linux.do 与 challenges.cloudflare.com 走同一出口。"
+                  : challengeLoopHint.env === "tun"
+                    ? "请检查 TUN / 全局代理的分流规则，验证期间尽量保持同一出口。"
+                    : challengeLoopHint.env === "system_proxy"
+                      ? "请检查系统代理的分流规则，验证期间尽量保持同一出口。"
+                      : challengeLoopHint.echMode !== "system_default"
+                        ? "当前为直连/ECH 通道（已自动为您切换边缘节点）；若路由器已开启透明代理（Redir-Host），建议在网络设置切换为「跟随系统网络」。若仍反复出现，请导出全部诊断日志以便排查。"
+                        : "若验证后仍反复出现，请导出全部诊断日志以便排查。"}
               </p>
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <button

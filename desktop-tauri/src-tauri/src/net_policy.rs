@@ -1861,6 +1861,72 @@ impl SlidingWindowPacer {
     }
 }
 
+/// Gentle micro-pacer active strictly under unproxied `Native ECH` direct routing (`ech_active == true`):
+/// - Lets the first 3 requests in any 6s sliding window pass at `0ms` so startup & normal browsing stay instant;
+/// - Gently spaces the 4th+ rapid request within 6s by `280ms` (capped at `1400ms`), smoothing burst spikes
+///   against the single pinned Cloudflare Anycast edge IP;
+/// - Zero-cost no-op (`0ms`) whenever a local proxy, TUN/VPN, Fake-IP gateway, or `system_default` is active.
+pub struct EchDirectMicroPacer {
+    free_burst: usize,
+    window: Duration,
+    step_spacing: Duration,
+    max_wait: Duration,
+    scheduled: std::collections::VecDeque<Instant>,
+}
+
+impl Default for EchDirectMicroPacer {
+    fn default() -> Self {
+        Self::new(
+            3,
+            Duration::from_secs(6),
+            Duration::from_millis(280),
+            Duration::from_millis(1_400),
+        )
+    }
+}
+
+impl EchDirectMicroPacer {
+    pub fn new(
+        free_burst: usize,
+        window: Duration,
+        step_spacing: Duration,
+        max_wait: Duration,
+    ) -> Self {
+        Self {
+            free_burst: free_burst.max(1),
+            window,
+            step_spacing,
+            max_wait,
+            scheduled: std::collections::VecDeque::with_capacity(free_burst.max(1) + 4),
+        }
+    }
+
+    pub fn reserve(&mut self, ech_active: bool, now: Instant) -> Duration {
+        if !ech_active {
+            return Duration::ZERO;
+        }
+        while let Some(&front) = self.scheduled.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.scheduled.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.scheduled.len() < self.free_burst {
+            self.scheduled.push_back(now);
+            return Duration::ZERO;
+        }
+        let last = self.scheduled.back().copied().unwrap_or(now);
+        let departure = now.max(last + self.step_spacing).min(now + self.max_wait);
+        self.scheduled.push_back(departure);
+        departure.saturating_duration_since(now)
+    }
+
+    pub fn reset(&mut self) {
+        self.scheduled.clear();
+    }
+}
+
 // ============================================================================
 // 5. Complete RFC 7231 + X-RateLimit-Reset + Discourse Retry-After Parser
 // ============================================================================
@@ -2077,6 +2143,7 @@ pub struct ChallengeLoopDetector {
     challenge_429_hits_ms: VecDeque<u64>,
     last_pass_at_ms: Option<u64>,
     last_loop_hit_ms: Option<u64>,
+    last_sticky_rotate_at_ms: Option<u64>,
     dismissed_until_by_net: HashMap<String, u64>,
 }
 
@@ -2085,6 +2152,8 @@ impl ChallengeLoopDetector {
     pub const POST_PASS_CHALLENGE_WINDOW_MS: u64 = 10 * 60 * 1_000;
     pub const RECENT_429_WINDOW_MS: u64 = 10 * 60 * 1_000;
     pub const DISMISS_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+    pub const SHORT_POST_PASS_ROTATE_WINDOW_MS: u64 = 90_000;
+    pub const STICKY_ROTATE_COOLDOWN_MS: u64 = 60_000;
 
     fn prune(&mut self, now_ms: u64) {
         while let Some(&front) = self.verify_passes_ms.front() {
@@ -2175,11 +2244,38 @@ impl ChallengeLoopDetector {
             .map(|t| now_ms.saturating_sub(t) / 1_000)
     }
 
+    pub fn should_rotate_ech_sticky_ip_on_challenge_429(
+        &mut self,
+        ech_active: bool,
+        verifying: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !ech_active || verifying {
+            return false;
+        }
+        self.prune(now_ms);
+        if self
+            .last_sticky_rotate_at_ms
+            .is_some_and(|t| now_ms >= t && now_ms - t < Self::STICKY_ROTATE_COOLDOWN_MS)
+        {
+            return false;
+        }
+        let short_post_pass_repeat = self
+            .last_pass_at_ms
+            .is_some_and(|t| now_ms >= t && now_ms - t <= Self::SHORT_POST_PASS_ROTATE_WINDOW_MS);
+        if !short_post_pass_repeat && self.last_loop_hit_ms.is_none() {
+            return false;
+        }
+        self.last_sticky_rotate_at_ms = Some(now_ms);
+        true
+    }
+
     pub fn reset_on_network_change(&mut self) {
         self.verify_passes_ms.clear();
         self.challenge_429_hits_ms.clear();
         self.last_pass_at_ms = None;
         self.last_loop_hit_ms = None;
+        self.last_sticky_rotate_at_ms = None;
     }
 
     pub fn reset_all(&mut self) {
@@ -3493,5 +3589,43 @@ mod tests {
         det.note_verify_passed(t0 + ChallengeLoopDetector::DISMISS_TTL_MS + 1_010_000);
         assert!(det.note_challenge_429(t0 + ChallengeLoopDetector::DISMISS_TTL_MS + 1_020_000));
         assert!(det.should_show_hint("netA", t0 + ChallengeLoopDetector::DISMISS_TTL_MS + 1_021_000));
+    }
+
+    #[test]
+    fn ech_sticky_ip_rotates_with_60s_debounce_on_short_post_verify_challenge_429() {
+        let mut det = ChallengeLoopDetector::default();
+        let t0 = 1_765_400_000_000u64;
+        // Without a recent verify pass or loop, single cold challenge-429 does not rotate
+        det.note_challenge_429(t0);
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0));
+
+        // Pass verify, then hit challenge-429 13s later -> rotate once!
+        det.note_verify_passed(t0 + 10_000);
+        det.note_challenge_429(t0 + 23_000);
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(false, false, t0 + 23_000));
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(true, true, t0 + 23_000));
+        assert!(det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0 + 23_000));
+        // Debounced within 60s
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0 + 25_000));
+        // After 60s cooldown, still within 90s post-pass window -> can rotate again
+        assert!(det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0 + 85_000));
+    }
+
+    #[test]
+    fn ech_direct_micro_pacer_preserves_3_free_burst_and_bypasses_when_ech_inactive() {
+        let mut pacer = EchDirectMicroPacer::default();
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            assert_eq!(pacer.reserve(false, t0), Duration::ZERO);
+        }
+        for _ in 0..3 {
+            assert_eq!(pacer.reserve(true, t0), Duration::ZERO);
+        }
+        assert_eq!(pacer.reserve(true, t0), Duration::from_millis(280));
+        assert_eq!(pacer.reserve(true, t0), Duration::from_millis(560));
+        assert_eq!(
+            pacer.reserve(true, t0 + Duration::from_millis(6_600)),
+            Duration::ZERO
+        );
     }
 }

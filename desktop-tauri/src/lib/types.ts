@@ -168,7 +168,7 @@ export interface EchDesktopSnapshot {
 
 export interface ChallengeLoopHintEvent {
   visible: boolean;
-  env: "tun" | "system_proxy" | "direct";
+  env: "fake_ip" | "tun" | "system_proxy" | "direct";
   echMode: string;
 }
 

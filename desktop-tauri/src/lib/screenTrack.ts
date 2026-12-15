@@ -31,6 +31,8 @@ export interface ScreenTrackDeps {
   now?: () => number;
   sendBatch: (payload: TimingBatchPayload) => Promise<TimingSendOutcome>;
   onConfirmed?: (topicId: number, maxPostNumber: number) => void;
+  minSendIntervalMs?: number;
+  postVerifyQuietMs?: number;
 }
 
 interface QueuedTimingBatch {
@@ -44,12 +46,15 @@ export class ScreenTrackController {
   private readonly nowFn: () => number;
   private readonly sendBatch: (payload: TimingBatchPayload) => Promise<TimingSendOutcome>;
   private readonly onConfirmed?: (topicId: number, maxPostNumber: number) => void;
+  private readonly minSendIntervalMs: number;
+  private readonly postVerifyQuietMs: number;
 
   private currentTopicId: number | null = null;
   private lastTickMs = 0;
   private lastActivityMs = 0;
   private accumulatedSinceFlushMs = 0;
   private lastFlushMs: number | null = null;
+  private lastSentAtMs = 0;
   private currentTopicTimeMs = 0;
   private documentVisible = true;
   private pausedForVerify = false;
@@ -68,6 +73,8 @@ export class ScreenTrackController {
     this.nowFn = deps.now ?? (() => Date.now());
     this.sendBatch = deps.sendBatch;
     this.onConfirmed = deps.onConfirmed;
+    this.minSendIntervalMs = Math.max(0, deps.minSendIntervalMs ?? 0);
+    this.postVerifyQuietMs = Math.max(0, deps.postVerifyQuietMs ?? 0);
   }
 
   getCurrentTopicId(): number | null {
@@ -160,7 +167,7 @@ export class ScreenTrackController {
     } else {
       // Flush accumulated real dwell time immediately before backgrounding/hiding
       this.consolidateCurrentTopicLocked(nowMs);
-      void this.drainQueue(nowMs);
+      void this.drainQueue(nowMs, true);
     }
   }
 
@@ -270,7 +277,7 @@ export class ScreenTrackController {
 
   flushNow(nowMs = this.nowFn()): Promise<void> {
     this.consolidateCurrentTopicLocked(nowMs);
-    return this.drainQueue(nowMs);
+    return this.drainQueue(nowMs, true);
   }
 
   pauseAndDropPending(): void {
@@ -286,10 +293,14 @@ export class ScreenTrackController {
     this.pausedForVerify = false;
     this.lastTickMs = nowMs;
     this.lastActivityMs = nowMs;
+    if (this.postVerifyQuietMs > 0) {
+      this.blockSendingUntilMs = Math.max(this.blockSendingUntilMs, nowMs + this.postVerifyQuietMs);
+    }
   }
 
   resetAll(): void {
     this.lastFlushMs = null;
+    this.lastSentAtMs = 0;
     this.currentTopicId = null;
     this.lastTickMs = 0;
     this.lastActivityMs = 0;
@@ -356,15 +367,33 @@ export class ScreenTrackController {
     });
   }
 
-  private async drainQueue(nowMs = this.nowFn()): Promise<void> {
+  private async drainQueue(nowMs = this.nowFn(), forceImmediate = false): Promise<void> {
     if (this.pausedForVerify || this.inFlight || this.queue.length === 0) return;
     if (nowMs < this.blockSendingUntilMs) return;
+    if (
+      !forceImmediate &&
+      this.minSendIntervalMs > 0 &&
+      this.lastSentAtMs > 0 &&
+      nowMs >= this.lastSentAtMs &&
+      nowMs - this.lastSentAtMs < this.minSendIntervalMs
+    ) {
+      return;
+    }
 
     this.inFlight = true;
     try {
       while (this.queue.length > 0 && !this.pausedForVerify) {
         const curNow = this.nowFn();
         if (curNow < this.blockSendingUntilMs) break;
+        if (
+          !forceImmediate &&
+          this.minSendIntervalMs > 0 &&
+          this.lastSentAtMs > 0 &&
+          curNow >= this.lastSentAtMs &&
+          curNow - this.lastSentAtMs < this.minSendIntervalMs
+        ) {
+          break;
+        }
 
         const batch = this.queue.shift()!;
         const entries = Array.from(batch.timings.entries()).sort((a, b) => a[0] - b[0]);
@@ -407,6 +436,7 @@ export class ScreenTrackController {
         if (outcome === "ok") {
           this.consecutiveFailures = 0;
           this.blockSendingUntilMs = 0;
+          this.lastSentAtMs = this.nowFn();
           for (const [postNum] of headEntries) {
             this.reportedReadPosts.add(`${batch.topicId}:${postNum}`);
           }

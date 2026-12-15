@@ -519,6 +519,59 @@ describe("P1-2: Real dwell-time ScreenTrack engine & official Discourse headers"
       "Discourse-Background": "true",
     });
   });
+
+  it("enforces 15s minSendIntervalMs and 20s postVerifyQuietMs across rapid topic skimming without losing dwell time", async () => {
+    let now = 200_000;
+    const sent: TimingBatchPayload[] = [];
+    const tracker = new ScreenTrackController({
+      now: () => now,
+      minSendIntervalMs: 15_000,
+      postVerifyQuietMs: 20_000,
+      sendBatch: async (batch) => {
+        sent.push(batch);
+        return "ok";
+      },
+    });
+
+    // Topic 1 sends immediately (first batch)
+    tracker.onTopicEntered(901, [1], 0, now);
+    tracker.tick((now += 2_000));
+    await flushPromises(2);
+    await tracker.onTopicExited(901, now);
+    expect(sent.map((b) => b.topicId)).toEqual([901]);
+
+    // Rapidly skim topics 902 and 903 within 6 seconds -> queued & preserved, NOT sent before 15s
+    tracker.onTopicEntered(902, [1], 0, (now += 1_000));
+    tracker.tick((now += 2_000));
+    await tracker.onTopicExited(902, now);
+    tracker.onTopicEntered(903, [1, 2], 0, (now += 1_000));
+    tracker.tick((now += 2_000));
+    await tracker.onTopicExited(903, now);
+    expect(sent.length).toBe(1);
+    expect(tracker.getPendingQueueLength()).toBe(2);
+
+    // At +15s after first send, topic 902 drains; +15s after that, topic 903 drains
+    now = 202_000 + 15_000;
+    tracker.tick(now);
+    await flushPromises(2);
+    expect(sent.map((b) => b.topicId)).toEqual([901, 902]);
+    now += 15_000;
+    tracker.tick(now);
+    await flushPromises(2);
+    expect(sent.map((b) => b.topicId)).toEqual([901, 902, 903]);
+
+    // Post-verify quiet window holds timings for 20s after verification completes
+    tracker.pauseAndDropPending();
+    tracker.resumeAfterVerify(now);
+    tracker.onTopicEntered(904, [1], 0, (now += 1_000));
+    tracker.tick((now += 2_000));
+    await tracker.onTopicExited(904, now);
+    expect(sent.length).toBe(3);
+    now += 18_000;
+    tracker.tick(now);
+    await flushPromises(2);
+    expect(sent.map((b) => b.topicId)).toEqual([901, 902, 903, 904]);
+  });
 });
 
 describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bgcolor], and /emojis.json sync", () => {

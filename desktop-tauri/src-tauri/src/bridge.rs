@@ -8,8 +8,8 @@ use crate::net_policy::{
     compute_bridge_timeouts, is_logout_exempt_from_session_recovery, is_transient_retryable_status, parse_retry_after_secs,
     transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget, BackgroundChallengeTracker,
     BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, CfClearanceAuthority,
-    ChallengeLoopDetector, PriorityGate, RequestPriority, SlidingWindowPacer, VerificationTimeline,
-    VerifyCoordinator, VerifyPresentation, VERIFY_TYPING_QUIET_GUARD_MS,
+    ChallengeLoopDetector, EchDirectMicroPacer, PriorityGate, RequestPriority, SlidingWindowPacer,
+    VerificationTimeline, VerifyCoordinator, VerifyPresentation, VERIFY_TYPING_QUIET_GUARD_MS,
 };
 use crate::forum_recovery::{ForumReadTarget, ReadResult};
 use serde::{Deserialize, Serialize};
@@ -1254,6 +1254,8 @@ enum LoginProbeRecoveryAction {
 
 type BootstrapKey = (u64, u64);
 const BOOTSTRAP_FAILURE_COALESCE: Duration = Duration::from_secs(4);
+const BOOTSTRAP_BG_FAILURE_COALESCE: Duration = Duration::from_secs(45);
+const BOOTSTRAP_NON_INTERACTIVE_CHALLENGE_WAIT_MS: u64 = 8_500;
 
 struct BootstrapResult {
     finished_at: Instant,
@@ -1271,12 +1273,28 @@ type BootstrapTicket = (BootstrapKey, Arc<BootstrapFlight>);
 struct BootstrapFlights(StdMutex<Option<BootstrapTicket>>);
 
 impl BootstrapFlights {
+    #[cfg(test)]
     fn join(&self, key: BootstrapKey, explicit_retry: bool, now: Instant) -> Arc<BootstrapFlight> {
+        self.join_with_lane(key, explicit_retry, false, now)
+    }
+
+    fn join_with_lane(
+        &self,
+        key: BootstrapKey,
+        explicit_retry: bool,
+        is_background: bool,
+        now: Instant,
+    ) -> Arc<BootstrapFlight> {
+        let coalesce = if is_background {
+            BOOTSTRAP_BG_FAILURE_COALESCE
+        } else {
+            BOOTSTRAP_FAILURE_COALESCE
+        };
         let mut slot = self.0.lock().unwrap();
         if let Some((active_key, active)) = slot.as_ref() {
             if *active_key == key && active.result.get().is_none_or(|round| {
                 !explicit_retry && round.result.is_err() &&
-                    now.saturating_duration_since(round.finished_at) < BOOTSTRAP_FAILURE_COALESCE
+                    now.saturating_duration_since(round.finished_at) < coalesce
             }) {
                 return Arc::clone(active);
             }
@@ -1341,10 +1359,12 @@ pub struct BridgeEngine {
     account_lock: RwLock<()>,
     nav_lock: RwLock<()>,
     priority_gate: PriorityGate,
+    total_media_sem: Semaphore,
     avatar_sem: Semaphore,
     emoji_sem: Semaphore,
     media_sem: Semaphore,
     sliding_pacer: StdMutex<SlidingWindowPacer>,
+    ech_micro_pacer: StdMutex<EchDirectMicroPacer>,
     api_pacer: StdMutex<AdaptiveTokenBucket>,
     media_pacer: StdMutex<AdaptiveTokenBucket>,
     active_fg_requests: AtomicUsize,
@@ -2116,6 +2136,7 @@ struct BridgeRuntime {
     early_retry_until: Option<Instant>,
     uncertain_session: Option<([u8; 32], Instant)>,
     bg_challenge_until: Option<Instant>,
+    post_verify_bg_quiet_until: Option<Instant>,
     media_cooldown_until: Option<Instant>,
     challenge_429_streak: u32,
     cf_attention_notified: bool,
@@ -2218,6 +2239,11 @@ impl BridgeRuntime {
         (!wait.is_zero()).then(|| SiteHttpResponse::cooldown(wait.as_millis().max(1) as u64))
     }
 
+    fn passive_poll_post_verify_backoff(&self, now: Instant) -> Option<SiteHttpResponse> {
+        let wait = self.post_verify_bg_quiet_until?.checked_duration_since(now)?;
+        (!wait.is_zero()).then(|| SiteHttpResponse::cooldown(wait.as_millis().max(1) as u64))
+    }
+
     fn upload_backoff(&self, now: Instant) -> Option<SiteHttpResponse> {
         self.request_backoff_for(now, None).or_else(|| {
             let wait = self.upload_wait_until?.checked_duration_since(now)?;
@@ -2301,13 +2327,15 @@ impl BridgeEngine {
             account_lock: RwLock::new(()),
             nav_lock: RwLock::new(()),
             priority_gate: PriorityGate::new(3, 1),
-            // Conservative 3-lane media concurrency + AIMD media pacer so same-origin `/uploads/` never starve or 429 JSON APIs
-            avatar_sem: Semaphore::new(2),
-            emoji_sem: Semaphore::new(4),
+            // Conservative 3-lane media concurrency (max 3 total in-flight) + AIMD media pacer so same-origin `/uploads/` never 429 JSON APIs
+            total_media_sem: Semaphore::new(3),
+            avatar_sem: Semaphore::new(1),
+            emoji_sem: Semaphore::new(2),
             media_sem: Semaphore::new(2),
             sliding_pacer: StdMutex::new(SlidingWindowPacer::new(6, Duration::from_secs(3))),
+            ech_micro_pacer: StdMutex::new(EchDirectMicroPacer::default()),
             api_pacer: StdMutex::new(AdaptiveTokenBucket::new(6.0, 2.0, 0.8, 2.0)),
-            media_pacer: StdMutex::new(AdaptiveTokenBucket::new(3.0, 5.2, 2.0, 5.6)),
+            media_pacer: StdMutex::new(AdaptiveTokenBucket::new(3.0, 2.0, 0.8, 2.5)),
             active_fg_requests: AtomicUsize::new(0),
             session_generation: AtomicU64::new(1),
             nav_nonce_seq: AtomicU64::new(1),
@@ -2340,6 +2368,7 @@ impl BridgeEngine {
                 early_retry_until: None,
                 uncertain_session: None,
                 bg_challenge_until: None,
+                post_verify_bg_quiet_until: None,
                 media_cooldown_until: None,
                 challenge_429_streak: 0,
                 cf_attention_notified: false,
@@ -2450,9 +2479,11 @@ impl BridgeEngine {
         {
             let mut rt = self.inner.lock().unwrap();
             rt.bg_challenge_until = None;
+            rt.post_verify_bg_quiet_until = None;
             rt.media_cooldown_until = None;
             rt.pending_interactive_challenge = false;
         }
+        self.ech_micro_pacer.lock().unwrap().reset();
         self.verify_coord.lock().unwrap().reset_on_network_change();
         self.bg_challenge_tracker.lock().unwrap().reset();
         self.challenge_loop_detector
@@ -2478,7 +2509,9 @@ impl BridgeEngine {
             ech_snap.http_proxy,
             ech_snap.route_iface
         );
-        let env_str = if ech_snap.tun_active {
+        let env_str = if ech_snap.upstream_fake_ip {
+            "fake_ip"
+        } else if ech_snap.tun_active {
             "tun"
         } else if ech_snap.proxy_or_vpn_active {
             "system_proxy"
@@ -3075,6 +3108,7 @@ impl BridgeEngine {
         let mut rt = self.inner.lock().unwrap();
         rt.challenge_429_streak = 0;
         rt.fg_challenge_until = None;
+        rt.media_cooldown_until = None;
     }
 
     fn apply_verified_site_window_cooldown_reset(&self, needs_user: bool, saw_challenge: bool) {
@@ -3086,6 +3120,12 @@ impl BridgeEngine {
                 .lock()
                 .unwrap()
                 .note_verify_passed(now_epoch_ms());
+            if saw_challenge {
+                let mut rt = self.inner.lock().unwrap();
+                let until = Instant::now() + Duration::from_secs(20);
+                rt.post_verify_bg_quiet_until =
+                    Some(rt.post_verify_bg_quiet_until.map_or(until, |old| old.max(until)));
+            }
         }
     }
 
@@ -3226,9 +3266,13 @@ impl BridgeEngine {
             rt.last_seeded_token != "__unseeded__")
     }
 
-    fn queue_bootstrap(&self, explicit_retry: bool) -> BootstrapTicket {
+    fn queue_bootstrap(&self, explicit_retry: bool, is_background: bool) -> BootstrapTicket {
         let key = self.bootstrap_key();
-        (key, self.bootstrap_flights.join(key, explicit_retry, Instant::now()))
+        (
+            key,
+            self.bootstrap_flights
+                .join_with_lane(key, explicit_retry, is_background, Instant::now()),
+        )
     }
 
     async fn ensure_ready_with_ticket(&self, force_reload: bool, ticket: Option<BootstrapTicket>) -> Result<(), String> {
@@ -3238,7 +3282,7 @@ impl BridgeEngine {
         if !force_reload && self.has_ready_origin() {
             return Ok(());
         }
-        let (key, flight) = ticket.unwrap_or_else(|| self.queue_bootstrap(force_reload));
+        let (key, flight) = ticket.unwrap_or_else(|| self.queue_bootstrap(force_reload, false));
         let round = flight.result.get_or_init(|| async {
             let result = self.bootstrap_once(force_reload, key).await;
             BootstrapResult { finished_at: Instant::now(), result }
@@ -3362,7 +3406,7 @@ impl BridgeEngine {
                 }})()"#,
                 nonce_json = json!(nav_nonce)
             );
-            let deadline = Instant::now() + Duration::from_secs(12);
+            let deadline = Instant::now() + Duration::from_secs(14);
             let mut challenge_seen_since: Option<Instant> = None;
             while Instant::now() < deadline {
                 if self.bootstrap_key() != key {
@@ -3445,8 +3489,13 @@ impl BridgeEngine {
                         }
                         Some("challenge") => {
                             let first_at = *challenge_seen_since.get_or_insert_with(Instant::now);
-                            // Give Cloudflare's invisible JS challenge up to ~3.2s to auto-pass before flagging `bootstrap_challenged`
-                            if is_interactive || (!is_loading && first_at.elapsed() >= Duration::from_millis(3200)) {
+                            // Give Cloudflare's non-interactive Turnstile JS subframes up to ~8.5s to auto-pass over
+                            // high-RTT proxies before flagging `bootstrap_challenged` (breaking immediately if interactive).
+                            if is_interactive
+                                || (!is_loading
+                                    && first_at.elapsed()
+                                        >= Duration::from_millis(BOOTSTRAP_NON_INTERACTIVE_CHALLENGE_WAIT_MS))
+                            {
                                 let should_emit_attention = {
                                     let mut rt = self.inner.lock().unwrap();
                                     rt.origin_ready = false;
@@ -4098,7 +4147,7 @@ impl BridgeEngine {
         #[cfg(not(windows))]
         let fresh_probe = false;
         let mut bootstrap_ticket = (!in_verification && !self.has_ready_origin())
-            .then(|| self.queue_bootstrap(explicit_retry || fresh_probe));
+            .then(|| self.queue_bootstrap(explicit_retry || fresh_probe, is_background));
 
         if !expects_html {
             safe_headers
@@ -4176,7 +4225,13 @@ impl BridgeEngine {
         let dispatch_backoff = |rt: &BridgeRuntime| {
             let now = Instant::now();
             rt.request_backoff_for_dispatch(now, operation, explicit_retry).or_else(|| {
-                if is_background { rt.background_backoff(now) } else { None }
+                if is_background {
+                    rt.background_backoff(now).or_else(|| {
+                        if passive_poll { rt.passive_poll_post_verify_backoff(now) } else { None }
+                    })
+                } else {
+                    None
+                }
             })
         };
         let route_start = crate::ech_desktop::diagnostic_route();
@@ -4188,7 +4243,10 @@ impl BridgeEngine {
             {
                 let rt = self.inner.lock().unwrap();
                 if is_background && !in_verification {
-                    if let Some(response) = rt.background_backoff(Instant::now()) {
+                    let now = Instant::now();
+                    if let Some(response) = rt.background_backoff(now).or_else(|| {
+                        if passive_poll { rt.passive_poll_post_verify_backoff(now) } else { None }
+                    }) {
                         return Ok(response);
                     }
                 }
@@ -4232,6 +4290,11 @@ impl BridgeEngine {
                 let min_floor = if is_background || is_timings_req { 1.6 } else { 0.0 };
                 let window_wait = self.sliding_pacer.lock().unwrap().reserve(now_pace);
                 let bucket_wait = self.api_pacer.lock().unwrap().reserve(now_pace, min_floor);
+                let ech_micro_wait = self
+                    .ech_micro_pacer
+                    .lock()
+                    .unwrap()
+                    .reserve(crate::ech_desktop::current_snapshot().active, now_pace);
                 // The low-priority gate serializes background dispatch, but
                 // fast replies can still bunch up on resume. Overlap all waits.
                 let poll_wait = if passive_poll {
@@ -4239,7 +4302,7 @@ impl BridgeEngine {
                 } else {
                     Duration::ZERO
                 };
-                let pace_wait = window_wait.max(bucket_wait).max(poll_wait);
+                let pace_wait = window_wait.max(bucket_wait).max(ech_micro_wait).max(poll_wait);
                 if !pace_wait.is_zero() {
                     pace_wait_ms += pace_wait.as_millis() as u64;
                     tokio::time::sleep(pace_wait).await;
@@ -4257,6 +4320,12 @@ impl BridgeEngine {
                                 .lock()
                                 .unwrap()
                                 .note_verify_passed(now_epoch_ms());
+                            {
+                                let mut rt = self.inner.lock().unwrap();
+                                let until = Instant::now() + Duration::from_secs(20);
+                                rt.post_verify_bg_quiet_until =
+                                    Some(rt.post_verify_bg_quiet_until.map_or(until, |old| old.max(until)));
+                            }
                             let mut timeline = pending.timeline;
                             let (level, summary) = timeline.finish_recovery(OriginRecovery::Ready);
                             timeline.log(app, level, summary);
@@ -4670,10 +4739,37 @@ impl BridgeEngine {
                         .note_challenged(carried_cf.as_deref());
                 }
                 let emit_cf_attention = if is_challenge_429 {
-                    self.challenge_loop_detector
-                        .lock()
-                        .unwrap()
-                        .note_challenge_429(now_epoch_ms());
+                    let now_ms = now_epoch_ms();
+                    let ech_snap = crate::ech_desktop::current_snapshot();
+                    let (rotated_sticky, pass_age, chl_count) = {
+                        let mut det = self.challenge_loop_detector.lock().unwrap();
+                        det.note_challenge_429(now_ms);
+                        let rot = det.should_rotate_ech_sticky_ip_on_challenge_429(
+                            ech_snap.active,
+                            in_verification,
+                            now_ms,
+                        );
+                        (
+                            rot,
+                            det.last_pass_age_secs(now_ms),
+                            det.recent_challenge_429_count(now_ms),
+                        )
+                    };
+                    if rotated_sticky {
+                        let _ = lindo_ech::rotate_sticky_ip_for_challenge();
+                        emit_diag(
+                            app,
+                            "INFO",
+                            "NETWORK",
+                            "EchGateway",
+                            "短间隔重复触发 challenge-429，已轮换 ECH stickyIp 边缘节点 (30m 冷宫)",
+                            Some(&format!(
+                                "stickyIp={} lastPassAge={}s chl429={chl_count}",
+                                if ech_snap.sticky_ip.is_empty() { "auto" } else { &ech_snap.sticky_ip },
+                                pass_age.map(|v| v as i64).unwrap_or(-1)
+                            )),
+                        );
+                    }
                     self.emit_challenge_loop_hint_if_changed(app);
                     self.record_operation_challenge(
                         true, rate_limited_ms, in_verification, Instant::now(), operation, explicit_retry,
@@ -6022,6 +6118,7 @@ impl BridgeEngine {
             &self.media_sem
         };
         let _permit = sem.acquire().await.ok();
+        let _total_permit = self.total_media_sem.acquire().await.ok();
         let pace_wait = {
             let floor = if self.active_fg_requests.load(Ordering::Relaxed) > 0 {
                 1.0
@@ -6037,8 +6134,10 @@ impl BridgeEngine {
             let rt = self.inner.lock().unwrap();
             let now = Instant::now();
             if rt.verifying || rt.bootstrap_challenged || rt.login_window_open
+                || rt.media_cooldown_until.is_some_and(|u| now < u)
                 || rt.rate_limit_until.is_some_and(|u| now < u)
                 || rt.fg_challenge_until.is_some_and(|u| now < u)
+                || rt.bg_challenge_until.is_some_and(|u| now < u)
             {
                 return Err("Site verification required".to_string());
             }
@@ -8559,6 +8658,22 @@ mod tests {
         }}).await;
         drop(round);
         assert!(next.join(key, false, now + super::BOOTSTRAP_FAILURE_COALESCE).result.get().is_none());
+
+        // Background polls coalesce failed bootstrap navigations for 45s on the same route key
+        // (preventing offline VPN/TUN windows from firing main-frame WKWebView navigations every 30s),
+        // while a foreground read after 4s or a route-key change starts a fresh attempt immediately.
+        let bg_flights = super::BootstrapFlights::default();
+        let bg_round = bg_flights.join_with_lane(key, false, true, now);
+        bg_round.result.get_or_init(|| async { super::BootstrapResult {
+            finished_at: now,
+            result: Err("offline -1009".into()),
+        }}).await;
+        assert!(super::Arc::ptr_eq(
+            &bg_round,
+            &bg_flights.join_with_lane(key, false, true, now + Duration::from_secs(30))
+        ));
+        assert!(bg_flights.join_with_lane(key, false, false, now + Duration::from_secs(5)).result.get().is_none());
+        assert!(bg_flights.join_with_lane((2, 9), false, true, now + Duration::from_secs(1)).result.get().is_none());
     }
 
     #[test]

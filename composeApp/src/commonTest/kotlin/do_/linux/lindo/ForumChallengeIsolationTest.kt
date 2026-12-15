@@ -225,8 +225,8 @@ class ForumChallengeIsolationTest {
         assertEquals(41, first.topicId)
         assertEquals(2000, first.timingsMs[1])
         queue.onBatchSendResult(first, 200, now + 3010)
-        assertNull(repo.pollReadingTimings(now + 5999))
-        assertEquals(42, repo.pollReadingTimings(now + 6000)?.topicId)
+        assertNull(repo.pollReadingTimings(now + 17_999))
+        assertEquals(42, repo.pollReadingTimings(now + 18_000)?.topicId)
         assertFalse(queue.hasPendingWork())
     }
 
@@ -414,5 +414,57 @@ class ForumChallengeIsolationTest {
         repo.requireBrowserWriteCredential(true, false)
         assertTrue(auth.isAuthorized())
         assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+    }
+
+    @Test fun postVerifyQuietWindowMediaCooldownAndEchStickyRotationProtectRapidTopicSkimming() = runBlocking {
+        // 1. Media 429 & challenge cooldowns clamp properly and clear on verify reset
+        assertFalse(NetworkPolicyEngine.isMediaInCooldown(1_000L))
+        assertEquals(8_000L, NetworkPolicyEngine.noteMediaRateLimit(isChallenge = true, nowMs = 1_000L))
+        assertTrue(NetworkPolicyEngine.isMediaInCooldown(8_999L))
+        assertFalse(NetworkPolicyEngine.isMediaInCooldown(9_000L))
+        assertEquals(1.1, NetworkPolicyEngine.mediaTokenBucket.currentRate(), 0.01)
+
+        // 2. 20s post-verify quiet window defers passive background polls & timings while keeping foreground reads 100% live
+        val now = System.currentTimeMillis()
+        repo.armPostVerifyBackgroundQuietWindow(now)
+        ScreenTrackEngine.consolidateBatch(77, 1_500, mapOf(1 to 1_500))
+        assertNull(repo.pollReadingTimings(now + 5_000L))
+        val pausedBg = repo.backgroundDispatchPause("GET", "https://linux.do/chat/api/me/channels")
+        assertNotNull(pausedBg)
+        assertEquals(429, pausedBg.first)
+        // Explicit user-initiated notification mark-read is NOT a passive poll and must not be blocked
+        assertNull(repo.backgroundDispatchPause("PUT", "https://linux.do/notifications/mark-read.json"))
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            calls += url
+            200 to """{"id":77,"title":"ok","post_stream":{"stream":[],"posts":[]}}"""
+        }
+        repo.fetchTopicDetail(77, background = false)
+        assertEquals(1, calls.size)
+        // After 20s quiet window elapses, queued reading timings drain without losing dwell ms
+        val drained = assertNotNull(repo.pollReadingTimings(now + 20_500L))
+        assertEquals(77, drained.topicId)
+        assertEquals(1_500, drained.timingsMs[1])
+
+        // 3. ECH sticky IP rotation triggers once per 60s when challenge-429 repeats < 90s after verify pass
+        val det = ChallengeLoopDetector()
+        val t0 = 500_000L
+        det.noteVerifyPassed(t0)
+        det.noteChallenge429(t0 + 13_000L)
+        assertFalse(det.shouldRotateEchStickyIpOnChallenge429(echActive = false, verifying = false, nowMs = t0 + 13_000L))
+        assertFalse(det.shouldRotateEchStickyIpOnChallenge429(echActive = true, verifying = true, nowMs = t0 + 13_000L))
+        assertTrue(det.shouldRotateEchStickyIpOnChallenge429(echActive = true, verifying = false, nowMs = t0 + 13_000L))
+        // Debounced within 60s cooldown so a retry 2s later does not double-rotate
+        assertFalse(det.shouldRotateEchStickyIpOnChallenge429(echActive = true, verifying = false, nowMs = t0 + 15_000L))
+        // Allowed again once 60s cooldown passes if still inside loop / short window
+        assertTrue(det.shouldRotateEchStickyIpOnChallenge429(echActive = true, verifying = false, nowMs = t0 + 75_000L))
+
+        // 4. ECH direct micro-pacer lets first 3 requests in 6s pass at 0ms, then gently pads 280ms only when echActive=true
+        val micro = do_.linux.lindo.core.network.EchDirectMicroPacer()
+        val m0 = 900_000L
+        repeat(6) { assertEquals(0L, micro.reserveDelayMs(echActive = false, nowMs = m0)) }
+        repeat(3) { assertEquals(0L, micro.reserveDelayMs(echActive = true, nowMs = m0)) }
+        assertEquals(280L, micro.reserveDelayMs(echActive = true, nowMs = m0))
+        assertEquals(560L, micro.reserveDelayMs(echActive = true, nowMs = m0))
+        assertEquals(0L, micro.reserveDelayMs(echActive = true, nowMs = m0 + 6_600L))
     }
 }

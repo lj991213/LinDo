@@ -580,6 +580,43 @@ class SlidingWindowPacer(
     }
 }
 
+/**
+ * 无代理 `Native ECH` 直连专属平滑微节流器：
+ * - 任意 6s 窗口内前 3 个请求 0ms 零延迟直通，保持首屏与正常看帖秒开体感；
+ * - 连续快刷时从第 4 个请求起自动垫入至少 280ms 微间隔（封顶 1400ms），削平大陆直连打向单一 `-HKG` Anycast 边缘节点的瞬时毛刺；
+ * - 代理 / VPN / `system_default`（`echActive == false`）下完全旁路（0ms）。
+ */
+class EchDirectMicroPacer(
+    private val freeBurst: Int = 3,
+    private val windowMs: Long = 6_000L,
+    private val stepSpacingMs: Long = 280L,
+    private val maxWaitMs: Long = 1_400L
+) {
+    private val scheduledDeparturesMs = ArrayDeque<Long>()
+
+    @Synchronized
+    fun reserveDelayMs(echActive: Boolean, nowMs: Long = System.currentTimeMillis()): Long {
+        if (!echActive) return 0L
+        val cutoff = nowMs - windowMs
+        while (scheduledDeparturesMs.isNotEmpty() && scheduledDeparturesMs.first() <= cutoff) {
+            scheduledDeparturesMs.removeFirst()
+        }
+        if (scheduledDeparturesMs.size < freeBurst) {
+            scheduledDeparturesMs.addLast(nowMs)
+            return 0L
+        }
+        val lastDep = scheduledDeparturesMs.lastOrNull() ?: nowMs
+        val departureAt = min(nowMs + maxWaitMs, max(nowMs, lastDep + stepSpacingMs))
+        scheduledDeparturesMs.addLast(departureAt)
+        return departureAt - nowMs
+    }
+
+    @Synchronized
+    fun reset() {
+        scheduledDeparturesMs.clear()
+    }
+}
+
 enum class RequestPriority(val weight: Int) {
     LOW(0),
     NORMAL(1),
@@ -964,8 +1001,14 @@ class ChallengeLoopDetector(
     private val challenge429TimesMs = ArrayDeque<Long>()
     private var lastPassAtMs: Long = 0L
     private var lastLoopHitMs: Long? = null
+    private var lastStickyRotateAtMs: Long = 0L
     private var dismissedUntilMs: Long = 0L
     private var dismissedNetSig: String = ""
+
+    companion object {
+        const val SHORT_POST_PASS_ROTATE_WINDOW_MS: Long = 90_000L
+        const val STICKY_ROTATE_COOLDOWN_MS: Long = 60_000L
+    }
 
     private fun pruneLocked(nowMs: Long) {
         val passCutoff = nowMs - passWindowMs
@@ -1032,12 +1075,38 @@ class ChallengeLoopDetector(
         return ((nowMs - lastPassAtMs).coerceAtLeast(0L)) / 1000L
     }
 
+    /**
+     * 当 `Native ECH` 处于活跃直连态且不在验证窗口中时，若刚过完盾 `< 90s` 内又再次遭遇前台 `challenge-429`（或已进入验证循环），
+     * 触发一次 60s 去抖的 `stickyIp` 轮换，切离当前对该住宅出口处于高频风控的 Cloudflare 边缘节点。
+     */
+    @Synchronized
+    fun shouldRotateEchStickyIpOnChallenge429(
+        echActive: Boolean,
+        verifying: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!echActive || verifying) return false
+        pruneLocked(nowMs)
+        if (lastStickyRotateAtMs > 0L && nowMs - lastStickyRotateAtMs in 0L until STICKY_ROTATE_COOLDOWN_MS) {
+            return false
+        }
+        val shortPostPassRepeat = lastPassAtMs > 0L &&
+            nowMs >= lastPassAtMs &&
+            (nowMs - lastPassAtMs) <= SHORT_POST_PASS_ROTATE_WINDOW_MS
+        if (!shortPostPassRepeat && !isLoopDetected(nowMs)) {
+            return false
+        }
+        lastStickyRotateAtMs = nowMs
+        return true
+    }
+
     @Synchronized
     fun reset(clearDismiss: Boolean = false) {
         passTimesMs.clear()
         challenge429TimesMs.clear()
         lastPassAtMs = 0L
         lastLoopHitMs = null
+        lastStickyRotateAtMs = 0L
         if (clearDismiss) {
             dismissedUntilMs = 0L
             dismissedNetSig = ""
@@ -1493,9 +1562,33 @@ object NetworkPolicyEngine {
     val verifyCoordinator = VerifyCoordinator()
     val cf429Classifier = Cf429AdaptiveClassifier()
     val slidingWindowPacer = SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
+    val echDirectMicroPacer = EchDirectMicroPacer()
     val apiTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.5, maxRate = 2.0, maxBurst = 6.0)
-    val mediaTokenBucket = AdaptiveTokenBucket(initialRate = 5.0, minRate = 1.2, maxRate = 6.5, maxBurst = 6.0)
+    val mediaTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.8, maxRate = 2.5, maxBurst = 3.0)
+    private val mediaCooldownUntilMs = AtomicLong(0L)
     val priorityGate = PriorityGate(maxInflight = 3, maxLowInflight = 1)
+
+    fun isMediaInCooldown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < mediaCooldownUntilMs.get()
+
+    fun noteMediaRateLimit(
+        isChallenge: Boolean,
+        retryAfterHeader: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        mediaTokenBucket.onTrue429(nowMs)
+        val defaultMs = if (isChallenge) 8_000L else 4_000L
+        val hintedMs = serverRetryAfterMillis(retryAfterHeader = retryAfterHeader, nowMs = nowMs)
+            ?.coerceIn(4_000L, 60_000L)
+        val waitMs = maxOf(defaultMs, hintedMs ?: defaultMs)
+        val until = nowMs + waitMs
+        mediaCooldownUntilMs.updateAndGet { prev -> maxOf(prev, until) }
+        return waitMs
+    }
+
+    fun clearMediaCooldown() {
+        mediaCooldownUntilMs.set(0L)
+    }
     val timeoutBlackholeDetector = TimeoutBlackholeDetector()
     val backgroundChallengeTracker = BackgroundChallengeTracker()
     val challengeLoopDetector = ChallengeLoopDetector()
@@ -1972,7 +2065,9 @@ object NetworkPolicyEngine {
         backgroundChallengeTracker.reset()
         challengeLoopDetector.reset(clearDismiss = false)
         runUiSafeStateWrite { challengeLoopHintVisible = false }
+        echDirectMicroPacer.reset()
         clearCsrfCooldown()
+        clearMediaCooldown()
         // The existing snooze checks the effective network signature when next consulted.
         CfClearanceAuthority.reset()
     }
@@ -1981,6 +2076,7 @@ object NetworkPolicyEngine {
         verifyCoordinator.resetForTesting()
         cf429Classifier.reset()
         slidingWindowPacer.reset()
+        echDirectMicroPacer.reset()
         apiTokenBucket.reset()
         mediaTokenBucket.reset()
         priorityGate.resetForTesting()
@@ -1988,7 +2084,9 @@ object NetworkPolicyEngine {
         backgroundChallengeTracker.reset()
         challengeLoopDetector.reset(clearDismiss = true)
         runUiSafeStateWrite { challengeLoopHintVisible = false }
+        echDirectMicroPacer.reset()
         clearCsrfCooldown()
+        clearMediaCooldown()
         clearVerifyAttentionAndSnooze()
         lastUserTypingAtMs = 0L
         imeComposingActive = false

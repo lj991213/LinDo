@@ -117,7 +117,7 @@ class AndroidCommunityCustomizationPersistenceTest {
             NavigationItem.PUBLISH,
             NavigationItem.MESSAGES
         )
-        val expected = CustomizationPreferences(
+        val persistedInput = CustomizationPreferences(
             showHomeMotto = true,
             keepOpenTopics = true,
             navOrder = customNav,
@@ -134,7 +134,7 @@ class AndroidCommunityCustomizationPersistenceTest {
             playAnimatedSignatures = false
         )
 
-        persistAndroidCommunityCustomization(prefs, expected)
+        persistAndroidCommunityCustomization(prefs, persistedInput)
 
         assertEquals("ECOSYSTEM,TAGS,HOT_TOPICS,CATEGORIES", prefs.getString("ui_discover_section_order", null))
         assertEquals("PROFILE,HOME,DISCOVER,PUBLISH,MESSAGES", prefs.getString("ui_nav_order", null))
@@ -147,11 +147,11 @@ class AndroidCommunityCustomizationPersistenceTest {
         assertEquals(false, prefs.getBoolean("ui_show_post_signatures", true))
         assertEquals(false, prefs.getBoolean("ui_play_animated_signatures", true))
 
-        // Reset in-memory state to defaults, then verify restore reconstructs exact persisted prefs
+        // Reset in-memory state to defaults, then verify restore normalizes mobile keepOpenTopics to false
         CommunityCustomization.restore(false, false, null, false, true, null, false)
         restoreAndroidCommunityCustomization(prefs)
 
-        assertEquals(expected, CommunityCustomization.preferences)
+        assertEquals(persistedInput.copy(keepOpenTopics = false), CommunityCustomization.preferences)
     }
 
     @Test

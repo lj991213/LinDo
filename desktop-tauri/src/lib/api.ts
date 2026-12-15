@@ -3723,6 +3723,8 @@ export async function sendTopicTimingsBatch(
 
 export const desktopScreenTrack = new ScreenTrackController({
   sendBatch: sendTopicTimingsBatch,
+  minSendIntervalMs: 15_000,
+  postVerifyQuietMs: 20_000,
   onConfirmed: (topicId, maxPostNum) => {
     recordConfirmedTopicFloorForNotifications(topicId, maxPostNum);
   },

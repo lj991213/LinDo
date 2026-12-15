@@ -76,6 +76,7 @@ internal object NativeEchBridge {
     external fun nativeUpdateNetwork(netHandle: Long, bypassVpn: Boolean)
     external fun nativeVerifyLeafDer(leafDer: ByteArray, host: String): Boolean
     external fun nativeRotateStickyIp()
+    external fun nativeRotateStickyIpForChallenge()
     external fun nativeGetStatusJson(): String
 }
 
@@ -281,6 +282,14 @@ object EchGatewayManager {
     }
 
     fun rotateStickyIpAsync() {
+        rotateStickyIpInternalAsync(forChallenge = false)
+    }
+
+    fun rotateStickyIpForChallengeAsync() {
+        rotateStickyIpInternalAsync(forChallenge = true)
+    }
+
+    private fun rotateStickyIpInternalAsync(forChallenge: Boolean) {
         if (!initialized.get() || !NativeEchBridge.loaded) return
         val now = System.currentTimeMillis()
         val prev = lastStickyRotateAtMs.get()
@@ -288,7 +297,15 @@ object EchGatewayManager {
         if (!lastStickyRotateAtMs.compareAndSet(prev, now)) return
         reconcileExecutor.execute {
             runCatching {
-                NativeEchBridge.nativeRotateStickyIp()
+                if (forChallenge) {
+                    try {
+                        NativeEchBridge.nativeRotateStickyIpForChallenge()
+                    } catch (_: UnsatisfiedLinkError) {
+                        NativeEchBridge.nativeRotateStickyIp()
+                    }
+                } else {
+                    NativeEchBridge.nativeRotateStickyIp()
+                }
                 publishStatusFromNative()
             }
         }

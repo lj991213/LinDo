@@ -141,7 +141,7 @@ internal object CommunityCustomization {
     ) {
         preferences = CustomizationPreferences(
             showHomeMotto = showMotto,
-            keepOpenTopics = keepTopics,
+            keepOpenTopics = false,
             navOrder = NavigationItem.restore(order),
             autoOpenFirstTopic = autoOpenFirstTopic,
             rememberReadingFloor = rememberReadingFloor,
@@ -161,8 +161,9 @@ internal object CommunityCustomization {
     }
 
     fun update(next: CustomizationPreferences) {
-        preferences = next
-        onPersist?.invoke(next)
+        val sanitized = if (next.keepOpenTopics) next.copy(keepOpenTopics = false) else next
+        preferences = sanitized
+        onPersist?.invoke(sanitized)
     }
 }
 
@@ -189,9 +190,6 @@ internal fun CustomizationSetting() {
             }
             SettingsToggleRow(null, "自动打开首页第一帖", prefs.autoOpenFirstTopic) {
                 CommunityCustomization.update(prefs.copy(autoOpenFirstTopic = it))
-            }
-            SettingsToggleRow(null, "保留多个打开的帖子", prefs.keepOpenTopics) {
-                CommunityCustomization.update(prefs.copy(keepOpenTopics = it))
             }
             SettingsToggleRow(null, "记住上次查看楼层", prefs.rememberReadingFloor) {
                 CommunityCustomization.update(prefs.copy(rememberReadingFloor = it))

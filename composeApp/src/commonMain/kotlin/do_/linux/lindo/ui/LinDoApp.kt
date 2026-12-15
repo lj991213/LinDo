@@ -2335,12 +2335,11 @@ internal fun LinDoApp(
     var showAccountPreferencesSheet by remember(community) { mutableStateOf(false) }
     val searchOwner = if (isAuthorized) "user:" + currentUser?.username.orEmpty().lowercase() else "guest"
     var savedGlobalSearchState by remember(searchOwner) { mutableStateOf<GlobalSearchSessionState?>(null) }
-    val keepOpenTopics = CommunityCustomization.preferences.keepOpenTopics
+    // 移动端已拥有独立的固定帖子（Pin）浮窗胶囊模式，彻底移除顶部占地拥挤的多标签帖子条模式
+    val keepOpenTopics = false
     val autoOpenFirstTopic = CommunityCustomization.preferences.autoOpenFirstTopic
     var readerClosed by remember(currentUser?.username, isAuthorized, autoOpenFirstTopic) { mutableStateOf(false) }
-    val openTabs = remember(keepOpenTopics, currentUser?.username, isAuthorized) {
-        if (keepOpenTopics) OpenTopicTabs() else null
-    }
+    val openTabs: OpenTopicTabs? = null
     val backStackPositionTracker = remember(currentUser?.username, isAuthorized) { OpenTopicTabs() }
     val activePositionStore = openTabs ?: backStackPositionTracker
     val topicBackStack = remember(currentUser?.username, isAuthorized) {
@@ -2512,6 +2511,7 @@ internal fun LinDoApp(
                     do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.reset()
                     LinuxDoRepository.clearChallengeCooldown()
                     LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
+                    LinuxDoRepository.armPostVerifyBackgroundQuietWindow()
                     PlatformSessionRecovery.verifyPillVisible = false
                     verificationFeedbackNotice = "论坛连接已恢复"
                     siteVerificationRestoreVersion++
@@ -6761,6 +6761,7 @@ internal fun LinDoApp(
                             }
                             LinuxDoRepository.clearChallengeCooldown()
                             LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
+                            LinuxDoRepository.armPostVerifyBackgroundQuietWindow()
                             lastSiteVerifiedAtMs = System.currentTimeMillis()
                             verificationFeedbackNotice = "安全验证已刷新"
                             if (!hasEmbeddedWebLogin || siteVerificationRestoreVersion == versionBeforeVerify) {
@@ -6875,6 +6876,7 @@ internal fun LinDoApp(
                                             do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
                                             LinuxDoRepository.clearChallengeCooldown()
                                             LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
+                                            LinuxDoRepository.armPostVerifyBackgroundQuietWindow()
                                             verificationFeedbackNotice = "安全验证已刷新"
                                             // Complete awaiting verifyInteractiveChallengeSession() waiters BEFORE unmounting
                                             // the sheet so awaitEmbeddedVerificationModal() receives Passed instead of CancellationException.

@@ -3491,6 +3491,39 @@ object LinuxDoRepository {
     private val lastForegroundRequestFinishedAtMs = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     internal var postForegroundBgGateMs: Long = 3_000L
+    @Volatile
+    internal var readingTimingsMinSpacingMs: Long = 15_000L
+    @Volatile
+    internal var postVerifyBackgroundQuietWindowMs: Long = 20_000L
+    private val postVerifyBackgroundQuietUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    internal fun sinceLastForegroundApiFinishedMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val last = lastForegroundRequestFinishedAtMs.get()
+        return if (last > 0L) (nowMs - last).coerceAtLeast(0L) else Long.MAX_VALUE
+    }
+
+    internal fun armPostVerifyBackgroundQuietWindow(nowMs: Long = System.currentTimeMillis()) {
+        val quietMs = postVerifyBackgroundQuietWindowMs.coerceAtLeast(0L)
+        if (quietMs <= 0L) return
+        postVerifyBackgroundQuietUntilMs.updateAndGet { prev -> maxOf(prev, nowMs + quietMs) }
+    }
+
+    internal fun isPostVerifyBackgroundQuietActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < postVerifyBackgroundQuietUntilMs.get()
+
+    internal fun isPassiveBackgroundPollUrl(method: String, url: String): Boolean {
+        val cleanPath = url.removePrefix("https://linux.do/").substringBefore('?').substringBefore('#')
+        val upperMethod = method.uppercase()
+        if (upperMethod == "POST") {
+            return cleanPath == "topics/timings" || cleanPath == "drafts.json" || cleanPath.startsWith("message-bus/")
+        }
+        return upperMethod == "GET" && (
+            cleanPath in setOf(
+                "latest.json", "new.json", "unread.json", "top.json",
+                "session/current.json", "notifications.json", "chat/api/me/channels"
+            ) || (cleanPath.startsWith("t/") && cleanPath.endsWith("/posts.json"))
+        )
+    }
 
     // Jobs waiting for the foreground quiet period can wake in the same frame.
     // Space optional background reads and Android reading reports before acquiring a permit.
@@ -4021,6 +4054,7 @@ object LinuxDoRepository {
         val reason = when {
             isBackgroundReadWaiting(now) -> "server_wait"
             isBackgroundChallengeCooldownActive(now) -> "challenge"
+            isPostVerifyBackgroundQuietActive(now) && isPassiveBackgroundPollUrl(method, url) -> "post_verify_quiet"
             !url.startsWith("https://linux.do/session/") && url.substringBefore('?') != "https://linux.do/" &&
                 (isAuthFailureCooldownActive() || uncertainSession.get()?.active() == true) &&
                 (method !in setOf("GET", "HEAD") || isAuthOnlyReadUrl(url)) -> "session_check"
@@ -4030,7 +4064,7 @@ object LinuxDoRepository {
             "local=true sent=false reason=$reason operation=$method ${LinDoDiagnosticLogger.normalizePathForTelemetry(url)}")
         return when (reason) {
             "challenge" -> 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}cooldown"
-            "server_wait" -> localRateLimitResponse()
+            "server_wait", "post_verify_quiet" -> localRateLimitResponse()
             else -> 0 to "[BRIDGE_DIAG:session_check]"
         }
     }
@@ -4369,6 +4403,7 @@ object LinuxDoRepository {
     internal fun clearLocalChallengeRateLimitCooldown() {
         challenge429Streak.set(0)
         backgroundChallengeUntilMs.set(0L)
+        NetworkPolicyEngine.clearMediaCooldown()
         val serverDeadline = serverWaitDeadline.value
         val now = System.currentTimeMillis()
         if (serverDeadline <= now) {
@@ -4382,6 +4417,7 @@ object LinuxDoRepository {
     internal fun clearTransientRateLimit() {
         backgroundReadWaitUntilMs.set(0L)
         backgroundChallengeUntilMs.set(0L)
+        postVerifyBackgroundQuietUntilMs.set(0L)
         lastForegroundRequestFinishedAtMs.set(0L)
         rateLimitEpoch.incrementAndGet()
         rateLimitedUntilMs.set(0L)
@@ -4389,8 +4425,10 @@ object LinuxDoRepository {
         challenge429Streak.set(0)
         readRateLimitRecovery.reset()
         NetworkPolicyEngine.slidingWindowPacer.reset()
+        NetworkPolicyEngine.echDirectMicroPacer.reset()
         NetworkPolicyEngine.apiTokenBucket.reset()
         NetworkPolicyEngine.mediaTokenBucket.reset()
+        NetworkPolicyEngine.clearMediaCooldown()
         NetworkPolicyEngine.cf429Classifier.reset()
     }
 
@@ -4596,9 +4634,14 @@ object LinuxDoRepository {
         var lastPaceWaitMs = 0L
 
         suspend fun waitForApiSlot(): Boolean {
-            val window = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
-            val bucket = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = 1.0)
-            val waitMs = maxOf(window, bucket)
+            val nowMs = System.currentTimeMillis()
+            val window = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs(nowMs)
+            val bucket = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(nowMs = nowMs, cost = 1.0)
+            val echMicro = NetworkPolicyEngine.echDirectMicroPacer.reserveDelayMs(
+                echActive = EchRoutingPolicy.snapshot.active,
+                nowMs = nowMs
+            )
+            val waitMs = maxOf(window, bucket, echMicro)
             if (waitMs >= deadline.remainingMs()) return false
             val before = System.nanoTime()
             if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
@@ -10811,9 +10854,13 @@ object LinuxDoRepository {
         if (hasInFlightForegroundApi() || (last > 0L && nowMs - last in 0L until postForegroundBgGateMs) ||
             NetworkRecoveryPolicy.androidSigningIn || shouldPauseBackgroundSideTraffic() ||
             isBackgroundReadWaiting(nowMs) || isBackgroundChallengeCooldownActive(nowMs) ||
+            isPostVerifyBackgroundQuietActive(nowMs) ||
             hasActiveServerRateLimitWait(nowMs) || getTransientRateLimitRemainingMs(nowMs) > 0L
         ) return null
-        return ScreenTrackEngine.popNextSendableBatch(nowMs, minSpacingMs = 3_000L)
+        return ScreenTrackEngine.popNextSendableBatch(
+            nowMs,
+            minSpacingMs = readingTimingsMinSpacingMs.coerceAtLeast(0L)
+        )
     }
 
     /**

@@ -848,11 +848,12 @@ class MainActivity : ComponentActivity() {
 
     // 控制同源 Chromium WebView 并发槽位（对齐真实浏览器节流节奏，防止多路并发 fetch 触发 Cloudflare 瞬时突发挑战或挤占同源连接池）：
     // - 前台交互请求专享 3 路并发槽位，后台静默预取/曝光上报隔离在独立 2 路槽位；
-    // - 同源二进制图片桥接收敛为 4+2+2=8 路，确保帖子配图/表情不会饿死同源 API/发帖请求。
+    // - 同源二进制图片桥接收敛为总并发上限 3 路（2+1+2 分车道），杜绝连续快刷多帖时同源 fetch 齐射冲撞 Cloudflare challenge-429。
     private val webViewForegroundHttpSemaphore = kotlinx.coroutines.sync.Semaphore(3)
     private val webViewBackgroundHttpSemaphore = kotlinx.coroutines.sync.Semaphore(2)
-    private val webViewEmojiSemaphore = kotlinx.coroutines.sync.Semaphore(4)
-    private val webViewAvatarSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+    private val webViewTotalBinarySemaphore = kotlinx.coroutines.sync.Semaphore(3)
+    private val webViewEmojiSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+    private val webViewAvatarSemaphore = kotlinx.coroutines.sync.Semaphore(1)
     private val webViewMediaSemaphore = kotlinx.coroutines.sync.Semaphore(2)
     private val silentTimingReqIds = ConcurrentHashMap.newKeySet<String>()
     /** 用户点开「安全校验中…」胶囊：请求静默轮次立即把同一 WebView 交棒给验证面板 */
@@ -3435,6 +3436,7 @@ class MainActivity : ComponentActivity() {
                                 do_.linux.lindo.core.network.NetworkPolicyEngine.noteVerifyPassedForLoop()
                                 LinuxDoRepository.clearChallengeCooldown()
                                 LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
+                                LinuxDoRepository.armPostVerifyBackgroundQuietWindow()
                                 PlatformSessionRecovery.forumConnection.reset()
                                 refreshApiWebViewOriginAfterVerify(forceReload = false)
                             }
@@ -3968,6 +3970,10 @@ class MainActivity : ComponentActivity() {
                             if (sessionHits >= 2) {
                                 dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it, soft429 = true) }
                             }
+                            val missingClearanceColdChallenge =
+                                dispatchedClearances.isEmpty() &&
+                                    !CfClearanceAuthority.hasHealthyIncumbent() &&
+                                    rawRetryAfter.isNullOrBlank()
                             val read = AndroidForumRead.fromRequest(url, method, headers)
                             val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
                             val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
@@ -3975,8 +3981,28 @@ class MainActivity : ComponentActivity() {
                                 verificationPage = requestAccount to page
                             }
                             LinuxDoRepository.noteForegroundChallenge429Cooldown(action.remainingMs)
+                            val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+                            val rotatedStickyOnChl429 = do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopDetector
+                                .shouldRotateEchStickyIpOnChallenge429(
+                                    echActive = echSnap.active,
+                                    verifying = NetworkRecoveryPolicy.androidVerifying
+                                )
+                            if (rotatedStickyOnChl429) {
+                                val passAge = do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopDetector.lastPassAgeSecs()
+                                val chlCount = do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopDetector.recentChallenge429Count()
+                                LinDoDiagnosticLogger.info(
+                                    DiagnosticCategory.NETWORK,
+                                    "EchGateway",
+                                    "Rotating sticky IP (30m penalty) after short-interval challenge-429 (stickyIp=${echSnap.stickyIp.ifBlank { "auto" }}, lastPassAge=${passAge ?: -1}s, chl429=$chlCount)"
+                                )
+                                do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpForChallengeAsync()
+                            }
+                            if (missingClearanceColdChallenge) {
+                                ScreenTrackEngine.pauseAndDropForSiteVerification()
+                                NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                            }
                             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
-                                "Foreground API challenge-429 (request=${reqId.take(8)}, method=$method, backoffMs=${action.remainingMs}, hits=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}/$sessionHits, markedChallenged=${sessionHits >= 2}, autoPopup=false)")
+                                "Foreground API challenge-429 (request=${reqId.take(8)}, method=$method, backoffMs=${action.remainingMs}, hits=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}/$sessionHits, markedChallenged=${sessionHits >= 2}, missingCf=$missingClearanceColdChallenge, stickyRotated=$rotatedStickyOnChl429, autoPopup=false)")
                         }
                     }
                 }
@@ -4070,13 +4096,19 @@ class MainActivity : ComponentActivity() {
                             resp = await fetch(targetUrl, binOpts);
                             if (!resp) continue;
                             if (resp.headers?.get('cf-mitigated') === 'challenge') {
-                                reportBin(resp.ok ? 415 : resp.status, '', '');
+                                const ra = resp.headers?.get('Retry-After') || '';
+                                reportBin(resp.ok ? 415 : resp.status, '__lindo_chl__|' + ra, '');
                                 return;
                             }
                             if (!resp.ok) {
-                                if (resp.headers?.get('Retry-After') || resp.headers?.get('Content-Type')?.toLowerCase().includes('text/html') ||
+                                const ra = resp.headers?.get('Retry-After') || '';
+                                const errCt = (resp.headers?.get('Content-Type') || '').toLowerCase();
+                                if (ra || errCt.includes('text/html') ||
                                     ![502, 503, 504].includes(resp.status) || attempt + 1 >= maxAttempts) {
-                                    reportBin(resp.status, '', '');
+                                    const metaTag = resp.status === 429
+                                        ? ('__lindo_429__|' + ra)
+                                        : (errCt.includes('text/html') && [403, 429, 503].includes(resp.status) ? ('__lindo_chl__|' + ra) : '');
+                                    reportBin(resp.status, metaTag, '');
                                     return;
                                 }
                                 await new Promise(r => setTimeout(r, 200));
@@ -4135,7 +4167,9 @@ class MainActivity : ComponentActivity() {
         url: String
     ): UserApiKeyAuthManager.BinaryHttpPayload? {
         if (LinuxDoRepository.shouldPauseForSiteVerification(url) ||
-            LinuxDoRepository.isRateLimitedNow()
+            LinuxDoRepository.isRateLimitedNow() ||
+            LinuxDoRepository.isBackgroundChallengeCooldownActive() ||
+            do_.linux.lindo.core.network.NetworkPolicyEngine.isMediaInCooldown()
         ) {
             return null
         }
@@ -4224,7 +4258,9 @@ class MainActivity : ComponentActivity() {
         }
 
         var fgYieldMs = 0L
-        while (fgYieldMs < 240L && LinuxDoRepository.hasInFlightForegroundApi()) {
+        while (fgYieldMs < 560L && (LinuxDoRepository.hasInFlightForegroundApi() ||
+            LinuxDoRepository.sinceLastForegroundApiFinishedMs() < 1_000L)
+        ) {
             delay(80L)
             fgYieldMs += 80L
         }
@@ -4236,13 +4272,25 @@ class MainActivity : ComponentActivity() {
         val mediaStartMs = android.os.SystemClock.elapsedRealtime()
         mediaLaneSemaphore.acquire()
         val rawTriple = try {
-            val mediaPaceDelayMs = do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.reserveDelayMs()
-            if (mediaPaceDelayMs > 0L) delay(mediaPaceDelayMs)
-            val first = invokeOnce(injectHelperFirst = false)
-            if (first != null && first.first == -3) {
-                invokeOnce(injectHelperFirst = true)
-            } else {
-                first
+            webViewTotalBinarySemaphore.acquire()
+            try {
+                val mediaPaceDelayMs = do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.reserveDelayMs()
+                if (mediaPaceDelayMs > 0L) delay(mediaPaceDelayMs)
+                if (LinuxDoRepository.shouldPauseForSiteVerification(url) ||
+                    LinuxDoRepository.isRateLimitedNow() ||
+                    LinuxDoRepository.isBackgroundChallengeCooldownActive() ||
+                    do_.linux.lindo.core.network.NetworkPolicyEngine.isMediaInCooldown()
+                ) {
+                    return null
+                }
+                val first = invokeOnce(injectHelperFirst = false)
+                if (first != null && first.first == -3) {
+                    invokeOnce(injectHelperFirst = true)
+                } else {
+                    first
+                }
+            } finally {
+                webViewTotalBinarySemaphore.release()
             }
         } finally {
             mediaLaneSemaphore.release()
@@ -4255,16 +4303,33 @@ class MainActivity : ComponentActivity() {
             return null
         }
 
-        val (status, contentType, b64Body) = rawTriple
+        val (status, rawContentType, b64Body) = rawTriple
+        val isBinaryChallenge = rawContentType.startsWith("__lindo_chl__|")
+        val isBinary429Meta = rawContentType.startsWith("__lindo_429__|")
+        val binaryRetryAfter = when {
+            isBinaryChallenge -> rawContentType.removePrefix("__lindo_chl__|").takeIf { it.isNotBlank() }
+            isBinary429Meta -> rawContentType.removePrefix("__lindo_429__|").takeIf { it.isNotBlank() }
+            else -> null
+        }
+        val contentType = if (isBinaryChallenge || isBinary429Meta) "" else rawContentType
         LinDoDiagnosticLogger.recordMediaObservation(
             statusCode = status,
             elapsedMs = android.os.SystemClock.elapsedRealtime() - mediaStartMs,
             route = "wv_bin"
         )
-        if (status in 200..299) {
+        if (status in 200..299 && !isBinaryChallenge) {
             do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.onSuccess2xx()
-        } else if (status == 429) {
-            do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.onTrue429()
+        } else if (status == 429 || isBinaryChallenge) {
+            do_.linux.lindo.core.network.NetworkPolicyEngine.noteMediaRateLimit(
+                isChallenge = isBinaryChallenge,
+                retryAfterHeader = binaryRetryAfter
+            )
+            if (isBinaryChallenge) {
+                LinuxDoRepository.noteBackgroundChallengeCooldown(isWrite = false)
+                if (status == 429) {
+                    do_.linux.lindo.core.network.NetworkPolicyEngine.noteChallenge429ForLoop(background = true)
+                }
+            }
         }
         // A rejected payload is not a connectivity failure. Do not redownload it on restore.
         if (status == -2) return UserApiKeyAuthManager.BinaryHttpPayload(413, contentType, ByteArray(0))

@@ -34,7 +34,8 @@ pub const CURATED_CF_IPS: &[Ipv4Addr] = &[
     Ipv4Addr::new(104, 18, 11, 118),
 ];
 
-const DEGRADED_STICKY_IP_TTL: Duration = Duration::from_secs(120);
+pub const DEGRADED_STICKY_IP_TTL: Duration = Duration::from_secs(120);
+pub const CHALLENGE_DEGRADED_STICKY_IP_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy)]
 struct DohUpstream {
@@ -300,19 +301,34 @@ impl DohResolver {
     fn snapshot_active_degraded_ips(&self) -> HashMap<Ipv4Addr, Instant> {
         let now = Instant::now();
         let mut guard = self.degraded_ips.lock();
-        guard.retain(|_, marked_at| now.saturating_duration_since(*marked_at) < DEGRADED_STICKY_IP_TTL);
-        if let Some(avoid) = *self.avoid_sticky_ip.lock() {
-            guard.entry(avoid).or_insert(now);
+        guard.retain(|_, expires_at| *expires_at > now);
+        let mut avoid_guard = self.avoid_sticky_ip.lock();
+        if let Some(avoid) = *avoid_guard {
+            if !guard.contains_key(&avoid) {
+                *avoid_guard = None;
+            }
         }
         guard.clone()
     }
 
     pub fn mark_sticky_ip_degraded(&self, ip: Ipv4Addr) {
+        self.mark_sticky_ip_degraded_with_ttl(ip, DEGRADED_STICKY_IP_TTL);
+    }
+
+    pub fn mark_sticky_ip_degraded_with_ttl(&self, ip: Ipv4Addr, ttl: Duration) {
         *self.avoid_sticky_ip.lock() = Some(ip);
         let now = Instant::now();
+        let expires_at = now + ttl;
         let mut guard = self.degraded_ips.lock();
-        guard.retain(|_, marked_at| now.saturating_duration_since(*marked_at) < DEGRADED_STICKY_IP_TTL);
-        guard.insert(ip, now);
+        guard.retain(|_, existing_exp| *existing_exp > now);
+        guard
+            .entry(ip)
+            .and_modify(|existing_exp| {
+                if expires_at > *existing_exp {
+                    *existing_exp = expires_at;
+                }
+            })
+            .or_insert(expires_at);
     }
 
     pub fn clear_degraded_ips(&self) {
@@ -323,9 +339,13 @@ impl DohResolver {
     /// Marks the currently active sticky IP (if any) as degraded so subsequent rotations or DoH
     /// races deprioritize it behind fresh candidates.
     pub fn note_degraded_current_sticky_ip(&self) -> Option<Ipv4Addr> {
+        self.note_degraded_current_sticky_ip_with_ttl(DEGRADED_STICKY_IP_TTL)
+    }
+
+    pub fn note_degraded_current_sticky_ip_with_ttl(&self, ttl: Duration) -> Option<Ipv4Addr> {
         let prev = self.last_sticky_ip.lock().map(|(_, ip)| ip);
         if let Some(ip) = prev {
-            self.mark_sticky_ip_degraded(ip);
+            self.mark_sticky_ip_degraded_with_ttl(ip, ttl);
         }
         prev
     }
@@ -333,13 +353,21 @@ impl DohResolver {
     /// Synchronously advances cached sticky IP onto `new_gen` if a valid bootstrap cache exists,
     /// allowing immediate status inspection right after `nativeRotateStickyIp` / mode switches.
     pub fn try_advance_sticky_ip_for_gen_sync(&self, new_gen: u64) -> Option<Ipv4Addr> {
+        self.try_advance_sticky_ip_for_gen_with_ttl_sync(new_gen, DEGRADED_STICKY_IP_TTL)
+    }
+
+    pub fn try_advance_sticky_ip_for_gen_with_ttl_sync(
+        &self,
+        new_gen: u64,
+        ttl: Duration,
+    ) -> Option<Ipv4Addr> {
         let mut guard = self.ech_cache.lock();
         let cached = guard.as_mut()?;
         if cached.ech_config_list.is_empty() || cached.fetched_at.elapsed() >= cached.ttl {
             return None;
         }
         let prev = cached.sticky_ip;
-        self.mark_sticky_ip_degraded(prev);
+        self.mark_sticky_ip_degraded_with_ttl(prev, ttl);
         let degraded = self.snapshot_active_degraded_ips();
         let next = rotate_cached_sticky_ip(cached, &degraded)?;
         cached.network_gen = new_gen;
@@ -1587,5 +1615,21 @@ mod resolver_tests {
         assert!(!fallback_verified);
         assert_eq!(fallback, vec![tcp_only_addr]);
         tcp_only_task.abort();
+    }
+
+    #[test]
+    fn challenge_penalty_ttl_outlives_transport_ttl_and_is_never_shortened() {
+        let resolver = DohResolver::new().unwrap();
+        let bad_ip = Ipv4Addr::new(104, 18, 10, 118);
+        resolver.mark_sticky_ip_degraded_with_ttl(bad_ip, CHALLENGE_DEGRADED_STICKY_IP_TTL);
+        let long_exp = *resolver.snapshot_active_degraded_ips().get(&bad_ip).unwrap();
+        // A subsequent shorter 120s transport mark must NEVER shorten the 30-minute challenge penalty
+        resolver.mark_sticky_ip_degraded(bad_ip);
+        let after_short_exp = *resolver.snapshot_active_degraded_ips().get(&bad_ip).unwrap();
+        assert!(after_short_exp >= long_exp);
+        assert!(
+            after_short_exp.saturating_duration_since(Instant::now())
+                > Duration::from_secs(25 * 60)
+        );
     }
 }
