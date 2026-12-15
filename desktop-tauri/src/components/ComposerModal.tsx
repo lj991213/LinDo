@@ -4,7 +4,7 @@ import { MentionSuggestions } from "./MentionSuggestions";
 import { ForumComposerTools } from "./ForumComposerTools";
 import { expandForumTemplate } from "../lib/composerTemplates";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { isImeComposingEvent } from "../lib/imeGuard";
+import { isImeComposingEvent, matchesShortcutCode, matchesShortcutKey } from "../lib/imeGuard";
 import { useImeSearchInput } from "../lib/imeSearch";
 import { setModalMotionPaused } from "../lib/scrollActivity";
 import {
@@ -49,6 +49,7 @@ import {
   updateExistingPost,
   updateTopicMetadata,
   uploadMediaToSite,
+  cancelSiteUploadInRust,
 } from "../lib/api";
 import { forumRecoveryAction } from "../lib/verificationStatus";
 import {
@@ -57,8 +58,10 @@ import {
   fileToPreparedUpload,
   formatUploadedMarkdown,
   handleComposerTextareaPaste,
+  hasUnfinishedUploadPlaceholder,
   isImageMimeOrName,
   prepareDroppedPaths,
+  stripUploadPlaceholders,
   type PreparedUploadFile,
 } from "../lib/composerMedia";
 import { optimizePanguSpacing, prepareCookedHtml } from "../lib/cooked";
@@ -1473,9 +1476,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const [showReplyCostConfirm, setShowReplyCostConfirm] = useState(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [showUploadExitConfirm, setShowUploadExitConfirm] = useState(false);
+  const [showActiveUploadAbortConfirm, setShowActiveUploadAbortConfirm] = useState(false);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [originalEditRaw, setOriginalEditRaw] = useState<string>(request.initialRaw ?? "");
   const pendingProceedRef = useRef<(() => void) | null>(null);
+  const uploadCancelEpochRef = useRef(0);
+  const activeUploadIdsRef = useRef<Set<string>>(new Set());
 
   // Submit-time validation state
   const [submitAttempted, setSubmitAttempted] = useState(false);
@@ -1503,10 +1509,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     snippet: string;
     scale: "100%" | "75%" | "50%";
   } | null>(null);
+  const hasUnfinishedPlaceholder = useMemo(() => hasUnfinishedUploadPlaceholder(raw), [raw]);
+  const cleanDraftRaw = useMemo(() => stripUploadPlaceholders(raw), [raw]);
   const draftContent = useMemo(() => ({
     key: draftKey, action: request.action, topicId: request.topicId ?? null, postId: request.postId ?? null,
-    replyToPostNumber: request.replyToPostNumber ?? null, categoryId, title, raw, tags,
-  }), [draftKey, request.action, request.topicId, request.postId, request.replyToPostNumber, categoryId, title, raw, tags]);
+    replyToPostNumber: request.replyToPostNumber ?? null, categoryId, title, raw: cleanDraftRaw, tags,
+  }), [draftKey, request.action, request.topicId, request.postId, request.replyToPostNumber, categoryId, title, cleanDraftRaw, tags]);
   const draftContentRef = useRef(draftContent);
   draftContentRef.current = draftContent;
   const deferredRaw = useDeferredValue(raw);
@@ -1575,8 +1583,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const editedText = useRef(false);
   const clearedBodyCategory = useRef<number | null>(null);
   const isUntouchedTemplate = isNewTopic && Boolean(lastAppliedTemplate) &&
-    raw.trim() === lastAppliedTemplate.trim() && !title.trim() && tags.length === 0;
-  const hasDraftContent = !isUntouchedTemplate && Boolean(raw.trim() || (isNewTopic && title.trim()));
+    cleanDraftRaw.trim() === lastAppliedTemplate.trim() && !title.trim() && tags.length === 0;
+  const hasDraftContent = !isUntouchedTemplate && Boolean(cleanDraftRaw.trim() || (isNewTopic && title.trim()));
   const hasDraftContentRef = useRef(hasDraftContent);
   hasDraftContentRef.current = hasDraftContent;
   const hadDraftContent = useRef(false);
@@ -2417,13 +2425,17 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   ]);
 
   const requestClose = useCallback(
-    (afterProceed?: () => void, confirmedAttachmentLoss = false) => {
-      if (submitting || uploading || closingDraft.current || clearFailure) return;
+    (afterProceed?: () => void, confirmedAttachmentLoss = false, confirmedActiveUploadAbort = false) => {
+      if (submitting || closingDraft.current || clearFailure) return;
       if (!afterProceed && activePicker !== "NONE") {
         setActivePicker("NONE");
         return;
       }
       pendingProceedRef.current = afterProceed ?? null;
+      if (uploading && !confirmedActiveUploadAbort) {
+        setShowActiveUploadAbortConfirm(true);
+        return;
+      }
       if (blockedUploads.length && !confirmedAttachmentLoss) {
         setShowUploadExitConfirm(true);
         return;
@@ -2463,11 +2475,74 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     ]
   );
 
+  const abortActiveUploadsAndClose = useCallback(() => {
+    uploadCancelEpochRef.current += 1;
+    for (const uid of activeUploadIdsRef.current) {
+      void cancelSiteUploadInRust(uid);
+    }
+    activeUploadIdsRef.current.clear();
+    setUploadingCount(0);
+    setActiveUploadKind(null);
+    setUploadProgressLabel("");
+    setShowActiveUploadAbortConfirm(false);
+    const cleaned = stripUploadPlaceholders(rawRef.current);
+    rawRef.current = cleaned;
+    setRaw(cleaned);
+    const nextSnap = { ...draftContentRef.current, raw: cleaned };
+    draftContentRef.current = nextSnap;
+    if (request.action === "EDIT") {
+      const editChanged =
+        cleaned !== originalEditRaw ||
+        (isEditingOp &&
+          (liveMeta.current.title.trim() !== (request.initialTitle ?? "").trim() ||
+            Boolean(request.initialCategoryId && liveMeta.current.categoryId !== request.initialCategoryId) ||
+            liveMeta.current.tags.join(",") !== (request.initialTags ?? []).join(",")));
+      if (editChanged) {
+        void writeLocal({ ...nextSnap, sequence: cloudDraftSeqRef.current, updatedAt: Date.now() })
+          .catch(() => {})
+          .finally(() => {
+            if (mounted.current) finishExit();
+          });
+      } else if (!loadingRawEdit && restoringEdit && editedText.current) {
+        void discardAndClose();
+      } else {
+        finishExit();
+      }
+      return;
+    }
+    const stillHasDraft =
+      !(isNewTopic && Boolean(lastAppliedTemplate) && cleaned.trim() === lastAppliedTemplate.trim() && !liveMeta.current.title.trim() && liveMeta.current.tags.length === 0) &&
+      Boolean(cleaned.trim() || (isNewTopic && liveMeta.current.title.trim()));
+    if (stillHasDraft) {
+      void saveDraftAndCloseSilently();
+    } else if (hadDraftContent.current || editedText.current || localCopies.current.has(draftKey)) {
+      void discardAndClose();
+    } else {
+      finishExit();
+    }
+  }, [
+    request.action,
+    request.initialTitle,
+    request.initialCategoryId,
+    request.initialTags,
+    originalEditRaw,
+    isEditingOp,
+    writeLocal,
+    finishExit,
+    loadingRawEdit,
+    restoringEdit,
+    discardAndClose,
+    isNewTopic,
+    lastAppliedTemplate,
+    saveDraftAndCloseSilently,
+    draftKey,
+  ]);
+
   const requestCloseRef = useRef(requestClose);
   requestCloseRef.current = requestClose;
 
   useEffect(() => {
-    if (isDrawer || showLotteryConfirm || showReplyCostConfirm || showExitConfirm || showDiscardConfirm || showUploadExitConfirm) return;
+    if (isDrawer || showLotteryConfirm || showReplyCostConfirm || showExitConfirm || showDiscardConfirm || showUploadExitConfirm || showActiveUploadAbortConfirm) return;
     const onWinKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
@@ -2481,7 +2556,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     };
     window.addEventListener("keydown", onWinKeyDown);
     return () => window.removeEventListener("keydown", onWinKeyDown);
-  }, [isDrawer, showLotteryConfirm, showReplyCostConfirm, showExitConfirm, showDiscardConfirm, showUploadExitConfirm]);
+  }, [isDrawer, showLotteryConfirm, showReplyCostConfirm, showExitConfirm, showDiscardConfirm, showUploadExitConfirm, showActiveUploadAbortConfirm]);
 
   useEffect(() => {
     if (!exitGuardRef) return;
@@ -2675,11 +2750,13 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     setSubmitError(null);
 
     // 1. Insert instant inline placeholders at the exact cursor position (official Discourse UX)
+    const batchEpoch = uploadCancelEpochRef.current;
     const entries = files.map((file) => {
       uploadSeqRef.current += 1;
       const tag = `uploading-${uploadSeqRef.current}`;
+      const uploadId = `up-${Date.now()}-${uploadSeqRef.current}`;
       const placeholder = buildUploadPlaceholder(file.filename, file.isImage, tag);
-      return { file, placeholder };
+      return { file, placeholder, uploadId };
     });
 
     const el = bodyTextareaRef.current;
@@ -2707,19 +2784,24 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     let completed = 0;
 
     try {
-      for (const { file, placeholder } of entries) {
-        if (!mounted.current) return;
+      for (const { file, placeholder, uploadId } of entries) {
+        if (!mounted.current || uploadCancelEpochRef.current !== batchEpoch) return;
         completed += 1;
         setUploadProgressLabel(
           total > 1 ? `正在上传 (${completed}/${total})...` : "正在上传..."
         );
+        activeUploadIdsRef.current.add(uploadId);
         try {
           const uploaded = await uploadMediaToSite(
             file.filename,
             file.mime || "application/octet-stream",
-            file.dataBase64
+            file.dataBase64,
+            undefined,
+            undefined,
+            uploadId
           );
-          if (!mounted.current) return;
+          activeUploadIdsRef.current.delete(uploadId);
+          if (!mounted.current || uploadCancelEpochRef.current !== batchEpoch) return;
           const snippet = formatUploadedMarkdown(uploaded, file.isImage);
           const safeName = uploaded.originalFilename.replace(/[[\]|]/g, "_");
           const resolvedCdnUrl = resolveForumAssetUrl(uploaded.url);
@@ -2754,7 +2836,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
             });
           }
         } catch (err: any) {
-          if (!mounted.current) return;
+          activeUploadIdsRef.current.delete(uploadId);
+          if (!mounted.current || uploadCancelEpochRef.current !== batchEpoch) return;
           const paused = err instanceof SiteError && err.retryReadAfterVerification;
           const pending = paused ? entries.slice(completed - 1) : [{ file, placeholder }];
           setRaw(prev => {
@@ -2776,20 +2859,24 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         }
       }
     } finally {
-      if (mounted.current) setUploadProgressLabel("");
+      if (mounted.current && uploadCancelEpochRef.current === batchEpoch) setUploadProgressLabel("");
     }
   }, []);
 
   const uploadPreparedFiles = useCallback(
     (files: PreparedUploadFile[], kind?: "image" | "attachment") => {
       if (!files.length) return;
+      const batchEpoch = uploadCancelEpochRef.current;
       const resolvedKind = kind ?? (files.every((f) => f.isImage) ? "image" : "attachment");
       setActiveUploadKind(resolvedKind);
       setUploadingCount(count => count + 1);
-      const batch = uploadQueue.current.then(() => uploadBatch(files)).catch(() => {
-        if (mounted.current) setSubmitError("上传失败，请重试");
+      const batch = uploadQueue.current.then(() => {
+        if (uploadCancelEpochRef.current !== batchEpoch) return;
+        return uploadBatch(files);
+      }).catch(() => {
+        if (mounted.current && uploadCancelEpochRef.current === batchEpoch) setSubmitError("上传失败，请重试");
       }).finally(() => {
-        if (mounted.current) {
+        if (mounted.current && uploadCancelEpochRef.current === batchEpoch) {
           setUploadingCount(count => {
             const next = Math.max(0, count - 1);
             if (next === 0) setActiveUploadKind(null);
@@ -3258,7 +3345,11 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     request.action === "REPLY" && (effectiveReplyCost > 0 || effectiveIsLotteryTopic);
 
   const handleAttemptSubmit = async () => {
-    if (cloudDraftConflict || submitting || uploading || blockedUploads.length > 0 || rawReadFailed || loadingRawEdit) return;
+    if (uploading || hasUnfinishedPlaceholder) {
+      setSubmitError("附件仍在上传，请等待完成或取消上传后再发送");
+      return;
+    }
+    if (cloudDraftConflict || submitting || blockedUploads.length > 0 || rawReadFailed || loadingRawEdit) return;
     if (validateTags && tagsLoading) {
       tagsLoadingHintShownRef.current = true;
       setSubmitError("正在核验当前版块标签规则，请稍候再点发布");
@@ -3386,6 +3477,20 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
   const handleAttemptSubmitRef = useRef(handleAttemptSubmit);
   handleAttemptSubmitRef.current = handleAttemptSubmit;
+  useEffect(() => {
+    if (showLotteryConfirm || showReplyCostConfirm || showExitConfirm || showDiscardConfirm || showUploadExitConfirm) return;
+    const onSubmitKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingEvent(e)) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === "Enter") {
+        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void handleAttemptSubmitRef.current();
+      }
+    };
+    window.addEventListener("keydown", onSubmitKeyDown);
+    return () => window.removeEventListener("keydown", onSubmitKeyDown);
+  }, [showLotteryConfirm, showReplyCostConfirm, showExitConfirm, showDiscardConfirm, showUploadExitConfirm]);
   const handleCloseClick = useCallback(() => {
     requestCloseRef.current();
   }, []);
@@ -3459,12 +3564,14 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const showDiscardButton =
     request.action !== "EDIT" &&
     (hasDraftContent || localCopies.current.has(draftKey) || knownCloudSequence.current !== null || Boolean(cloudDraftConflict));
-  const publishDisabled = Boolean(cloudDraftConflict) || submitting || uploading || blockedUploads.length > 0 || rawReadFailed || loadingRawEdit;
+  const publishDisabled = Boolean(cloudDraftConflict) || submitting || uploading || hasUnfinishedPlaceholder || blockedUploads.length > 0 || rawReadFailed || loadingRawEdit;
   const publishTitle = submitting
     ? "提交中"
-    : validateTags && tagsLoading
-      ? "正在核验版块标签规则，请稍候"
-      : actionLabel;
+    : uploading || hasUnfinishedPlaceholder
+      ? "附件仍在上传，请等待完成或取消上传后再发送"
+      : validateTags && tagsLoading
+        ? "正在核验版块标签规则，请稍候"
+        : actionLabel;
   const publishAriaBusy = submitting || (validateTags && tagsLoading);
   const showDrawerAvatar = Boolean(
     isDrawer && effectiveReplyUsername && (request.action === "REPLY" || (request.action === "EDIT" && !isEditingOp))
@@ -5399,32 +5506,37 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                     return;
                   }
                   if (mod && !e.altKey) {
-                    const keyLower = e.key.toLowerCase();
-                    if (e.shiftKey && keyLower === "i") {
+                    if (e.shiftKey && matchesShortcutKey(e, "i", "KeyI")) {
                       e.preventDefault();
                       e.stopPropagation();
                       if (currentUser?.canUseTemplates !== false) setActivePicker("FORUM_TEMPLATE");
                       return;
                     }
-                    if (e.shiftKey && (e.code === "Period" || keyLower === "." || keyLower === ">")) {
+                    if (e.shiftKey && matchesShortcutCode(e, [".", ">", "。", "》"], ["Period"])) {
                       e.preventDefault();
                       e.stopPropagation();
                       setActivePicker("FORUM_DATE");
                       return;
                     }
-                    if (keyLower === "b") {
+                    if (e.shiftKey && matchesShortcutKey(e, "c", "KeyC")) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      insertAroundSelection("\n```\n", "\n```\n");
+                      return;
+                    }
+                    if (!e.shiftKey && matchesShortcutKey(e, "b", "KeyB")) {
                       e.preventDefault();
                       e.stopPropagation();
                       insertAroundSelection("**", "**");
                       return;
                     }
-                    if (keyLower === "i") {
+                    if (!e.shiftKey && matchesShortcutKey(e, "i", "KeyI")) {
                       e.preventDefault();
                       e.stopPropagation();
                       insertAroundSelection("*", "*");
                       return;
                     }
-                    if (keyLower === "k") {
+                    if (!e.shiftKey && matchesShortcutKey(e, "k", "KeyK")) {
                       e.preventDefault();
                       e.stopPropagation();
                       const el = bodyTextareaRef.current;
@@ -5439,7 +5551,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                       setActivePicker("LINK");
                       return;
                     }
-                    if (keyLower === "e") {
+                    if (!e.shiftKey && matchesShortcutKey(e, "e", "KeyE")) {
                       e.preventDefault();
                       e.stopPropagation();
                       const el = bodyTextareaRef.current;
@@ -5452,12 +5564,6 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                       } else {
                         insertAroundSelection("`", "`");
                       }
-                      return;
-                    }
-                    if (e.shiftKey && keyLower === "c") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      insertAroundSelection("\n```\n", "\n```\n");
                       return;
                     }
                   }
@@ -5656,6 +5762,21 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         />
       )}
 
+      {showActiveUploadAbortConfirm && (
+        <ConfirmDialog
+          title="中止正在上传的附件？"
+          detail="图片/附件正在上传，返回将中止本次上传（已输入的文字草稿会保留）。"
+          confirmLabel="中止上传并返回"
+          cancelLabel="继续等待"
+          destructive
+          onCancel={() => {
+            pendingProceedRef.current = null;
+            setShowActiveUploadAbortConfirm(false);
+          }}
+          onConfirm={abortActiveUploadsAndClose}
+        />
+      )}
+
       {showUploadExitConfirm && (
         <ConfirmDialog
           title="还有附件未上传"
@@ -5741,7 +5862,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     <div
       className="fixed inset-0 z-40 flex items-end justify-center bg-black/52"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting && !uploading) {
+        if (e.target === e.currentTarget && !submitting) {
           requestClose();
         }
       }}

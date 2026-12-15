@@ -48,6 +48,11 @@ export interface UserPreferences {
   expandFloorRepliesByDefault?: boolean;
   showExactPostTime?: boolean;
   compactAdjacentReplyQuote?: boolean;
+  flatPostStreamLayout?: boolean;
+  quickSilentBookmark?: boolean;
+  showPostSignatures?: boolean;
+  playAnimatedSignatures?: boolean;
+  mouseSideButtonToggleFeed?: boolean;
   floatingRefreshButton?: boolean;
   floatingRefreshEdge?: FloatingRefreshEdge;
   floatingRefreshYRatio?: number;
@@ -455,6 +460,7 @@ export interface PostItemModel {
   isDeletedTombstone?: boolean;
   acceptedAnswer: boolean;
   canAcceptAnswer: boolean;
+  userSignature?: string | null;
 }
 
 export interface TopicDetailModel {
@@ -469,6 +475,11 @@ export interface TopicDetailModel {
   postsCount: number;
   likeCount: number;
   bookmarked: boolean;
+  bookmarkId?: number | null;
+  bookmarkName?: string | null;
+  bookmarkReminderAt?: string | null;
+  bookmarkableId?: number | null;
+  bookmarkableType?: "Post" | "Topic" | null;
   closed: boolean;
   archived: boolean;
   notificationLevel: number;
@@ -642,6 +653,7 @@ export interface PublicUserProfile {
   badgeCount: number;
   badges: GrantedBadge[];
   canFollow: boolean;
+  canChatUser?: boolean;
   isFollowedHint?: boolean;
 }
 

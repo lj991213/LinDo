@@ -62,8 +62,8 @@ data class DiagnosticLogEntry(
  * 3. 本地双文件滚动持久化（上限约 1.5 MB），支持跨重启保留上次崩溃现场，并支持一键导出 `.log` 或在清理缓存时一并清空。
  */
 object LinDoDiagnosticLogger {
-    const val DEFAULT_APP_VERSION_NAME: String = "1.1.64-beta.1"
-    const val DEFAULT_APP_BUILD: Int = 191
+    const val DEFAULT_APP_VERSION_NAME: String = "1.1.64-beta.2"
+    const val DEFAULT_APP_BUILD: Int = 192
 
     @Volatile
     var APP_VERSION_NAME: String = DEFAULT_APP_VERSION_NAME
@@ -91,7 +91,10 @@ object LinDoDiagnosticLogger {
     const val MESSAGE_BUS_404_FOLD_WINDOW_MS = 60_000L
     const val SLOW_HTTP_WARN_MS = 4_000L
     private const val MAX_TRAFFIC_SAMPLES = 120
+    private const val MAX_MEDIA_SAMPLES = 160
     private const val MAX_BREADCRUMBS = 40
+    private val safeTelemetryQueryKeys = setOf("page", "period", "filter", "order")
+    private val safeTelemetryQueryValueRegex = Regex("^[a-zA-Z0-9_-]{1,24}$")
     private const val LOG_RECORD_HEADER_PREFIX = "=== LINDO_LOG_V2 |"
     private const val SECRET_TAG_DOMAIN_PREFIX = "lindo-diag:"
 
@@ -117,6 +120,13 @@ object LinDoDiagnosticLogger {
         val dispatch: DispatchTiming?
     )
 
+    private data class MediaTrafficSample(
+        val timestampMs: Long,
+        val statusCode: Int,
+        val elapsedMs: Long,
+        val route: String
+    )
+
     private data class BreadcrumbEntry(
         val timestampMs: Long,
         val timestampIso: String,
@@ -134,6 +144,7 @@ object LinDoDiagnosticLogger {
     private val crashHandlerInstalled = AtomicBoolean(false)
     private val entries = ArrayDeque<DiagnosticLogEntry>(MAX_MEMORY_ENTRIES)
     private val trafficRing = ArrayDeque<HttpTrafficSample>(MAX_TRAFFIC_SAMPLES)
+    private val mediaRing = ArrayDeque<MediaTrafficSample>(MAX_MEDIA_SAMPLES)
     private val breadcrumbs = ArrayDeque<BreadcrumbEntry>(MAX_BREADCRUMBS)
     private val messageBus404FoldMap = LinkedHashMap<String, MessageBusFoldBucket>()
 
@@ -208,6 +219,9 @@ object LinDoDiagnosticLogger {
         val host = sourceHost.trim().lowercase()
         val msg = message.trim()
         if (msg.isEmpty()) return true
+        // Cloudflare / Discourse CSP report-only console warnings are non-blocking telemetry noise
+        // that previously spammed 12 identical entries on every forum verification pass.
+        if (msg.startsWith("[Report Only]", ignoreCase = true)) return true
         val isCfOrInline = host == "challenges.cloudflare.com" ||
             host.endsWith(".cloudflare.com") ||
             host == "inline"
@@ -424,8 +438,22 @@ object LinDoDiagnosticLogger {
             else -> path
         }
         path = path.replace(numericSegmentRegex, "/:id")
+        val safeQuery = parsed?.rawQuery
+            ?.takeIf { it.isNotBlank() }
+            ?.split('&')
+            ?.mapNotNull { pair ->
+                val eq = pair.indexOf('=')
+                if (eq <= 0) return@mapNotNull null
+                val k = pair.substring(0, eq).trim().lowercase()
+                val v = pair.substring(eq + 1).trim()
+                if (k in safeTelemetryQueryKeys && safeTelemetryQueryValueRegex.matches(v)) "$k=$v" else null
+            }
+            ?.take(3)
+            ?.takeIf { it.isNotEmpty() }
+            ?.joinToString("&", prefix = "?")
+            .orEmpty()
         val prefix = if (host.isNotEmpty() && host != "linux.do" && host != "www.linux.do") "$host" else ""
-        return (prefix + path).take(96)
+        return (prefix + path + safeQuery).take(96)
     }
 
     /**
@@ -491,6 +519,42 @@ object LinDoDiagnosticLogger {
                 message = "$cleanMethod $normPath -> HTTP $statusCode (${clampedMs}ms, $cleanTransport, bg=$background)"
             )
         }
+    }
+
+    fun recordMediaObservation(
+        statusCode: Int,
+        elapsedMs: Long,
+        route: String
+    ) {
+        val now = clockMsProvider()
+        val cleanRoute = route.replace('|', '/').trim().ifBlank { "media" }.take(24)
+        synchronized(lock) {
+            while (mediaRing.size >= MAX_MEDIA_SAMPLES) {
+                mediaRing.removeFirst()
+            }
+            mediaRing.addLast(
+                MediaTrafficSample(
+                    timestampMs = now,
+                    statusCode = statusCode,
+                    elapsedMs = elapsedMs.coerceAtLeast(0L),
+                    route = cleanRoute
+                )
+            )
+        }
+    }
+
+    private fun summarizeRecentMediaLocked(nowMs: Long, windowMs: Long = 60_000L): String? {
+        val recent = mediaRing.filter { nowMs - it.timestampMs in 0..windowMs }
+        if (recent.isEmpty()) return null
+        val ok2xx = recent.count { it.statusCode in 200..299 }
+        val r429 = recent.count { it.statusCode == 429 }
+        val r403 = recent.count { it.statusCode == 403 }
+        val err = recent.count { it.statusCode <= 0 || it.statusCode >= 500 }
+        val avgMs = recent.map { it.elapsedMs }.average().toLong()
+        val routes = recent.groupingBy { it.route }.eachCount()
+            .entries.sortedByDescending { it.value }.take(3)
+            .joinToString(",") { "${it.key}x${it.value}" }
+        return "total=${recent.size} (2xx=$ok2xx, 429=$r429, 403=$r403, err=$err, avg=${avgMs}ms) routes=[$routes]"
     }
 
     private fun appendTrafficSampleLocked(sample: HttpTrafficSample) {
@@ -1139,6 +1203,7 @@ object LinDoDiagnosticLogger {
         synchronized(lock) {
             entries.clear()
             trafficRing.clear()
+            mediaRing.clear()
             breadcrumbs.clear()
             messageBus404FoldMap.clear()
             val clearGen = clearGeneration.incrementAndGet()
@@ -1168,6 +1233,7 @@ object LinDoDiagnosticLogger {
         synchronized(lock) {
             entries.clear()
             trafficRing.clear()
+            mediaRing.clear()
             breadcrumbs.clear()
             messageBus404FoldMap.clear()
             logDir = null
@@ -1198,7 +1264,9 @@ object LinDoDiagnosticLogger {
 
     fun buildExportReport(range: DiagnosticTimeRange = DiagnosticTimeRange.ALL): String {
         val nowMs = clockMsProvider()
+        var recentMediaLine: String? = null
         val (snap, recentTrafficLine, breadcrumbSnap) = synchronized(lock) {
+            recentMediaLine = summarizeRecentMediaLocked(nowMs)
             Triple(
                 entries.filter { range.includes(it.timestampMs, nowMs) },
                 summarizeRecentTrafficLocked(nowMs),
@@ -1244,9 +1312,16 @@ object LinDoDiagnosticLogger {
                     "cfTag=$cfTag, challengedCfTag=$challengedCfTag, csrfCached=$csrfCached, " +
                     "tempCfBackup=$tempCfBackup, api_key=$hasApiKey"
             )
+            val cf429Cls = do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier
             appendLine(
-                "Guard State  : rateLimited=${LinuxDoRepository.isRateLimitedNow()}, " +
-                    "cfCooldown=${LinuxDoRepository.isChallengeCooldownActive()}"
+                "Guard State  : rateLimited=${LinuxDoRepository.isRateLimitedNow()}" +
+                    "(remain=${LinuxDoRepository.getTransientRateLimitRemainingMs(nowMs)}ms, " +
+                    "serverWait=${LinuxDoRepository.getServerWaitRemainingMs(nowMs)}ms), " +
+                    "cfCooldown=${LinuxDoRepository.isChallengeCooldownActive()}, " +
+                    "bgChlRemain=${LinuxDoRepository.getBackgroundChallengeRemainingMs(nowMs)}ms, " +
+                    "cf429Backoff=${cf429Cls.backoffRemainingMs(nowMs)}ms, " +
+                    "cf429Hits=${cf429Cls.currentConsecutiveHits()}/${cf429Cls.totalHitsSinceReset()}, " +
+                    "verifyAttention=${do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded}"
             )
             val meta = runCatching { do_.linux.lindo.core.network.NetworkPolicyEngine.liveRuntimeMetaProvider?.invoke() }.getOrNull()
             val healthSnap = runCatching {
@@ -1277,6 +1352,9 @@ object LinDoDiagnosticLogger {
             }
             if (!recentTrafficLine.isNullOrBlank()) {
                 appendLine("Traffic(60s) : $recentTrafficLine")
+            }
+            if (!recentMediaLine.isNullOrBlank()) {
+                appendLine("Media(60s)   : $recentMediaLine")
             }
             appendLine("Log Entries  : ${snap.size} scope=ALL (All tokens, cookies, emails & search queries redacted)")
             appendLine("============================================================")

@@ -170,8 +170,11 @@ __attribute__((visibility("default"))) void lindo_macos_protect_main_webview(voi
         NSWindow *window = main.window;
         NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand |
             NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString ?: @"";
+        BOOL isCloseTabW = [key isEqualToString:@"w"] ||
+            (event.keyCode == 13 && key.length == 1 && [key characterAtIndex:0] > 127);
         if (!window || !window.isKeyWindow || event.window != window || mods != NSEventModifierFlagCommand ||
-            ![event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"]) return event;
+            !isCloseTabW) return event;
         if (!event.isARepeat) {
             [main evaluateJavaScript:@"window.dispatchEvent(new Event('lindo:close-tab',{cancelable:true}))"
                    completionHandler:^(id unhandled, NSError *error) {
@@ -180,6 +183,20 @@ __attribute__((visibility("default"))) void lindo_macos_protect_main_webview(voi
             }];
         }
         return nil;
+    }];
+
+    // Forward physical mouse Back side button (`otherMouseUp`, buttonNumber == 3)
+    // to the main frontend so users who enabled `mouseSideButtonToggleFeed` get
+    // reliable feed-pane collapse/expand even when WKWebView swallows DOM mouseup.
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskOtherMouseUp handler:^NSEvent *(NSEvent *event) {
+        WKWebView *main = weakView;
+        NSWindow *window = main.window;
+        if (!window || !window.isKeyWindow || event.window != window || event.buttonNumber != 3) {
+            return event;
+        }
+        [main evaluateJavaScript:@"window.dispatchEvent(new Event('lindo:mouse-side-back',{cancelable:true}))"
+               completionHandler:nil];
+        return event;
     }];
 }
 

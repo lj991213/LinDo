@@ -1019,12 +1019,18 @@ export async function readDroppedFilesInRust(paths: string[]): Promise<Clipboard
   }
 }
 
+export async function cancelSiteUploadInRust(uploadId: string): Promise<void> {
+  if (!uploadId) return;
+  await invoke("cancel_site_upload", { uploadId }).catch(() => {});
+}
+
 export async function uploadMediaToSite(
   filename: string,
   mime: string,
   dataBase64: string,
   expectedSession?: ExpectedSession,
-  uploadType?: string
+  uploadType?: string,
+  uploadId?: string
 ): Promise<{ uploadId?: number; shortUrl: string; url: string; width: number; height: number; originalFilename: string }> {
   const t0 = performance.now();
   const approxBytes = Math.floor((dataBase64.length * 3) / 4);
@@ -1034,6 +1040,7 @@ export async function uploadMediaToSite(
     dataBase64,
     ...(expectedSession && { expectedSession }),
     ...(uploadType && { uploadType }),
+    ...(uploadId && { uploadId }),
   }).catch(err => {
     if (err === FORUM_CONNECTION_PENDING) throw new SiteError(FORUM_CONNECTION_PENDING);
     throw typeof err === "string" ? new SiteError(err) : err;
@@ -2412,6 +2419,7 @@ export function parsePostModel(
     isDeletedTombstone,
     acceptedAnswer: Boolean(p.accepted_answer),
     canAcceptAnswer: Boolean(p.can_accept_answer),
+    userSignature: typeof p.user_signature === "string" && p.user_signature.trim() ? p.user_signature.trim() : null,
   };
 }
 
@@ -2877,8 +2885,49 @@ export async function fetchTopicDetail(
   const posts = rawPosts.map((p) =>
     parsePostModel(p, topicId, authorBadgesMap, lastReadPostNum)
   );
+  const rawTopicBookmarks: any[] = Array.isArray(data?.bookmarks) ? data.bookmarks : [];
+  let topicLevelBm: {
+    id: number;
+    name: string | null;
+    reminderAt: string | null;
+    bookmarkableId: number;
+    bookmarkableType: "Post" | "Topic";
+  } | null = null;
+  for (const bm of rawTopicBookmarks) {
+    const bmId = Number(bm?.id || 0);
+    const bmTargetId = Number(bm?.bookmarkable_id || 0);
+    const bmType = String(bm?.bookmarkable_type || "");
+    if (!(bmId > 0) || !(bmTargetId > 0)) continue;
+    const bmName = bm?.name ? String(bm.name).trim() || null : null;
+    const bmReminder = bm?.reminder_at ? String(bm.reminder_at).trim() || null : null;
+    if (bmType === "Post") {
+      const targetPost = posts.find((pt) => pt.id === bmTargetId);
+      if (targetPost) {
+        targetPost.bookmarked = true;
+        targetPost.bookmarkId = targetPost.bookmarkId || bmId;
+        targetPost.bookmarkName = targetPost.bookmarkName ?? bmName;
+        targetPost.bookmarkReminderAt = targetPost.bookmarkReminderAt ?? bmReminder;
+        if (targetPost.postNumber === 1 && !topicLevelBm) {
+          topicLevelBm = { id: bmId, name: bmName, reminderAt: bmReminder, bookmarkableId: bmTargetId, bookmarkableType: "Post" };
+        }
+      } else if (streamIds[0] === bmTargetId && !topicLevelBm) {
+        topicLevelBm = { id: bmId, name: bmName, reminderAt: bmReminder, bookmarkableId: bmTargetId, bookmarkableType: "Post" };
+      }
+    } else if (bmType === "Topic" && bmTargetId === Number(data.id || topicId)) {
+      topicLevelBm = { id: bmId, name: bmName, reminderAt: bmReminder, bookmarkableId: bmTargetId, bookmarkableType: "Topic" };
+    }
+  }
   const createdByObj = data?.details?.created_by;
   const opFloorPost = posts.find((p) => p.postNumber === 1);
+  if (!topicLevelBm && opFloorPost?.bookmarked && opFloorPost.bookmarkId) {
+    topicLevelBm = {
+      id: opFloorPost.bookmarkId,
+      name: opFloorPost.bookmarkName ?? null,
+      reminderAt: opFloorPost.bookmarkReminderAt ?? null,
+      bookmarkableId: opFloorPost.id,
+      bookmarkableType: "Post",
+    };
+  }
   const opUsername = String(createdByObj?.username || opFloorPost?.username || posts[0]?.username || "");
   const opDisplayName = String(
     createdByObj?.name || opFloorPost?.displayName || opUsername || ""
@@ -2937,7 +2986,12 @@ export async function fetchTopicDetail(
     views: Number(data.views || 0),
     postsCount: Number(data.posts_count || posts.length || 1),
     likeCount: Number(data.like_count || 0),
-    bookmarked: Boolean(data.bookmarked),
+    bookmarked: Boolean(data.bookmarked || topicLevelBm),
+    bookmarkId: topicLevelBm?.id ?? null,
+    bookmarkName: topicLevelBm?.name ?? null,
+    bookmarkReminderAt: topicLevelBm?.reminderAt ?? null,
+    bookmarkableId: topicLevelBm?.bookmarkableId ?? (opFloorPost?.id || streamIds[0] || null),
+    bookmarkableType: topicLevelBm?.bookmarkableType ?? ((opFloorPost?.id || streamIds[0]) ? "Post" : "Topic"),
     closed: Boolean(data.closed),
     archived: Boolean(data.archived),
     notificationLevel: Number(data?.details?.notification_level ?? 1),
@@ -3461,23 +3515,50 @@ export async function deleteBookmarkById(bookmarkId: number): Promise<void> {
   await mutateJsonOrThrow(`https://linux.do/bookmarks/${bookmarkId}.json`, "DELETE");
 }
 
+export async function removeTopicBookmarks(topicId: number): Promise<void> {
+  await mutateJsonOrThrow(`https://linux.do/t/${topicId}/remove_bookmarks.json`, "PUT");
+}
+
+export async function openOrCreateDirectMessageChannel(
+  targetUsername: string
+): Promise<{ id: number; rawChannel: any }> {
+  const clean = targetUsername.trim().replace(/^[@＠]+/, "").trim();
+  if (!clean) throw new SiteError("目标用户名无效");
+  const data = await mutateJsonOrThrow(
+    "https://linux.do/chat/api/direct-message-channels",
+    "POST",
+    { "target_usernames[]": clean }
+  );
+  const ch = data?.channel;
+  const id = Number(ch?.id || 0);
+  if (!(id > 0)) {
+    throw new SiteError("无法向该用户发起聊天");
+  }
+  return { id, rawChannel: ch };
+}
+
 export async function saveBookmarkWithDetails(params: {
   postId: number;
+  bookmarkableType?: "Post" | "Topic";
   existingBookmarkId?: number | null;
   name?: string;
   reminderAt?: string | null;
   autoDeletePreference?: number;
 }): Promise<{ id: number; name?: string | null; reminderAt?: string | null }> {
+  const isUpdate = Boolean(params.existingBookmarkId && params.existingBookmarkId > 0);
+  const cleanName = (params.name || "").trim();
   const form: Record<string, string> = {
     bookmarkable_id: String(params.postId),
-    bookmarkable_type: "Post",
-    name: (params.name || "").trim(),
+    bookmarkable_type: params.bookmarkableType === "Topic" ? "Topic" : "Post",
+    name: cleanName,
     auto_delete_preference: String(params.autoDeletePreference ?? 3),
   };
   if (params.reminderAt) {
     form.reminder_at = params.reminderAt;
+  } else if (isUpdate) {
+    form.reminder_at = "";
   }
-  if (params.existingBookmarkId) {
+  if (isUpdate && params.existingBookmarkId) {
     const res = await mutateJsonOrThrow(
       `https://linux.do/bookmarks/${params.existingBookmarkId}.json`,
       "PUT",
@@ -3485,14 +3566,14 @@ export async function saveBookmarkWithDetails(params: {
     );
     return {
       id: Number(res?.id || params.existingBookmarkId),
-      name: (params.name || "").trim() || null,
+      name: cleanName || null,
       reminderAt: params.reminderAt || null,
     };
   }
   const data = await mutateJsonOrThrow("https://linux.do/bookmarks.json", "POST", form);
   return {
     id: createdBookmarkId(data),
-    name: (params.name || "").trim() || null,
+    name: cleanName || null,
     reminderAt: params.reminderAt || null,
   };
 }
@@ -5290,6 +5371,7 @@ export async function fetchPublicUserProfile(username: string): Promise<PublicUs
     badgeCount: Math.max(Number(u.badge_count ?? 0), mergedBadges.length),
     badges: mergedBadges,
     canFollow: u.can_follow !== false,
+    canChatUser: u.can_chat_user !== false,
     isFollowedHint:
       typeof u.is_followed === "boolean"
         ? u.is_followed

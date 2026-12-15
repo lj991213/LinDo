@@ -1,0 +1,457 @@
+package do_.linux.lindo.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
+import do_.linux.lindo.core.model.PostItemModel
+import do_.linux.lindo.ui.components.LocalLinDoListScrolling
+import java.util.concurrent.atomic.AtomicLong
+
+internal enum class SignatureRenderKind {
+    EMPTY,
+    STATIC_OR_RASTER,
+    ANIMATED_SVG
+}
+
+internal data class NormalizedPostSignature(
+    val sanitizedHtml: String,
+    val plainTextFallback: String,
+    val singleImageUrl: String?,
+    val primaryLinkUrl: String?,
+    val kind: SignatureRenderKind
+)
+
+private val BARE_URL_SIGNATURE_REGEX = Regex(
+    """^(https?://\S+|//\S+|/uploads/\S+)$""",
+    RegexOption.IGNORE_CASE
+)
+private val MD_IMAGE_SIGNATURE_REGEX = Regex(
+    """^!\[[^\]]*]\((https?://[^\s)]+|//[^\s)]+|/uploads/[^\s)]+)\)$""",
+    RegexOption.IGNORE_CASE
+)
+private val FORBIDDEN_TAG_BLOCK_REGEX = Regex(
+    """<(script|iframe|object|embed|foreignObject|audio|video|form|meta|base|applet)\b[^>]*>[\s\S]*?</\1\s*>""",
+    RegexOption.IGNORE_CASE
+)
+private val FORBIDDEN_TAG_SELF_REGEX = Regex(
+    """<(script|iframe|object|embed|foreignObject|audio|video|form|meta|base|applet|input|button|textarea)\b[^>]*/?>""",
+    RegexOption.IGNORE_CASE
+)
+private val INLINE_EVENT_ATTR_REGEX = Regex(
+    """\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+    RegexOption.IGNORE_CASE
+)
+private val UNSAFE_HREF_SRC_REGEX = Regex(
+    """\b(href|src|xlink:href)\s*=\s*(?:"\s*(?:javascript:|vbscript:|data:text/html)[^"]*"|'\s*(?:javascript:|vbscript:|data:text/html)[^']*')""",
+    RegexOption.IGNORE_CASE
+)
+private val IMG_SRC_REGEX = Regex(
+    """<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>""",
+    RegexOption.IGNORE_CASE
+)
+private val ANCHOR_HREF_REGEX = Regex(
+    """<a\b[^>]*?\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>""",
+    RegexOption.IGNORE_CASE
+)
+private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
+private val INLINE_SVG_ANIM_REGEX = Regex(
+    """<animate\b|<animateTransform\b|<animateMotion\b|<set\b|@keyframes\b|animation\s*:""",
+    RegexOption.IGNORE_CASE
+)
+private val KNOWN_DYNAMIC_SVG_HOST_HINTS = listOf(
+    "readme-typing-svg",
+    "github-readme-stats",
+    "shields.io",
+    "komarev.com",
+    "wakatime.com/badge",
+    "capsule-render",
+    "skillicons.dev",
+    "streak-stats",
+    "activity-graph"
+)
+
+internal fun resolveSignatureAssetUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    return when {
+        trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true) -> trimmed
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("/") -> "https://linux.do$trimmed"
+        else -> trimmed
+    }
+}
+
+private fun escapeHtmlAttr(value: String): String = buildString(value.length + 8) {
+    for (ch in value) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            else -> append(ch)
+        }
+    }
+}
+
+internal fun isLikelySvgSignatureUrl(url: String): Boolean {
+    val clean = url.trim().lowercase()
+    if (clean.isEmpty()) return false
+    val pathPart = clean.substringBefore('#').substringBefore('?')
+    if (pathPart.endsWith(".svg")) return true
+    if ("format=svg" in clean || ".svg?" in clean || "/svg" in pathPart) return true
+    return KNOWN_DYNAMIC_SVG_HOST_HINTS.any { hint -> hint in clean }
+}
+
+internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPostSignature {
+    val trimmed = rawSignature?.trim().orEmpty()
+    if (trimmed.isEmpty()) {
+        return NormalizedPostSignature("", "", null, null, SignatureRenderKind.EMPTY)
+    }
+
+    val expandedHtml = when {
+        '<' !in trimmed && BARE_URL_SIGNATURE_REGEX.matches(trimmed) -> {
+            val resolved = resolveSignatureAssetUrl(trimmed)
+            """<img class="signature-img" src="${escapeHtmlAttr(resolved)}" alt="signature" />"""
+        }
+        MD_IMAGE_SIGNATURE_REGEX.matches(trimmed) -> {
+            val url = MD_IMAGE_SIGNATURE_REGEX.find(trimmed)?.groupValues?.getOrNull(1).orEmpty()
+            val resolved = resolveSignatureAssetUrl(url)
+            """<img class="signature-img" src="${escapeHtmlAttr(resolved)}" alt="signature" />"""
+        }
+        else -> trimmed
+    }
+
+    var sanitized = FORBIDDEN_TAG_BLOCK_REGEX.replace(expandedHtml, "")
+    sanitized = FORBIDDEN_TAG_SELF_REGEX.replace(sanitized, "")
+    sanitized = INLINE_EVENT_ATTR_REGEX.replace(sanitized, "")
+    sanitized = UNSAFE_HREF_SRC_REGEX.replace(sanitized, "")
+    sanitized = sanitized.replace(Regex("""\bsrc\s*=\s*"/uploads/""", RegexOption.IGNORE_CASE), """src="https://linux.do/uploads/""")
+        .replace(Regex("""\bsrc\s*=\s*'/uploads/""", RegexOption.IGNORE_CASE), """src='https://linux.do/uploads/""")
+        .trim()
+
+    if (sanitized.isEmpty()) {
+        return NormalizedPostSignature("", "", null, null, SignatureRenderKind.EMPTY)
+    }
+
+    val imgUrls = IMG_SRC_REGEX.findAll(sanitized)
+        .map { (it.groupValues[1].ifEmpty { it.groupValues[2] }).trim() }
+        .filter { it.isNotEmpty() }
+        .map(::resolveSignatureAssetUrl)
+        .toList()
+
+    val firstLink = ANCHOR_HREF_REGEX.find(sanitized)
+        ?.let { (it.groupValues[1].ifEmpty { it.groupValues[2] }).trim() }
+        ?.takeIf { it.isNotEmpty() }
+        ?.let(::resolveSignatureAssetUrl)
+
+    val plainText = HTML_TAG_STRIP_REGEX.replace(sanitized, " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+
+    val hasInlineSvg = sanitized.contains("<svg", ignoreCase = true)
+    val hasAnimatedInlineSvg = hasInlineSvg && INLINE_SVG_ANIM_REGEX.containsMatchIn(sanitized)
+    val hasSvgImageUrl = imgUrls.any(::isLikelySvgSignatureUrl)
+
+    if (!hasInlineSvg && imgUrls.isEmpty() && plainText.isEmpty()) {
+        return NormalizedPostSignature("", "", null, null, SignatureRenderKind.EMPTY)
+    }
+
+    val singleImage = if (!hasInlineSvg && imgUrls.size == 1 && plainText.isEmpty()) {
+        imgUrls.first()
+    } else {
+        imgUrls.firstOrNull()
+    }
+
+    val kind = if (hasAnimatedInlineSvg || hasSvgImageUrl) {
+        SignatureRenderKind.ANIMATED_SVG
+    } else {
+        SignatureRenderKind.STATIC_OR_RASTER
+    }
+
+    return NormalizedPostSignature(
+        sanitizedHtml = sanitized,
+        plainTextFallback = plainText,
+        singleImageUrl = singleImage,
+        primaryLinkUrl = firstLink,
+        kind = kind
+    )
+}
+
+internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Boolean): String {
+    val fg = if (isDark) "#9CA3AF" else "#6B7280"
+    val linkFg = if (isDark) "#E5B84B" else "#B45309"
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+        <style>
+          html, body {
+            margin: 0;
+            padding: 0;
+            background: transparent;
+            color: $fg;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 12px;
+            line-height: 1.4;
+            max-height: 60px;
+            overflow: hidden;
+            user-select: none;
+            -webkit-user-select: none;
+          }
+          .sig-wrap {
+            display: flex;
+            align-items: center;
+            max-height: 60px;
+            overflow: hidden;
+          }
+          p { margin: 0; }
+          a { color: $linkFg; text-decoration: none; }
+          img, svg {
+            max-height: 58px !important;
+            max-width: 100% !important;
+            width: auto;
+            height: auto;
+            object-fit: contain;
+            display: block;
+          }
+        </style>
+        </head>
+        <body><div class="sig-wrap">$sanitizedFragment</div></body>
+        </html>
+    """.trimIndent()
+}
+
+/**
+ * Global concurrency cap for viewport-mounted animated SVG signature WebViews.
+ * At most [MAX_ACTIVE_SLOTS] instances can be alive simultaneously across the entire reader;
+ * any additional visible animated SVG signatures degrade cleanly to static Coil rendering.
+ */
+internal object AnimatedSignatureSlotPool {
+    const val MAX_ACTIVE_SLOTS = 3
+    private val lock = Any()
+    private val nextToken = AtomicLong(1L)
+    private val activeTokens = HashSet<Long>()
+
+    fun tryAcquire(): Long? {
+        synchronized(lock) {
+            if (activeTokens.size >= MAX_ACTIVE_SLOTS) return null
+            val token = nextToken.getAndIncrement()
+            activeTokens.add(token)
+            return token
+        }
+    }
+
+    fun release(token: Long?) {
+        if (token == null || token <= 0L) return
+        synchronized(lock) {
+            activeTokens.remove(token)
+        }
+    }
+
+    fun activeCountForTest(): Int = synchronized(lock) { activeTokens.size }
+
+    fun resetForTest() {
+        synchronized(lock) {
+            activeTokens.clear()
+        }
+    }
+}
+
+internal expect fun ImageRequest.Builder.configureSignatureAnimation(allowAnimated: Boolean): ImageRequest.Builder
+
+@Composable
+internal expect fun PlatformAnimatedSvgSignatureBox(
+    htmlDocument: String,
+    isDark: Boolean,
+    primaryLinkUrl: String?,
+    onOpenLink: (String) -> Unit,
+    fallbackContent: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+)
+
+@Composable
+internal fun PostSignatureSection(
+    post: PostItemModel,
+    enableAnimations: Boolean,
+    onOpenLink: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val prefs = CommunityCustomization.preferences
+    if (!prefs.showPostSignatures) return
+    if (post.isSmallAction || !post.actionCode.isNullOrBlank()) return
+    if (
+        post.cookedHtml.contains("帖子已被作者删除") ||
+        post.cookedHtml.contains("(post deleted by author)", ignoreCase = true)
+    ) {
+        return
+    }
+    val rawSig = post.userSignature?.takeIf { it.isNotBlank() } ?: return
+    val normalized = remember(rawSig) { normalizeAndClassifySignature(rawSig) }
+    if (normalized.kind == SignatureRenderKind.EMPTY) return
+
+    val palette = LocalPalette.current
+    val isWindowFocused = LocalWindowInfo.current.isWindowFocused
+    val isListScrolling = LocalLinDoListScrolling.current
+    val globalAnim = LocalLinDoAnimations.current
+    val allowAnimated = prefs.playAnimatedSignatures &&
+        !palette.isLightweight &&
+        enableAnimations &&
+        globalAnim &&
+        isWindowFocused
+
+    var isInViewport by remember(post.id) { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+            .heightIn(max = 68.dp)
+            .clipToBounds()
+            .onGloballyPositioned { coords ->
+                if (!coords.isAttached) {
+                    if (isInViewport) isInViewport = false
+                    return@onGloballyPositioned
+                }
+                val rootBounds = coords.boundsInRoot()
+                val visible = rootBounds.width > 4f && rootBounds.height > 4f
+                if (visible != isInViewport) {
+                    isInViewport = visible
+                }
+            }
+            .testTag("post_signature_${post.postNumber}")
+    ) {
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = palette.hairline.copy(alpha = 0.55f),
+            modifier = Modifier.padding(bottom = 7.dp)
+        )
+
+        val shouldWantAnimatedWebView = allowAnimated &&
+            normalized.kind == SignatureRenderKind.ANIMATED_SVG &&
+            isInViewport
+        var acquiredToken by remember(post.id, rawSig) { mutableStateOf<Long?>(null) }
+
+        LaunchedEffect(shouldWantAnimatedWebView, isListScrolling) {
+            if (!shouldWantAnimatedWebView) {
+                if (acquiredToken != null) {
+                    AnimatedSignatureSlotPool.release(acquiredToken)
+                    acquiredToken = null
+                }
+            } else if (acquiredToken == null && !isListScrolling) {
+                acquiredToken = AnimatedSignatureSlotPool.tryAcquire()
+            }
+        }
+
+        DisposableEffect(post.id, rawSig) {
+            onDispose {
+                if (acquiredToken != null) {
+                    AnimatedSignatureSlotPool.release(acquiredToken)
+                    acquiredToken = null
+                }
+            }
+        }
+
+        val fallbackComposable: @Composable () -> Unit = {
+            StaticOrRasterSignatureContent(
+                normalized = normalized,
+                allowAnimated = allowAnimated,
+                onOpenLink = onOpenLink
+            )
+        }
+
+        if (acquiredToken != null && shouldWantAnimatedWebView) {
+            val htmlDoc = remember(normalized.sanitizedHtml, palette.isDark) {
+                buildSignatureWebViewDocument(normalized.sanitizedHtml, palette.isDark)
+            }
+            PlatformAnimatedSvgSignatureBox(
+                htmlDocument = htmlDoc,
+                isDark = palette.isDark,
+                primaryLinkUrl = normalized.primaryLinkUrl,
+                onOpenLink = onOpenLink,
+                fallbackContent = fallbackComposable,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 60.dp)
+            )
+        } else {
+            fallbackComposable()
+        }
+    }
+}
+
+@Composable
+private fun StaticOrRasterSignatureContent(
+    normalized: NormalizedPostSignature,
+    allowAnimated: Boolean,
+    onOpenLink: (String) -> Unit
+) {
+    val palette = LocalPalette.current
+    val platformCtx = LocalPlatformContext.current
+    val clickMod = if (!normalized.primaryLinkUrl.isNullOrBlank()) {
+        Modifier.clickable { onOpenLink(normalized.primaryLinkUrl) }
+    } else {
+        Modifier
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 60.dp)
+            .then(clickMod),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        val imgUrl = normalized.singleImageUrl
+        if (!imgUrl.isNullOrBlank()) {
+            val req = remember(platformCtx, imgUrl, allowAnimated) {
+                ImageRequest.Builder(platformCtx)
+                    .data(imgUrl)
+                    .configureSignatureAnimation(allowAnimated)
+                    .build()
+            }
+            AsyncImage(
+                model = req,
+                contentDescription = "个人签名",
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.CenterStart,
+                filterQuality = FilterQuality.Medium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = if (normalized.plainTextFallback.isNotEmpty()) 42.dp else 58.dp)
+            )
+        }
+        if (normalized.plainTextFallback.isNotEmpty()) {
+            Text(
+                text = normalized.plainTextFallback,
+                fontSize = 11.8.sp,
+                lineHeight = 16.sp,
+                color = palette.inkTertiary,
+                maxLines = if (imgUrl != null) 1 else 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

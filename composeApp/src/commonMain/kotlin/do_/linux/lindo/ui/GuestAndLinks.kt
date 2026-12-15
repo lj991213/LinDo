@@ -34,14 +34,18 @@ internal class GuestReturn {
     var ready by mutableStateOf<GuestReply?>(null)
     var newTopic = false
     var privateRecipient: String? = null
+    var directChatRecipient: String? = null
     fun resumeRecipient(username: String?, switching: Boolean): String? =
         privateRecipient?.takeIf { !switching && it.isNotBlank() && !it.equals(username, ignoreCase = true) }
+    fun resumeDirectChatRecipient(username: String?, switching: Boolean): String? =
+        directChatRecipient?.takeIf { !switching && it.isNotBlank() && !it.equals(username, ignoreCase = true) }
     var restrictedCategory: Int? = null
     fun clear() {
         waiting = null
         ready = null
         newTopic = false
         privateRecipient = null
+        directChatRecipient = null
         restrictedCategory = null
     }
 }

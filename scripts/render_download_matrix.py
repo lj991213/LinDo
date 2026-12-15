@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import pathlib
 import re
@@ -191,6 +192,7 @@ def main() -> None:
     ap.add_argument("--raw-notes-file", default="")
     ap.add_argument("--notes-out", default="")
     ap.add_argument("--manifest-out", default="")
+    ap.add_argument("--update-manifest-out", default="")
     ap.add_argument("--readme", default="README.md")
     args = ap.parse_args()
 
@@ -239,6 +241,54 @@ def main() -> None:
             }
             pathlib.Path(args.manifest_out).write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        if args.update_manifest_out and args.assets_dir:
+            assets_dir_path = pathlib.Path(args.assets_dir)
+            clean_ver = args.tag.lstrip("vV")
+            is_pre = "-" in clean_ver
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            today_str = now_iso[:10]
+            dl_prefix = f"https://github.com/{args.repo}/releases/download/{args.tag}"
+            release_assets: list[dict[str, object]] = []
+            for f in sorted(assets_dir_path.iterdir(), key=lambda x: x.name):
+                if not f.is_file():
+                    continue
+                if f.name in ("SHA256SUMS.txt", "update-manifest.json", "latest.json"):
+                    continue
+                sha = hashlib.sha256(f.read_bytes()).hexdigest()
+                release_assets.append(
+                    {
+                        "name": f.name,
+                        "size": f.stat().st_size,
+                        "browser_download_url": f"{dl_prefix}/{f.name}",
+                        "digest": f"sha256:{sha}",
+                    }
+                )
+            release_entry = {
+                "tag_name": args.tag,
+                "prerelease": is_pre,
+                "draft": False,
+                "published_at": now_iso,
+                "body": "\n".join(f"- {b}" for b in bullets),
+                "assets": release_assets,
+            }
+            update_manifest: dict[str, object] = {
+                "schemaVersion": 1,
+                "updatedAt": today_str,
+                "tag_name": args.tag,
+                "prerelease": is_pre,
+                "published_at": now_iso,
+                "body": release_entry["body"],
+                "assets": release_assets,
+            }
+            if is_pre:
+                update_manifest["beta"] = release_entry
+            else:
+                update_manifest["stable"] = release_entry
+            pathlib.Path(args.update_manifest_out).write_text(
+                json.dumps(update_manifest, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         return

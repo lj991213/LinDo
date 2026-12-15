@@ -10,7 +10,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -210,6 +216,9 @@ internal fun LindoAppUpdateDialog(
                 }
 
                 if (!error.isNullOrBlank()) {
+                    val clipboardManager = LocalClipboardManager.current
+                    var linkCopied by remember(error) { mutableStateOf(false) }
+                    val fallbackUrl = info.apkUrl.ifBlank { AppUpdateManager.DOWNLOAD_PAGE_URL }
                     Spacer(Modifier.height(14.dp))
                     Column(
                         modifier = Modifier
@@ -225,15 +234,30 @@ internal fun LindoAppUpdateDialog(
                             color = Color(0xFFEF4444)
                         )
                         Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "使用浏览器下载安装包",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.brandGold,
-                            modifier = Modifier.clickable {
-                                onOpenExternalUrl(info.apkUrl.ifBlank { AppUpdateManager.DOWNLOAD_PAGE_URL })
-                            }
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "使用浏览器下载安装包",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.brandGold,
+                                modifier = Modifier.clickable {
+                                    onOpenExternalUrl(fallbackUrl)
+                                }
+                            )
+                            Text(
+                                text = if (linkCopied) "已复制下载链接" else "复制下载链接",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.inkSecondary,
+                                modifier = Modifier.clickable {
+                                    clipboardManager.setText(AnnotatedString(fallbackUrl))
+                                    linkCopied = true
+                                }
+                            )
+                        }
                     }
                 }
 

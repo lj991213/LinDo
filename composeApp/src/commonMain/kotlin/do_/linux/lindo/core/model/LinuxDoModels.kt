@@ -171,7 +171,7 @@ data class TopicUser(
     @SerialName("flair_bg_color") val flairBgColor: String? = null,
     @SerialName("flair_color") val flairColor: String? = null,
     @SerialName("flair_group_id") val flairGroupId: Int? = null,
-    @SerialName("trust_level") val trustLevel: Int = 1,
+    @SerialName("trust_level") val trustLevel: Int? = null,
     val admin: Boolean = false,
     val moderator: Boolean = false
 ) {
@@ -405,7 +405,7 @@ data class PostItemModel(
     val primaryGroupName: String? = null,
     val userTitle: String? = null,
     val titleIsGroup: Boolean = false,
-    val trustLevel: Int = 1,
+    val trustLevel: Int? = null,
     val admin: Boolean = false,
     val moderator: Boolean = false,
     val groupModerator: Boolean = false,
@@ -451,7 +451,8 @@ data class PostItemModel(
     val bookmarkReminderAt: String? = null,
     val acceptedAnswer: Boolean = false,
     val canAcceptAnswer: Boolean = false,
-    val createdAtIso: String? = null
+    val createdAtIso: String? = null,
+    val userSignature: String? = null
 )
 
 /**
@@ -470,6 +471,8 @@ data class TopicDetailModel(
     val postsCount: Int = 1,
     val bookmarked: Boolean = false,
     val bookmarkId: Int? = null,
+    val bookmarkName: String? = null,
+    val bookmarkReminderAt: String? = null,
     val replyCostHint: String? = null,
     val minWordCountRule: Int? = null,
     val posts: List<PostItemModel> = emptyList(),
@@ -511,7 +514,7 @@ data class UserFullProfileSummary(
     val displayName: String,
     val avatarTemplate: String = "",
     val animatedAvatar: String? = null,
-    val trustLevel: Int = 1,
+    val trustLevel: Int? = null,
     val title: String = "",
     val bioExcerpt: String = "",
     val primaryGroupName: String? = null,
@@ -540,10 +543,11 @@ data class UserFullProfileSummary(
     val solvedCount: Int = 0,
     val badges: List<GrantedBadge> = emptyList(),
     val flair: FlairInfo = FlairInfo(),
-    val statusEmoji: String? = null
+    val statusEmoji: String? = null,
+    val canChatUser: Boolean = true
 ) {
     val trustLevelName: String
-        get() = DiscourseTrustLevel.displayLabel(trustLevel)
+        get() = trustLevel?.let { DiscourseTrustLevel.displayLabel(it) } ?: ""
 }
 
 /**
@@ -621,7 +625,9 @@ data class UserActivityItem(
     val categoryName: String = LinDoNetworkCopy.DEFAULT_TECH_CATEGORY.text,
     val actionType: Int = DiscourseUserActionKind.REPLY.code,
     val bookmarkName: String? = null,
-    val bookmarkReminderAt: String? = null
+    val bookmarkReminderAt: String? = null,
+    val bookmarkableId: Int? = null,
+    val bookmarkableType: String? = null
 ) {
     val actionLabel: String
         get() = DiscourseUserActionKind.fromCode(actionType).copy.text
@@ -673,7 +679,7 @@ data class CommunitySearchUserHit(
     val username: String,
     val name: String? = null,
     val avatarTemplate: String = "",
-    val trustLevel: Int = 1
+    val trustLevel: Int? = null
 )
 
 @Immutable

@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,7 +108,11 @@ internal data class CustomizationPreferences(
     val floatingRefreshButton: Boolean = false,
     val floatingRefreshOnRight: Boolean = true,
     val floatingRefreshYRatio: Float = FLOATING_REFRESH_DEFAULT_Y_RATIO,
-    val showExactPostTime: Boolean = false
+    val showExactPostTime: Boolean = false,
+    val flatPostStreamLayout: Boolean = false,
+    val quickSilentBookmark: Boolean = false,
+    val showPostSignatures: Boolean = true,
+    val playAnimatedSignatures: Boolean = true
 )
 
 internal object CommunityCustomization {
@@ -128,7 +133,11 @@ internal object CommunityCustomization {
         floatingRefreshYRatio: Float = FLOATING_REFRESH_DEFAULT_Y_RATIO,
         expandFloorRepliesByDefault: Boolean = false,
         compactAdjacentReplyQuote: Boolean = true,
-        showExactPostTime: Boolean = false
+        showExactPostTime: Boolean = false,
+        flatPostStreamLayout: Boolean = false,
+        quickSilentBookmark: Boolean = false,
+        showPostSignatures: Boolean = true,
+        playAnimatedSignatures: Boolean = true
     ) {
         preferences = CustomizationPreferences(
             showHomeMotto = showMotto,
@@ -143,7 +152,11 @@ internal object CommunityCustomization {
             compactAdjacentReplyQuote = compactAdjacentReplyQuote,
             floatingRefreshButton = floatingRefreshButton,
             floatingRefreshOnRight = floatingRefreshOnRight,
-            floatingRefreshYRatio = clampFloatingRefreshYRatio(floatingRefreshYRatio)
+            floatingRefreshYRatio = clampFloatingRefreshYRatio(floatingRefreshYRatio),
+            flatPostStreamLayout = flatPostStreamLayout,
+            quickSilentBookmark = quickSilentBookmark,
+            showPostSignatures = showPostSignatures,
+            playAnimatedSignatures = playAnimatedSignatures
         )
     }
 
@@ -183,11 +196,53 @@ internal fun CustomizationSetting() {
             SettingsToggleRow(null, "记住上次查看楼层", prefs.rememberReadingFloor) {
                 CommunityCustomization.update(prefs.copy(rememberReadingFloor = it))
             }
-            SettingsToggleRow(null, "默认展开楼层关联回复", prefs.expandFloorRepliesByDefault) {
+            SettingsToggleRow(
+                icon = null,
+                title = "原站顺序（平铺阅读）",
+                checked = prefs.flatPostStreamLayout,
+                hint = "按 #1 → #N 线性展示，隐藏楼层下方嵌套回复区"
+            ) {
+                CommunityCustomization.update(prefs.copy(flatPostStreamLayout = it))
+            }
+            SettingsToggleRow(
+                icon = null,
+                title = "默认展开楼层关联回复",
+                checked = prefs.expandFloorRepliesByDefault && !prefs.flatPostStreamLayout,
+                hint = if (prefs.flatPostStreamLayout) "平铺阅读模式下已隐藏楼层嵌套回复" else null,
+                enabled = !prefs.flatPostStreamLayout
+            ) {
                 CommunityCustomization.update(prefs.copy(expandFloorRepliesByDefault = it))
             }
             SettingsToggleRow(null, "精简紧邻上一楼引用", prefs.compactAdjacentReplyQuote) {
                 CommunityCustomization.update(prefs.copy(compactAdjacentReplyQuote = it))
+            }
+            SettingsToggleRow(
+                icon = null,
+                title = "单击静默收藏",
+                checked = prefs.quickSilentBookmark,
+                hint = "开启后点击收藏直接添加书签；关闭时点击直出备注与提醒编辑"
+            ) {
+                CommunityCustomization.update(prefs.copy(quickSilentBookmark = it))
+            }
+            SettingsToggleRow(
+                icon = null,
+                title = "显示帖子与回复个人签名",
+                checked = prefs.showPostSignatures,
+                hint = "展示楼层底部的小尾巴签名"
+            ) {
+                CommunityCustomization.update(prefs.copy(showPostSignatures = it))
+            }
+            if (prefs.showPostSignatures) {
+                val forceStaticSig = palette.isLightweight || !do_.linux.lindo.core.network.UserApiKeyAuthManager.uiEnableAnimations
+                SettingsToggleRow(
+                    icon = null,
+                    title = "播放动态签名",
+                    checked = prefs.playAnimatedSignatures && !forceStaticSig,
+                    hint = if (forceStaticSig) "轻量主题或关闭动效时已自动静态展示" else "视口内按需播放动态签名",
+                    enabled = !forceStaticSig
+                ) {
+                    CommunityCustomization.update(prefs.copy(playAnimatedSignatures = it))
+                }
             }
             SettingsToggleRow(null, "悬浮刷新按钮", prefs.floatingRefreshButton) {
                 CommunityCustomization.update(prefs.copy(floatingRefreshButton = it))
@@ -416,11 +471,59 @@ internal class OpenTopicTabs {
         floors.remove(id)
         views.remove(id)
     }
+
+    fun clearAll() {
+        topics.clear()
+        floors.clear()
+        views.clear()
+    }
+
+    fun retainOnly(keepIds: Set<Int>) {
+        topics.removeAll { it.id !in keepIds }
+        floors.keys.retainAll(keepIds)
+        views.keys.retainAll(keepIds)
+    }
+}
+
+internal class TopicReaderBackStack<R>(private val maxDepth: Int = 10) {
+    data class Entry<R>(
+        val summary: TopicSummary,
+        val view: OpenTopicView?,
+        val floor: Int?,
+        val returnSheet: R?
+    )
+
+    val entries = mutableStateListOf<Entry<R>>()
+    val isNotEmpty: Boolean get() = entries.isNotEmpty()
+
+    fun push(entry: Entry<R>) {
+        entries.removeAll { it.summary.id == entry.summary.id }
+        while (entries.size >= maxDepth) {
+            entries.removeAt(0)
+        }
+        entries.add(entry)
+    }
+
+    fun pop(): Entry<R>? = if (entries.isEmpty()) null else entries.removeAt(entries.lastIndex)
+
+    fun clear() {
+        entries.clear()
+    }
+
+    fun removeTopic(topicId: Int) {
+        entries.removeAll { it.summary.id == topicId }
+    }
+
+    fun topicIds(): Set<Int> = entries.mapTo(linkedSetOf()) { it.summary.id }
 }
 
 @Composable
 internal fun OpenTopicBar(
-    tabs: OpenTopicTabs, activeId: Int?, select: (TopicSummary) -> Unit, close: (Int) -> Unit
+    tabs: OpenTopicTabs,
+    activeId: Int?,
+    select: (TopicSummary) -> Unit,
+    close: (Int) -> Unit,
+    closeAll: (() -> Unit)? = null
 ) {
     if (tabs.topics.isEmpty()) return
     val palette = LocalPalette.current
@@ -451,6 +554,28 @@ internal fun OpenTopicBar(
                 }
                 IconButton(onClick = { close(topic.id) }, modifier = Modifier.size(48.dp)) {
                     Icon(LinDoIcons.Close, "关闭帖子：" + topic.title, Modifier.size(17.dp), tint = palette.inkSecondary)
+                }
+            }
+        }
+        if (closeAll != null && tabs.topics.size >= 2) {
+            item(key = "__close_all_tabs__") {
+                Box(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("open_topics_close_all_btn")
+                        .floatingGlass(palette, shape, elevation = 2.dp)
+                        .clip(shape)
+                        .clickable(role = Role.Button, onClick = closeAll)
+                        .padding(horizontal = 13.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "关闭全部",
+                        color = palette.inkSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
                 }
             }
         }

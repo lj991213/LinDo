@@ -3866,7 +3866,28 @@ object LinuxDoRepository {
                                 }
                             }
                         }
-                        val resp = chain.proceed(builder.build())
+                        val mediaStartNs = System.nanoTime()
+                        val echSnap = EchRoutingPolicy.snapshot
+                        val mediaRoute = when {
+                            echSnap.active -> "okhttp_ech"
+                            echSnap.tlsBridgeOnly && echSnap.okhttpBridgePort > 0 -> "okhttp_tlsbridge"
+                            else -> "okhttp_direct"
+                        }
+                        val resp = try {
+                            chain.proceed(builder.build())
+                        } catch (ioe: Throwable) {
+                            LinDoDiagnosticLogger.recordMediaObservation(
+                                statusCode = 0,
+                                elapsedMs = (System.nanoTime() - mediaStartNs) / 1_000_000L,
+                                route = mediaRoute
+                            )
+                            throw ioe
+                        }
+                        LinDoDiagnosticLogger.recordMediaObservation(
+                            statusCode = resp.code,
+                            elapsedMs = (System.nanoTime() - mediaStartNs) / 1_000_000L,
+                            route = mediaRoute
+                        )
                         if ((host == "linux.do" || host.endsWith(".linux.do")) && resp.isSuccessful) {
                             val ct = resp.header("Content-Type").orEmpty()
                             val bytes = resp.body?.bytes() ?: ByteArray(0)
@@ -4207,6 +4228,40 @@ object LinuxDoRepository {
     internal fun getTransientRateLimitRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
         (rateLimitedUntilMs.get() - nowMs).coerceAtLeast(0L)
 
+    internal fun getServerWaitRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
+        (serverWaitDeadline.value - nowMs).coerceAtLeast(0L)
+
+    internal fun getBackgroundChallengeRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
+        (backgroundChallengeUntilMs.get() - nowMs).coerceAtLeast(0L)
+
+    private val localGuardLogLastAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun logForegroundLocalGuardBlock(
+        method: String,
+        url: String,
+        reason: String,
+        remainMs: Long,
+        sameChallengedOp: Boolean? = null
+    ) {
+        val normPath = LinDoDiagnosticLogger.normalizePathForTelemetry(url)
+        val dedupeKey = "${method.uppercase()}|$normPath|$reason"
+        val now = System.currentTimeMillis()
+        val prev = localGuardLogLastAtMs[dedupeKey] ?: 0L
+        if (now - prev < 1_500L) return
+        if (localGuardLogLastAtMs.size >= 48) {
+            localGuardLogLastAtMs.clear()
+        }
+        localGuardLogLastAtMs[dedupeKey] = now
+        val cls = NetworkPolicyEngine.cf429Classifier
+        LinDoDiagnosticLogger.info(
+            DiagnosticCategory.NETWORK,
+            "LocalGuard",
+            "${method.uppercase()} $normPath -> blocked locally (reason=$reason, remainMs=${remainMs.coerceAtLeast(0L)}" +
+                (sameChallengedOp?.let { ", sameChallengedOp=$it" }.orEmpty()) +
+                ", cf429Hits=${cls.currentConsecutiveHits()}, cf429SessionHits=${cls.totalHitsSinceReset()}, verifyAttention=${NetworkPolicyEngine.verifyAttentionNeeded})"
+        )
+    }
+
     // Identity is local to this process. A server JSON field must not create a verification action.
     internal val pausedChallengeRead = 429 to """{"localCooldown":true,"challengeRead":true}"""
 
@@ -4287,6 +4342,7 @@ object LinuxDoRepository {
     private fun shouldPauseBackgroundSideTraffic(): Boolean =
         isChallengeCooldownActive() ||
             NetworkRecoveryPolicy.verifying ||
+            NetworkPolicyEngine.verifyAttentionNeeded ||
             NetworkPolicyEngine.verifyCoordinator.isActive() ||
             NetworkPolicyEngine.verifyCoordinator.isInCooldown() ||
             NetworkPolicyEngine.cf429Classifier.isBackingOff()
@@ -4432,6 +4488,15 @@ object LinuxDoRepository {
             !NetworkRecoveryPolicy.verifying
         if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
             if (!explicitAuthExchange && !isExplicitForegroundWrite && shouldPauseForSiteVerification(url)) {
+                if (extraHeaders["Discourse-Background"] != "true") {
+                    val now = System.currentTimeMillis()
+                    logForegroundLocalGuardBlock(
+                        method = method,
+                        url = url,
+                        reason = if (NetworkRecoveryPolicy.verifying) "verifying_in_progress" else "verify_cooldown",
+                        remainMs = (challengeBlockedUntilMs.get() - now).coerceAtLeast(0L)
+                    )
+                }
                 return@withContext if (preserveFailure) 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>cf-browser-verification</html>" else null
             }
         }
@@ -4450,6 +4515,25 @@ object LinuxDoRepository {
                 !classifier.isPausedRead(manualKey, now) || retryEpoch != currentRateLimitEpoch()
         }
         if (!explicitAuthExchange && readBlocked()) {
+            if (extraHeaders["Discourse-Background"] != "true") {
+                val now = System.currentTimeMillis()
+                val sameOp = if (foregroundRead && !hasActiveServerRateLimitWait(now)) {
+                    classifier.isPausedRead(challengeReadKey(UserApiKeyAuthManager.sessionGeneration, method, url), now)
+                } else false
+                val blockReason = when {
+                    hasActiveServerRateLimitWait(now) -> "server_rate_limit"
+                    sameOp -> "challenge429_same_op"
+                    classifier.isBackingOff(now) -> "challenge429_other_op"
+                    else -> "local_rate_limit"
+                }
+                logForegroundLocalGuardBlock(
+                    method = method,
+                    url = url,
+                    reason = blockReason,
+                    remainMs = getTransientRateLimitRemainingMs(now),
+                    sameChallengedOp = sameOp
+                )
+            }
             return@withContext if (preserveFailure) pausedReadResponse(method, url, foregroundRead) else null
         }
         val winningCookies = CookieSentinel.resolveWinningCookies()
@@ -4806,11 +4890,14 @@ object LinuxDoRepository {
                         !NetworkPolicyEngine.cf429Classifier.hasPendingRead() &&
                         (!isSilentTiming || !NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance())
                     ) {
+                        val currentCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                        if (!isSilentTiming && isForegroundRequest) {
+                            NetworkPolicyEngine.cf429Classifier.reset()
+                            CfClearanceAuthority.rehabilitateSoft429IfConfirmed(currentCf ?: cfAtDispatch)
+                        }
                         NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
                         NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
-                        CfClearanceAuthority.confirmHealthy(
-                            CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-                        )
+                        CfClearanceAuthority.confirmHealthy(currentCf)
                     }
                     NetworkPolicyEngine.backgroundChallengeTracker.noteHealthyResponse(isWrite = true)
                     clearBackgroundChallengeCooldown(force = true)
@@ -4885,9 +4972,18 @@ object LinuxDoRepository {
                             NetworkPolicyEngine.apiTokenBucket.onSuccess2xx()
                         }
                         challenge429Streak.set(0)
-                        if (isForegroundRequest && isReadMethod && entrySessionGen == UserApiKeyAuthManager.sessionGeneration &&
-                            rateLimitEpochAtDispatch == currentRateLimitEpoch()) {
+                        val hadPending429Read = isForegroundRequest && isReadMethod && classifier.hasPendingRead()
+                        val confirmed429Read = if (isForegroundRequest && isReadMethod &&
+                            entrySessionGen == UserApiKeyAuthManager.sessionGeneration &&
+                            rateLimitEpochAtDispatch == currentRateLimitEpoch()
+                        ) {
                             classifier.confirm(challengeReadKey(entrySessionGen, method, url), manualRetry = manualKey != null)
+                        } else {
+                            false
+                        }
+                        if (hadPending429Read && confirmed429Read && !NetworkPolicyEngine.hasUnresolvedForegroundWriteChallenge()) {
+                            val liveCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                            CfClearanceAuthority.rehabilitateSoft429IfConfirmed(liveCf ?: cfAtDispatch)
                         }
                         NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
                         val hasIneffectiveBreaker =
@@ -5084,9 +5180,18 @@ object LinuxDoRepository {
                             )
                         }
                         challenge429Streak.set(0)
-                        if (isForegroundRequest && isReadMethod && entrySessionGen == UserApiKeyAuthManager.sessionGeneration &&
-                            rateLimitEpochAtDispatch == currentRateLimitEpoch()) {
+                        val hadPending429Read = isForegroundRequest && isReadMethod && classifier.hasPendingRead()
+                        val confirmed429Read = if (isForegroundRequest && isReadMethod &&
+                            entrySessionGen == UserApiKeyAuthManager.sessionGeneration &&
+                            rateLimitEpochAtDispatch == currentRateLimitEpoch()
+                        ) {
                             classifier.confirm(challengeReadKey(entrySessionGen, method, url), manualRetry = manualKey != null)
+                        } else {
+                            false
+                        }
+                        if (hadPending429Read && confirmed429Read && !NetworkPolicyEngine.hasUnresolvedForegroundWriteChallenge()) {
+                            val liveCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                            CfClearanceAuthority.rehabilitateSoft429IfConfirmed(liveCf ?: cfAtDispatch)
                         }
                         if (isForegroundRequest) {
                             if (isReadMethod) {
@@ -6448,6 +6553,7 @@ object LinuxDoRepository {
         var likesGiven = 0
         var topicCount = 0
         var postCount = 0
+        var canChatUser = true
 
 
         // 2 & 3. 并发拉取 /u/{username}.json、/u/{username}/summary.json 与近期通知快照
@@ -6492,6 +6598,7 @@ object LinuxDoRepository {
                     animatedAvatar = LinuxDoSiteRules.resolveAnimatedAvatarUrl(
                         uObj["animated_avatar"]?.jsonPrimitive?.contentOrNull) ?: animatedAvatar
                     trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull ?: trustLevel
+                    canChatUser = uObj["can_chat_user"]?.jsonPrimitive?.booleanOrNull ?: true
                     title = uObj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: title
                     bioExcerpt = uObj["bio_excerpt"]?.jsonPrimitive?.contentOrNull
                         ?.let { decodeDiscourseHtmlSnippet(it) }
@@ -6592,7 +6699,8 @@ object LinuxDoRepository {
             statusText = statusText,
             badges = topBadges,
             flair = flair,
-            statusEmoji = statusEmoji
+            statusEmoji = statusEmoji,
+            canChatUser = canChatUser
         )
         if (!UserApiKeyAuthManager.isAuthorized() ||
             !UserApiKeyAuthManager.currentUser?.username.equals(uname, ignoreCase = true)
@@ -7657,6 +7765,8 @@ object LinuxDoRepository {
                 val (catName, _) = resolveCategoryMeta(catId)
                 val bookmarkName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                 val reminderAt = obj["reminder_at"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val bookmarkableId = obj["bookmarkable_id"]?.jsonPrimitive?.intOrNull
+                val bookmarkableType = obj["bookmarkable_type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                 UserActivityItem(
                     id = id,
                     topicId = topicId,
@@ -7667,7 +7777,9 @@ object LinuxDoRepository {
                     categoryName = catName,
                     actionType = DiscourseUserActionKind.BOOKMARK.code,
                     bookmarkName = bookmarkName,
-                    bookmarkReminderAt = reminderAt
+                    bookmarkReminderAt = reminderAt,
+                    bookmarkableId = bookmarkableId,
+                    bookmarkableType = bookmarkableType
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -8072,7 +8184,7 @@ object LinuxDoRepository {
                     byKey[key] = prev.copy(
                         name = prev.name ?: u.name?.trim()?.takeIf { it.isNotBlank() },
                         avatarTemplate = prev.avatarTemplate.ifBlank { u.avatarTemplate },
-                        trustLevel = if (prev.trustLevel > 0) prev.trustLevel else u.trustLevel
+                        trustLevel = prev.trustLevel ?: u.trustLevel
                     )
                 }
             }
@@ -8121,7 +8233,7 @@ object LinuxDoRepository {
                     username = uname,
                     name = u["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
                     avatarTemplate = tpl,
-                    trustLevel = u["trust_level"]?.jsonPrimitive?.intOrNull ?: 1
+                    trustLevel = u["trust_level"]?.jsonPrimitive?.intOrNull
                 )
             }.orEmpty()
             mergeSearchUserHits(parsed, emptyList(), cleanTerm, safeLimit)
@@ -8185,7 +8297,7 @@ object LinuxDoRepository {
                     username = uname,
                     name = u["name"]?.jsonPrimitive?.contentOrNull,
                     avatarTemplate = u["avatar_template"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    trustLevel = u["trust_level"]?.jsonPrimitive?.intOrNull ?: 1
+                    trustLevel = u["trust_level"]?.jsonPrimitive?.intOrNull
                 )
             }.orEmpty()
             val users = if (directoryUsers.isNotEmpty()) {
@@ -9089,7 +9201,8 @@ object LinuxDoRepository {
         var displayName = clean
         var avatarUrl = ""
         var animatedAvatar: String? = null
-        var trustLevel = 1
+        var trustLevel: Int? = null
+        var canChatUser = true
         var title = ""
         var bioExcerpt = ""
         var primaryGroupName: String? = null
@@ -9119,7 +9232,8 @@ object LinuxDoRepository {
                 avatarUrl = LinuxDoSiteRules.resolveStaticAvatarUrl(rawTpl, 120)
             }
             animatedAvatar = uObj["animated_avatar"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull ?: 1
+            trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull
+            canChatUser = uObj["can_chat_user"]?.jsonPrimitive?.booleanOrNull ?: true
             title = uObj["title"]?.jsonPrimitive?.contentOrNull ?: ""
             bioExcerpt = uObj["bio_excerpt"]?.jsonPrimitive?.contentOrNull
                 ?.let { decodeDiscourseHtmlSnippet(it) } ?: ""
@@ -9231,7 +9345,8 @@ object LinuxDoRepository {
             solvedCount = solvedCount,
             badges = topBadges,
             flair = flair,
-            statusEmoji = statusEmoji
+            statusEmoji = statusEmoji,
+            canChatUser = canChatUser
         )
     }
 
@@ -9542,7 +9657,7 @@ object LinuxDoRepository {
         val animatedAvatar = pObj["animated_avatar"]?.jsonPrimitive?.contentOrNull
         val primaryGroupName = pObj["primary_group_name"]?.jsonPrimitive?.contentOrNull
         val userTitle = pObj["user_title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        val trustLevel = pObj["trust_level"]?.jsonPrimitive?.intOrNull ?: 1
+        val trustLevel = pObj["trust_level"]?.jsonPrimitive?.intOrNull
         val admin = pObj["admin"]?.jsonPrimitive?.booleanOrNull ?: false
         val moderator = pObj["moderator"]?.jsonPrimitive?.booleanOrNull ?: false
         val groupModerator = pObj["group_moderator"]?.jsonPrimitive?.booleanOrNull
@@ -9794,7 +9909,8 @@ object LinuxDoRepository {
             bookmarkReminderAt = pObj["bookmark_reminder_at"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
             acceptedAnswer = pObj["accepted_answer"]?.jsonPrimitive?.booleanOrNull == true,
             canAcceptAnswer = pObj["can_accept_answer"]?.jsonPrimitive?.booleanOrNull == true ||
-                pObj["can_unaccept_answer"]?.jsonPrimitive?.booleanOrNull == true
+                pObj["can_unaccept_answer"]?.jsonPrimitive?.booleanOrNull == true,
+            userSignature = pObj["user_signature"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         )
     }
 
@@ -9887,7 +10003,7 @@ object LinuxDoRepository {
                 flairBgColor = uObj["flair_bg_color"]?.jsonPrimitive?.contentOrNull,
                 flairColor = uObj["flair_color"]?.jsonPrimitive?.contentOrNull,
                 flairGroupId = uObj["flair_group_id"]?.jsonPrimitive?.intOrNull,
-                trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull ?: 1,
+                trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull,
                 admin = uObj["admin"]?.jsonPrimitive?.booleanOrNull ?: false,
                 moderator = uObj["moderator"]?.jsonPrimitive?.booleanOrNull ?: false
             )
@@ -10105,7 +10221,7 @@ object LinuxDoRepository {
                 flairBgColor = uObj["flair_bg_color"]?.jsonPrimitive?.contentOrNull,
                 flairColor = uObj["flair_color"]?.jsonPrimitive?.contentOrNull,
                 flairGroupId = uObj["flair_group_id"]?.jsonPrimitive?.intOrNull,
-                trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull ?: 1,
+                trustLevel = uObj["trust_level"]?.jsonPrimitive?.intOrNull,
                 admin = uObj["admin"]?.jsonPrimitive?.booleanOrNull ?: false,
                 moderator = uObj["moderator"]?.jsonPrimitive?.booleanOrNull ?: false
             )
@@ -10717,7 +10833,7 @@ object LinuxDoRepository {
         if (!isLoggedIn) {
             return@withContext null
         }
-        if (isChallengeCooldownActive()) {
+        if (shouldPauseBackgroundSideTraffic()) {
             return@withContext ScreenTrackEngine.STATUS_SITE_VERIFICATION_REQUIRED
         }
         if (isAuthFailureCooldownActive() ||
@@ -10939,7 +11055,7 @@ object LinuxDoRepository {
         if (realProfile != null) {
             return ConnectStatsParser.buildRealProfileConnectReport(
                 username = realProfile.username,
-                trustLevel = realProfile.trustLevel,
+                trustLevel = realProfile.trustLevel ?: 1,
                 daysVisited = realProfile.daysVisited,
                 topicsEntered = realProfile.topicsEntered,
                 postsReadCount = realProfile.postsReadCount,
@@ -11969,7 +12085,7 @@ object LinuxDoRepository {
                     avatarUrl = avatarUrl,
                     animatedAvatar = animatedAvatar,
                     title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    trustLevel = obj["trust_level"]?.jsonPrimitive?.intOrNull ?: 1,
+                    trustLevel = obj["trust_level"]?.jsonPrimitive?.intOrNull,
                     isFollowing = isFollowing
                 )
             }
@@ -12343,23 +12459,73 @@ object LinuxDoRepository {
     }
 
     /**
-     * 创建或更新带备注与提醒时间的楼层书签 (`POST /bookmarks.json` / `PUT /bookmarks/{id}.json`)
+     * 创建或复用 1:1 聊天频道 (`POST /chat/api/direct-message-channels`)
+     */
+    internal suspend fun openOrCreateDirectChatChannel(targetUsername: String): ChatChannel = withContext(Dispatchers.IO) {
+        val clean = targetUsername.trim().removePrefix("@").removePrefix("＠").trim()
+        if (clean.isEmpty()) throw ApiMutationException("目标用户名无效")
+        val selfUser = UserApiKeyAuthManager.currentUser
+        if (selfUser != null && selfUser.username.equals(clean, ignoreCase = true)) {
+            throw ApiMutationException("不能向自己发起一对一聊天")
+        }
+        val response = executeHttp(
+            url = "https://linux.do/chat/api/direct-message-channels",
+            method = "POST",
+            formParams = mapOf("target_usernames[]" to clean),
+            preserveFailure = true
+        )
+        val root = requireMutationObject(response)
+        val channelObj = root["channel"] as? JsonObject ?: throw ApiMutationException("无法创建或打开聊天会话")
+        val id = channelObj["id"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+            ?: throw ApiMutationException("无法获取聊天频道编号")
+        val currentUserId = selfUser?.userId ?: 0
+        val syntheticRoot = buildJsonObject {
+            put("direct_message_channels", buildJsonArray { add(channelObj) })
+            put(
+                "tracking",
+                buildJsonObject {
+                    put(
+                        "channel_tracking",
+                        buildJsonObject {
+                            put(id.toString(), buildJsonObject { put("unread_count", 0) })
+                        }
+                    )
+                }
+            )
+        }
+        parseDirectChatSnapshot(syntheticRoot, currentUserId)?.channels?.firstOrNull()
+            ?: ChatChannel(
+                id = id,
+                title = clean,
+                direct = true,
+                unread = 0,
+                peer = clean
+            )
+    }
+
+    /**
+     * 创建或更新带备注与提醒时间的楼层/话题书签 (`POST /bookmarks.json` / `PUT /bookmarks/{id}.json`)
      */
     suspend fun saveBookmarkWithReminder(
         postId: Int,
         name: String? = null,
         reminderAtIso: String? = null,
-        existingBookmarkId: Int? = null
+        existingBookmarkId: Int? = null,
+        bookmarkableType: String = "Post",
+        topicIdForCache: Int? = null
     ): Int? = withContext(Dispatchers.IO) {
         if (postId <= 0) return@withContext null
+        val isUpdate = existingBookmarkId != null && existingBookmarkId > 0
+        val resolvedType = if (bookmarkableType.equals("Topic", ignoreCase = true)) "Topic" else "Post"
         val params = buildMap {
             put("bookmarkable_id", postId.toString())
-            put("bookmarkable_type", "Post")
-            if (!name.isNullOrBlank()) put("name", name.trim())
-            if (!reminderAtIso.isNullOrBlank()) put("reminder_at", reminderAtIso.trim())
+            put("bookmarkable_type", resolvedType)
+            val cleanName = name?.trim().orEmpty()
+            if (cleanName.isNotEmpty() || isUpdate) put("name", cleanName)
+            val cleanReminder = reminderAtIso?.trim().orEmpty()
+            if (cleanReminder.isNotEmpty() || isUpdate) put("reminder_at", cleanReminder)
             put("auto_delete_preference", "0")
         }
-        val isUpdate = existingBookmarkId != null && existingBookmarkId > 0
         val res = try {
             executeHttp(
                 url = if (isUpdate) "https://linux.do/bookmarks/$existingBookmarkId.json" else "https://linux.do/bookmarks.json",
@@ -12374,22 +12540,19 @@ object LinuxDoRepository {
             return@withContext null
         } ?: return@withContext null
         if (res.first !in 200..299 || looksLikeCloudflareChallenge(res.second)) return@withContext null
-        runCatching {
+        val savedId = runCatching {
             val obj = json.parseToJsonElement(res.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)).jsonObject
             obj["id"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: existingBookmarkId
         }.getOrNull()
+        if (savedId != null && savedId > 0 && topicIdForCache != null && topicIdForCache > 0) {
+            topicBookmarkIdCache[topicIdForCache] = savedId
+        }
+        savedId
     }
 
     suspend fun deleteBookmarkById(bookmarkId: Int): Boolean = withContext(Dispatchers.IO) {
         if (bookmarkId <= 0) return@withContext false
-        executeBooleanMutation {
-            executeHttp(
-                url = "https://linux.do/bookmarks/$bookmarkId.json",
-                method = "DELETE",
-                formParams = emptyMap(),
-                preserveFailure = true
-            )
-        }
+        deleteBookmark(bookmarkId)
     }
 
     /**
@@ -12591,7 +12754,7 @@ data class FollowUserEntry(
     val avatarUrl: String,
     val animatedAvatar: String? = null,
     val title: String = "",
-    val trustLevel: Int = 1,
+    val trustLevel: Int? = null,
     val isFollowing: Boolean = false
 )
 

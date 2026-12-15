@@ -717,7 +717,8 @@ jobs:
             --assets-dir release-assets \
             --raw-notes-file "$RAW_NOTES_FILE" \
             --notes-out "$NOTES_FILE" \
-            --manifest-out release-assets/latest.json
+            --manifest-out release-assets/latest.json \
+            --update-manifest-out release-assets/update-manifest.json
 
           cd release-assets
           sha256sum * > ../SHA256SUMS.txt
@@ -748,9 +749,8 @@ jobs:
           fi
 
   refresh-website:
-    name: Refresh website download links
+    name: Refresh website download links & static update manifest
     needs: publish-release
-    if: ${{ github.event.inputs.prerelease != 'true' && !contains(github.event.inputs.release_tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       actions: write

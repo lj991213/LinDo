@@ -42,9 +42,10 @@ function group(title: string, rows: Shortcut[]) {
   );
 }
 
-export function ShortcutGuide({ platform, keepOpenTopics }: {
+export function ShortcutGuide({ platform, keepOpenTopics, mouseSideButtonToggleFeed }: {
   platform: "macOS" | "Windows" | "Linux";
   keepOpenTopics?: boolean;
+  mouseSideButtonToggleFeed?: boolean;
 }) {
   const mod = platform === "macOS" ? "⌘" : "Ctrl";
   const common: Shortcut[] = [
@@ -74,6 +75,7 @@ export function ShortcutGuide({ platform, keepOpenTopics }: {
           ["收起列表或展开阅读栏", [mod, "←"]],
           ["收起阅读栏或展开列表", [mod, "→"]],
           ["展开或收起列表栏", [mod, "\\"], "打开帖子后可收起列表"],
+          ["鼠标侧键收起或展开列表栏", ["鼠标返回侧键"], mouseSideButtonToggleFeed ? "打开帖子后可收起列表" : "需在「佬友定制」开启「鼠标返回侧键收起/展开列表」"],
           ["展开或收起阅读栏", [mod, "Shift", "\\"]],
         ])}
         {group("我的", [

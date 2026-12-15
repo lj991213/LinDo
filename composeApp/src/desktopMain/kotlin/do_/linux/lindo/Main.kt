@@ -585,7 +585,11 @@ private object DesktopStateStore {
             props.getProperty("ui_floating_refresh_y_ratio")?.toFloatOrNull() ?: do_.linux.lindo.ui.FLOATING_REFRESH_DEFAULT_Y_RATIO,
             props.getProperty("ui_expand_floor_replies_by_default")?.toBooleanStrictOrNull() ?: false,
             props.getProperty("ui_compact_adjacent_reply_quote")?.toBooleanStrictOrNull() ?: true,
-            showExactPostTime = props.getProperty("ui_show_exact_post_time")?.toBooleanStrictOrNull() ?: false)
+            showExactPostTime = props.getProperty("ui_show_exact_post_time")?.toBooleanStrictOrNull() ?: false,
+            flatPostStreamLayout = props.getProperty("ui_flat_post_stream_layout")?.toBooleanStrictOrNull() ?: false,
+            quickSilentBookmark = props.getProperty("ui_quick_silent_bookmark")?.toBooleanStrictOrNull() ?: false,
+            showPostSignatures = props.getProperty("ui_show_post_signatures")?.toBooleanStrictOrNull() ?: true,
+            playAnimatedSignatures = props.getProperty("ui_play_animated_signatures")?.toBooleanStrictOrNull() ?: true)
         UserApiKeyAuthManager.uiCompactFeed = props.getProperty("ui_compact_feed")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiHomeSearchExpanded = props.getProperty("ui_home_search_expanded")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiSplitFraction =
@@ -746,6 +750,10 @@ private object DesktopStateStore {
                 setProperty("ui_floating_refresh_button", custom.floatingRefreshButton.toString())
                 setProperty("ui_floating_refresh_on_right", custom.floatingRefreshOnRight.toString())
                 setProperty("ui_floating_refresh_y_ratio", custom.floatingRefreshYRatio.toString())
+                setProperty("ui_flat_post_stream_layout", custom.flatPostStreamLayout.toString())
+                setProperty("ui_quick_silent_bookmark", custom.quickSilentBookmark.toString())
+                setProperty("ui_show_post_signatures", custom.showPostSignatures.toString())
+                setProperty("ui_play_animated_signatures", custom.playAnimatedSignatures.toString())
             }
         }
         UserApiKeyAuthManager.onPersistHomeSearchExpanded = { expanded ->

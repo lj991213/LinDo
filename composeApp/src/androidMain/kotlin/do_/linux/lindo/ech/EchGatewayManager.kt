@@ -1407,6 +1407,11 @@ object EchGatewayManager {
         }
     }
 
+    fun proxyOverrideDiagnosticTag(): String {
+        val port = lastAppliedPort
+        return if (proxyOverrideActive && port > 0) "active:$port" else "cleared"
+    }
+
     private fun publishStatusFromNative() {
         val raw = if (NativeEchBridge.loaded) NativeEchBridge.nativeGetStatusJson() else "{}"
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()

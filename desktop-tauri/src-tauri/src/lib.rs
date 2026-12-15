@@ -220,6 +220,7 @@ async fn site_upload(
     data_base64: String,
     expected_session: Option<bridge::ExpectedSession>,
     upload_type: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<SiteHttpResponse, String> {
     engine
         .upload(
@@ -229,8 +230,18 @@ async fn site_upload(
             &data_base64,
             expected_session.as_ref(),
             upload_type.as_deref(),
+            upload_id.as_deref(),
         )
         .await
+}
+
+#[tauri::command]
+async fn cancel_site_upload(
+    engine: State<'_, Arc<BridgeEngine>>,
+    upload_id: String,
+) -> Result<(), String> {
+    engine.cancel_upload(&upload_id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -622,6 +633,56 @@ const GITHUB_LATEST_RELEASE_API: &str =
 const GITHUB_RELEASES_LIST_API: &str =
     "https://api.github.com/repos/lucaslus/LinDo/releases";
 const GITHUB_RELEASES_PAGE: &str = "https://github.com/lucaslus/LinDo/releases";
+const PAGES_STATIC_UPDATE_MANIFEST_URL: &str =
+    "https://lucaslus.github.io/LinDo/update-manifest.json";
+const RELEASE_ASSET_STATIC_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/lucaslus/LinDo/releases/latest/download/update-manifest.json";
+const GITHUB_LATEST_RELEASE_REDIRECT_URL: &str =
+    "https://github.com/lucaslus/LinDo/releases/latest";
+
+static UPDATE_ETAG_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
+    std::sync::OnceLock::new();
+static LAST_CHECKED_UPDATE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<(Option<(std::time::Instant, DesktopUpdateInfo)>, Option<(std::time::Instant, DesktopUpdateInfo)>)>,
+> = std::sync::OnceLock::new();
+
+fn update_etag_cache() -> &'static std::sync::Mutex<HashMap<String, (String, String)>> {
+    UPDATE_ETAG_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn last_checked_update_cache() -> &'static std::sync::Mutex<(
+    Option<(std::time::Instant, DesktopUpdateInfo)>,
+    Option<(std::time::Instant, DesktopUpdateInfo)>,
+)> {
+    LAST_CHECKED_UPDATE_CACHE.get_or_init(|| std::sync::Mutex::new((None, None)))
+}
+
+fn remember_checked_update(channel: UpdateChannel, info: &DesktopUpdateInfo) {
+    if let Ok(mut guard) = last_checked_update_cache().lock() {
+        let entry = Some((std::time::Instant::now(), info.clone()));
+        match channel {
+            UpdateChannel::Stable => guard.0 = entry,
+            UpdateChannel::Beta => guard.1 = entry,
+        }
+    }
+}
+
+fn take_recent_checked_update(channel: UpdateChannel, expected_version: &str) -> Option<DesktopUpdateInfo> {
+    let guard = last_checked_update_cache().lock().ok()?;
+    let slot = match channel {
+        UpdateChannel::Stable => &guard.0,
+        UpdateChannel::Beta => &guard.1,
+    };
+    let (at, info) = slot.as_ref()?;
+    if at.elapsed() > std::time::Duration::from_secs(900) {
+        return None;
+    }
+    if info.latest_version.trim() == expected_version.trim() && valid_sha256(info.sha256.trim()) {
+        Some(info.clone())
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateChannel {
@@ -1450,53 +1511,97 @@ fn is_transient_update_download_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
-async fn stream_download_once_and_hash(
+fn hash_file_sha256(path: &std::path::Path) -> Result<(u64, String), String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("无法打开已下载安装包进行校验: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)
+            .map_err(|e| format!("读取安装包校验失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok((total, hex))
+}
+
+async fn stream_download_once_with_resume(
     client: &reqwest::Client,
     url: &str,
-    dest_path: &std::path::Path,
+    part_path: &std::path::Path,
     on_progress: &mut impl FnMut(u64, u64),
-) -> Result<(u64, String), (String, bool)> {
-    let resp = client
-        .get(url)
-        .header("Cache-Control", "no-cache")
+) -> Result<u64, (String, bool)> {
+    let resume_from = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url).header("Cache-Control", "no-cache");
+    if resume_from > 0 {
+        req = req.header("Range", format!("bytes={resume_from}-"));
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| (format!("无法连接安装包下载源: {e}"), true))?;
 
     let status = resp.status();
-    if !status.is_success() {
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+        return Ok(resume_from);
+    }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
         return Err((
             format!("安装包下载失败 (HTTP {})", status.as_u16()),
             is_transient_update_download_status(status),
         ));
     }
 
-    let total_bytes = resp.content_length().unwrap_or(0);
-    on_progress(0, total_bytes);
+    let appending = status == reqwest::StatusCode::PARTIAL_CONTENT && resume_from > 0;
+    let content_len = resp.content_length().unwrap_or(0);
+    let total_bytes = if appending && content_len > 0 {
+        resume_from.saturating_add(content_len)
+    } else {
+        content_len
+    };
+    let mut downloaded: u64 = if appending { resume_from } else { 0 };
+    on_progress(downloaded, total_bytes);
 
-    let mut file = std::fs::File::create(dest_path)
-        .map_err(|e| (format!("无法创建本地安装包文件: {e}"), false))?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
+    let mut file = if appending {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(part_path)
+            .map_err(|e| (format!("无法续写本地安装包缓存: {e}"), false))?
+    } else {
+        std::fs::File::create(part_path)
+            .map_err(|e| (format!("无法创建本地安装包文件: {e}"), false))?
+    };
+
     let mut last_emit = std::time::Instant::now();
     let mut stream = resp.bytes_stream();
+    let chunk_timeout = std::time::Duration::from_secs(35);
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(dest_path);
+    loop {
+        let next_chunk = match tokio::time::timeout(chunk_timeout, stream.next()).await {
+            Ok(Some(Ok(c))) => c,
+            Ok(Some(Err(e))) => {
+                let _ = std::io::Write::flush(&mut file);
                 return Err((format!("下载数据包中断: {e}"), true));
             }
+            Ok(None) => break,
+            Err(_) => {
+                let _ = std::io::Write::flush(&mut file);
+                return Err(("下载数据流超时，正在尝试断点续传".to_string(), true));
+            }
         };
-        if let Err(e) = std::io::Write::write_all(&mut file, &chunk) {
+        if let Err(e) = std::io::Write::write_all(&mut file, &next_chunk) {
             drop(file);
-            let _ = std::fs::remove_file(dest_path);
+            let _ = std::fs::remove_file(part_path);
             return Err((format!("写入本地安装包失败: {e}"), false));
         }
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
+        downloaded += next_chunk.len() as u64;
 
         if last_emit.elapsed() >= std::time::Duration::from_millis(80) {
             on_progress(downloaded, total_bytes);
@@ -1505,15 +1610,12 @@ async fn stream_download_once_and_hash(
     }
     if let Err(e) = std::io::Write::flush(&mut file) {
         drop(file);
-        let _ = std::fs::remove_file(dest_path);
+        let _ = std::fs::remove_file(part_path);
         return Err((format!("刷新安装包缓存失败: {e}"), false));
     }
     drop(file);
     on_progress(downloaded, total_bytes.max(downloaded));
-
-    let digest_bytes = hasher.finalize();
-    let actual_hex: String = digest_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok((downloaded, actual_hex))
+    Ok(downloaded)
 }
 
 async fn stream_download_and_verify_sha256(
@@ -1524,26 +1626,45 @@ async fn stream_download_and_verify_sha256(
 ) -> Result<(u64, String), String> {
     let expected = require_update_sha256(expected_sha256)?;
     let client = build_update_http_client(600)?;
+    let part_path = dest_path.with_extension(
+        dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("{e}.part"))
+            .unwrap_or_else(|| "part".to_string()),
+    );
 
-    const MAX_ATTEMPTS: usize = 2;
+    const MAX_ATTEMPTS: usize = 3;
     let mut attempt = 0;
-    let (downloaded, actual_hex) = loop {
+    loop {
         attempt += 1;
-        match stream_download_once_and_hash(&client, url, dest_path, &mut on_progress).await {
-            Ok(ok) => break ok,
+        match stream_download_once_with_resume(&client, url, &part_path, &mut on_progress).await {
+            Ok(_) => break,
             Err((err, retryable)) if retryable && attempt < MAX_ATTEMPTS => {
-                let _ = std::fs::remove_file(dest_path);
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(700 * (attempt as u64))).await;
                 let _ = err;
             }
             Err((err, _)) => return Err(err),
         }
-    };
+    }
 
+    let (downloaded, actual_hex) = hash_file_sha256(&part_path)?;
     if !actual_hex.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(&part_path);
         let _ = std::fs::remove_file(dest_path);
         return Err("安装包 SHA-256 完整性校验不一致，已安全拦截安装".to_string());
     }
+
+    if dest_path.exists() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    std::fs::rename(&part_path, dest_path).or_else(|_| {
+        std::fs::copy(&part_path, dest_path)
+            .map(|_| {
+                let _ = std::fs::remove_file(&part_path);
+            })
+            .map_err(|e| format!("无法保存已校验安装包: {e}"))
+    })?;
 
     Ok((downloaded, actual_hex))
 }
@@ -1687,54 +1808,306 @@ async fn hydrate_and_parse_github_release(
     parsed
 }
 
-#[tauri::command]
-async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let (target_os, arch, arch_tag) = current_desktop_target();
+fn parse_static_manifest_for_desktop_channel(
+    manifest: &serde_json::Value,
+    current_version: &str,
+    target_os: &str,
+    arch: &str,
+    beta_channel: bool,
+) -> Option<DesktopUpdateInfo> {
+    let rel_obj = if beta_channel {
+        manifest.get("beta").or_else(|| {
+            (manifest.get("prerelease").and_then(|v| v.as_bool()) == Some(true)
+                && manifest.get("assets").and_then(|v| v.as_array()).is_some())
+            .then_some(manifest)
+        })?
+    } else {
+        manifest.get("stable").or_else(|| {
+            (manifest.get("prerelease").and_then(|v| v.as_bool()) != Some(true)
+                && manifest.get("assets").and_then(|v| v.as_array()).is_some())
+            .then_some(manifest)
+        })?
+    };
+    let windows_install_kind = detect_windows_install_kind();
+    let parsed = parse_github_release_for_desktop_channel(
+        rel_obj,
+        None,
+        None,
+        current_version,
+        target_os,
+        arch,
+        windows_install_kind,
+        beta_channel,
+    );
+    if parsed.latest_version.trim().is_empty() {
+        return None;
+    }
+    if parsed.has_update
+        && ((parsed.zip_url.is_empty() && parsed.dmg_url.is_empty())
+            || !valid_sha256(parsed.sha256.trim()))
+    {
+        return None;
+    }
+    Some(parsed)
+}
 
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let req_url = format!("{GITHUB_LATEST_RELEASE_API}?_t={ts}");
+fn synthesize_release_value_from_sums(tag: &str, sums_raw: &str) -> Option<serde_json::Value> {
+    let clean_tag = tag.trim();
+    if clean_tag.is_empty()
+        || !clean_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let mut assets = Vec::new();
+    for line in sums_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() < 66 {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(sha) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else { continue };
+        if !valid_sha256(sha) {
+            continue;
+        }
+        let fname = raw_name
+            .trim_start_matches('*')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if fname.is_empty()
+            || !fname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
+        assets.push(serde_json::json!({
+            "name": fname,
+            "size": 0,
+            "browser_download_url": format!("{GITHUB_RELEASES_PAGE}/download/{clean_tag}/{fname}"),
+            "digest": format!("sha256:{}", sha.to_ascii_lowercase()),
+        }));
+    }
+    if assets.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "tag_name": clean_tag,
+        "prerelease": clean_tag.trim_start_matches('v').contains('-'),
+        "draft": false,
+        "assets": assets,
+    }))
+}
 
-    let client = build_update_http_client(12)?;
-    let resp = client
-        .get(&req_url)
-        .header("Accept", "application/vnd.github+json")
+async fn try_fetch_desktop_update_via_static_or_redirect(
+    client: &reqwest::Client,
+    current_version: &str,
+    target_os: &str,
+    arch: &str,
+    beta_channel: bool,
+) -> Option<DesktopUpdateInfo> {
+    let manifest_urls: &[&str] = if beta_channel {
+        &[PAGES_STATIC_UPDATE_MANIFEST_URL]
+    } else {
+        &[
+            PAGES_STATIC_UPDATE_MANIFEST_URL,
+            RELEASE_ASSET_STATIC_UPDATE_MANIFEST_URL,
+        ]
+    };
+    for &m_url in manifest_urls {
+        if let Ok(resp) = client
+            .get(m_url)
+            .header("Cache-Control", "no-cache")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(parsed) = parse_static_manifest_for_desktop_channel(
+                        &val,
+                        current_version,
+                        target_os,
+                        arch,
+                        beta_channel,
+                    ) {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    if beta_channel {
+        return None;
+    }
+    let no_redir_builder = reqwest::Client::builder()
+        .user_agent(concat!("Lindo-Desktop/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(8));
+    let no_redir_client = apply_desktop_system_proxy(no_redir_builder).build().ok()?;
+    let redir_resp = no_redir_client
+        .get(GITHUB_LATEST_RELEASE_REDIRECT_URL)
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .ok()?;
+    if !redir_resp.status().is_redirection() {
+        return None;
+    }
+    let loc = redir_resp
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    let tag = loc
+        .split_once("/releases/tag/")?
+        .1
+        .split(['?', '#'])
+        .next()?
+        .trim_matches('/');
+    if tag.is_empty() {
+        return None;
+    }
+    let sums_url = format!("{GITHUB_RELEASES_PAGE}/download/{tag}/SHA256SUMS.txt");
+    let sums_resp = client
+        .get(&sums_url)
         .header("Cache-Control", "no-cache")
         .send()
         .await
-        .map_err(|e| format!("连接 GitHub Release 失败，请检查网络后重试: {e}"))?;
-
-    let http_code = resp.status().as_u16();
-
-    // HTTP 404 on `/releases/latest` means the repository has not published any Release yet -> cleanly report up-to-date!
-    if http_code == 404 {
-        return Ok(empty_update_info(current_version, arch_tag));
+        .ok()?;
+    if !sums_resp.status().is_success() {
+        return None;
     }
+    let sums_raw = sums_resp.text().await.ok()?;
+    let synth_release = synthesize_release_value_from_sums(tag, &sums_raw)?;
+    let latest_meta = match client
+        .get(format!("{GITHUB_RELEASES_PAGE}/download/{tag}/latest.json"))
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+        _ => None,
+    };
+    let parsed = parse_github_release_for_desktop_channel(
+        &synth_release,
+        latest_meta.as_ref(),
+        Some(&sums_raw),
+        current_version,
+        target_os,
+        arch,
+        detect_windows_install_kind(),
+        false,
+    );
+    if parsed.has_update
+        && ((parsed.zip_url.is_empty() && parsed.dmg_url.is_empty())
+            || !valid_sha256(parsed.sha256.trim()))
+    {
+        return None;
+    }
+    Some(parsed)
+}
 
+async fn fetch_github_api_json_with_etag(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<Option<String>, String> {
+    let cached = update_etag_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(base_url).cloned());
+    let req_url = if cached.is_some() {
+        base_url.to_string()
+    } else {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        format!("{base_url}{sep}_t={ts}")
+    };
+    let mut req = client
+        .get(&req_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some((ref etag, _)) = cached {
+        req = req.header("If-None-Match", etag);
+    } else {
+        req = req.header("Cache-Control", "no-cache");
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接 GitHub Release 失败，请检查网络后重试: {e}"))?;
+    let http_code = resp.status().as_u16();
+    if http_code == 404 {
+        return Ok(None);
+    }
+    if http_code == 304 {
+        if let Some((_, body)) = cached {
+            return Ok(Some(body));
+        }
+    }
     if !(200..300).contains(&http_code) {
         return Err(format!(
             "GitHub Release 接口响应异常 (HTTP {http_code})，请稍后再试"
         ));
     }
-
-    let release: serde_json::Value = resp
-        .json()
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let text = resp
+        .text()
         .await
-        .map_err(|_| "GitHub Release 数据解析失败".to_string())?;
+        .map_err(|_| "GitHub Release 数据读取失败".to_string())?;
+    if let Some(tag_val) = etag {
+        if let Ok(mut guard) = update_etag_cache().lock() {
+            guard.insert(base_url.to_string(), (tag_val, text.clone()));
+        }
+    }
+    Ok(Some(text))
+}
 
-    let parsed = hydrate_and_parse_github_release(
+#[tauri::command]
+async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let (target_os, arch, arch_tag) = current_desktop_target();
+
+    let client = build_update_http_client(12)?;
+    let parsed = if let Some(via_static) = try_fetch_desktop_update_via_static_or_redirect(
         &client,
-        &release,
         &current_version,
         target_os,
         arch,
         false,
     )
-    .await;
+    .await
+    {
+        via_static
+    } else {
+        let Some(raw_body) = fetch_github_api_json_with_etag(&client, GITHUB_LATEST_RELEASE_API).await? else {
+            return Ok(empty_update_info(current_version, arch_tag));
+        };
+        let release: serde_json::Value = serde_json::from_str(&raw_body)
+            .map_err(|_| "GitHub Release 数据解析失败".to_string())?;
+        hydrate_and_parse_github_release(
+            &client,
+            &release,
+            &current_version,
+            target_os,
+            arch,
+            false,
+        )
+        .await
+    };
 
+    remember_checked_update(UpdateChannel::Stable, &parsed);
     if !parsed.has_update {
         if let (Ok(_idle), Some(home)) = (INSTALL_LOCK.try_lock(), dirs::home_dir().or_else(dirs::cache_dir)) {
             let updates_dir = home.join(".lindo").join("updates");
@@ -1750,41 +2123,32 @@ async fn check_beta_app_update() -> Result<DesktopUpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let (target_os, arch, arch_tag) = current_desktop_target();
 
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let req_url = format!("{GITHUB_RELEASES_LIST_API}?per_page=20&_t={ts}");
-
     let client = build_update_http_client(12)?;
-    let resp = client
-        .get(&req_url)
-        .header("Accept", "application/vnd.github+json")
-        .header("Cache-Control", "no-cache")
-        .send()
-        .await
-        .map_err(|e| format!("连接 GitHub Release 失败，请检查网络后重试: {e}"))?;
+    if let Some(via_static) = try_fetch_desktop_update_via_static_or_redirect(
+        &client,
+        &current_version,
+        target_os,
+        arch,
+        true,
+    )
+    .await
+    {
+        remember_checked_update(UpdateChannel::Beta, &via_static);
+        return Ok(via_static);
+    }
 
-    let http_code = resp.status().as_u16();
-    if http_code == 404 {
+    let list_url = format!("{GITHUB_RELEASES_LIST_API}?per_page=20");
+    let Some(raw_body) = fetch_github_api_json_with_etag(&client, &list_url).await? else {
         return Ok(empty_update_info(current_version, arch_tag));
-    }
-    if !(200..300).contains(&http_code) {
-        return Err(format!(
-            "GitHub Release 接口响应异常 (HTTP {http_code})，请稍后再试"
-        ));
-    }
-
-    let releases: Vec<serde_json::Value> = resp
-        .json()
-        .await
+    };
+    let releases: Vec<serde_json::Value> = serde_json::from_str(&raw_body)
         .map_err(|_| "GitHub Release 数据解析失败".to_string())?;
 
     let Some(latest_beta) = select_latest_beta_release(&releases) else {
         return Ok(empty_update_info(current_version, arch_tag));
     };
 
-    Ok(hydrate_and_parse_github_release(
+    let parsed = hydrate_and_parse_github_release(
         &client,
         latest_beta,
         &current_version,
@@ -1792,7 +2156,9 @@ async fn check_beta_app_update() -> Result<DesktopUpdateInfo, String> {
         arch,
         true,
     )
-    .await)
+    .await;
+    remember_checked_update(UpdateChannel::Beta, &parsed);
+    Ok(parsed)
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -2324,7 +2690,7 @@ fn build_unique_update_filename(
 /// Best-effort cleanup of stale update cache entries: ignores individual locked files
 /// (e.g. Windows Defender / antivirus scanners or a previously opened installer handle)
 /// so new updates are never blocked by stale locks.
-fn clean_stale_update_entries(base_dir: &Path) {
+fn clean_stale_update_entries_preserving(base_dir: &Path, preserve_prefix: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(base_dir) else {
         return;
     };
@@ -2333,16 +2699,37 @@ fn clean_stale_update_entries(base_dir: &Path) {
         if path.is_dir() {
             let _ = std::fs::remove_dir_all(&path);
         } else {
+            if let Some(prefix) = preserve_prefix {
+                if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with(prefix) && fname.ends_with(".part") {
+                        continue;
+                    }
+                }
+            }
             let _ = std::fs::remove_file(&path);
         }
     }
 }
 
+fn clean_stale_update_entries(base_dir: &Path) {
+    clean_stale_update_entries_preserving(base_dir, None);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn prepare_update_cache_dir(base_dir: &Path) -> Result<(), String> {
     if base_dir.is_file() {
         let _ = std::fs::remove_file(base_dir);
     } else if base_dir.is_dir() {
         clean_stale_update_entries(base_dir);
+    }
+    std::fs::create_dir_all(base_dir).map_err(|e| format!("无法创建更新缓存目录: {e}"))
+}
+
+fn prepare_update_cache_dir_preserving(base_dir: &Path, preserve_prefix: &str) -> Result<(), String> {
+    if base_dir.is_file() {
+        let _ = std::fs::remove_file(base_dir);
+    } else if base_dir.is_dir() {
+        clean_stale_update_entries_preserving(base_dir, Some(preserve_prefix));
     }
     std::fs::create_dir_all(base_dir).map_err(|e| format!("无法创建更新缓存目录: {e}"))
 }
@@ -2422,9 +2809,13 @@ async fn download_and_install_update(
 ) -> Result<String, String> {
     let parsed_channel = UpdateChannel::from_opt(channel.as_deref())?;
     let _install = INSTALL_LOCK.try_lock().map_err(|_| "更新正在进行中")?;
-    let release = match parsed_channel {
-        UpdateChannel::Stable => check_app_update().await?,
-        UpdateChannel::Beta => check_beta_app_update().await?,
+    let release = if let Some(cached) = take_recent_checked_update(parsed_channel, &expected_version) {
+        cached
+    } else {
+        match parsed_channel {
+            UpdateChannel::Stable => check_app_update().await?,
+            UpdateChannel::Beta => check_beta_app_update().await?,
+        }
     };
     let (target_url, expected_sha256) = install_asset(&release, &expected_version)?;
 
@@ -2433,19 +2824,16 @@ async fn download_and_install_update(
         .next()
         .unwrap_or(target_url)
         .to_ascii_lowercase();
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
     let pid = std::process::id();
-    let pkg_filename = build_unique_update_filename(target_url, &expected_version, ts_ms, pid);
+    let pkg_filename = build_unique_update_filename(target_url, &expected_version, 0, pid);
+    let preserve_prefix = format!("Lindo-{expected_version}-");
 
     let base_dir = dirs::home_dir()
         .or_else(dirs::cache_dir)
         .ok_or_else(|| "无法定位本地更新缓存目录".to_string())?
         .join(".lindo")
         .join("updates");
-    prepare_update_cache_dir(&base_dir)?;
+    prepare_update_cache_dir_preserving(&base_dir, &preserve_prefix)?;
 
     let pkg_path = base_dir.join(&pkg_filename);
     bridge::emit_diag(
@@ -2584,8 +2972,12 @@ async fn download_and_install_update(
         let target = find_running_macos_app_bundle().filter(|path| !path.starts_with("/Volumes"));
         let stage = target.as_deref().and_then(Path::parent)
             .and_then(|parent| macos_update::staging_dir(parent).ok());
+        let extract_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
         let extract_dir = stage.as_ref().map(|dir| dir.path().to_owned())
-            .unwrap_or_else(|| base_dir.join(format!("extracted-{ts_ms}-{pid}")));
+            .unwrap_or_else(|| base_dir.join(format!("extracted-{extract_ts_ms}-{pid}")));
         std::fs::create_dir_all(&extract_dir).map_err(|e| format!("无法创建解压目录: {e}"))?;
         let status = tokio::process::Command::new("/usr/bin/ditto")
             .args(["-x", "-k"]).arg(&pkg_path).arg(&extract_dir).status().await
@@ -4481,6 +4873,7 @@ pub fn run() {
             bootstrap_state,
             site_request,
             site_upload,
+            cancel_site_upload,
             read_clipboard_media,
             read_dropped_files,
             site_fetch_media,

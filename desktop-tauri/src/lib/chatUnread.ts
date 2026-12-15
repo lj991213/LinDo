@@ -66,6 +66,24 @@ export function useDirectChatUnread(userId: number | undefined, username: string
   const [failure, setFailure] = useState("");
   const [deferredOwner, defer] = useState("");
   const [snapshot, setSnapshot] = useState({ owner: "", unread: false, channels: [] as Channel[] });
+  const upsertChannel = useCallback((rawChannel: unknown) => {
+    if (!owner || !userId || !rawChannel || typeof rawChannel !== "object") return;
+    const chId = Number((rawChannel as { id?: unknown }).id || 0);
+    if (!(chId > 0)) return;
+    const parsed = channelRows(
+      {
+        direct_message_channels: [rawChannel],
+        tracking: { channel_tracking: { [String(chId)]: { unread_count: 0 } } },
+      },
+      userId
+    )?.[0];
+    if (!parsed) return;
+    setSnapshot((prev) => ({
+      owner: prev.owner || owner,
+      unread: prev.unread,
+      channels: [parsed, ...(prev.owner === owner ? prev.channels.filter((c) => c.id !== parsed.id) : [])],
+    }));
+  }, [owner, userId]);
   useEffect(() => {
     if (!owner || !userId || paused) {
       if (!owner) {
@@ -188,5 +206,7 @@ export function useDirectChatUnread(userId: number | undefined, username: string
     retry: () => { if (failed && !paused) retry.current?.(); },
   };
   const unread = ready && snapshot.channels.some(c => c.direct && remainingUnread(c, receipts.confirmed.get(c.id)) > 0);
-  return ready ? { ...snapshot, unread, updates, chatList } : { unread: false, channels: [], updates: {}, chatList };
+  return ready
+    ? { ...snapshot, unread, updates, chatList, upsertChannel }
+    : { unread: false, channels: [], updates: {}, chatList, upsertChannel };
 }

@@ -73,6 +73,9 @@ function Empty({ title, hint, children }: { title: string; hint?: string; childr
 
 export function ChatWorkspace({ username, initial, channels, chatList, updates, onWeb, onClose, onVerify, verifyNeeded, lastVerifiedAtMs = null }: Props) {
   const [id, select] = useState(initial);
+  useEffect(() => {
+    if (initial !== undefined) select(initial);
+  }, [initial]);
   const [filter, pick] = useState<typeof filters[number]>("全部");
   const [query, search] = useState("");
   const [files, setFiles] = useState<Record<number, ChatFile | undefined>>({});

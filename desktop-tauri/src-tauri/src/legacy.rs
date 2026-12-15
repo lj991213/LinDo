@@ -191,6 +191,16 @@ pub struct UserPreferences {
     #[serde(default = "default_true")]
     pub compact_adjacent_reply_quote: bool,
     #[serde(default)]
+    pub flat_post_stream_layout: bool,
+    #[serde(default)]
+    pub quick_silent_bookmark: bool,
+    #[serde(default = "default_true")]
+    pub show_post_signatures: bool,
+    #[serde(default = "default_true")]
+    pub play_animated_signatures: bool,
+    #[serde(default)]
+    pub mouse_side_button_toggle_feed: bool,
+    #[serde(default)]
     pub floating_refresh_button: bool,
     #[serde(default = "default_floating_refresh_edge")]
     pub floating_refresh_edge: String,
@@ -290,6 +300,11 @@ impl Default for UserPreferences {
             expand_floor_replies_by_default: false,
             show_exact_post_time: false,
             compact_adjacent_reply_quote: true,
+            flat_post_stream_layout: false,
+            quick_silent_bookmark: false,
+            show_post_signatures: true,
+            play_animated_signatures: true,
+            mouse_side_button_toggle_feed: false,
             floating_refresh_button: false,
             floating_refresh_edge: default_floating_refresh_edge(),
             floating_refresh_y_ratio: default_floating_refresh_y_ratio(),

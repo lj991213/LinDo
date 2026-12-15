@@ -2341,7 +2341,12 @@ internal fun LinDoApp(
     val openTabs = remember(keepOpenTopics, currentUser?.username, isAuthorized) {
         if (keepOpenTopics) OpenTopicTabs() else null
     }
-    var resumedTabView by remember(openTabs) { mutableStateOf<OpenTopicView?>(null) }
+    val backStackPositionTracker = remember(currentUser?.username, isAuthorized) { OpenTopicTabs() }
+    val activePositionStore = openTabs ?: backStackPositionTracker
+    val topicBackStack = remember(currentUser?.username, isAuthorized) {
+        TopicReaderBackStack<MobileDetailReturnSheet>()
+    }
+    var resumedTabView by remember(openTabs, backStackPositionTracker) { mutableStateOf<OpenTopicView?>(null) }
     LaunchedEffect(keepOpenTopics) {
         activeTopicSummary?.let { openTabs?.open(it) }
     }
@@ -3162,7 +3167,9 @@ internal fun LinDoApp(
         returnSheet: MobileDetailReturnSheet? = null,
         resumeTab: Boolean = false,
         focusPostFooter: Boolean = false,
-        automaticRecovery: Boolean = false
+        automaticRecovery: Boolean = false,
+        pushBackStack: Boolean = false,
+        explicitRestoredView: OpenTopicView? = null
     ) {
         if (topic.id <= 0) return
         if (!isAuthorized && topic.categoryId > 0) {
@@ -3200,10 +3207,25 @@ internal fun LinDoApp(
                     returnSheet = returnSheet,
                     resumeTab = resumeTab,
                     automaticRecovery = automaticRecovery,
-                    focusPostFooter = focusPostFooter
+                    focusPostFooter = focusPostFooter,
+                    pushBackStack = pushBackStack,
+                    explicitRestoredView = explicitRestoredView
                 )
             }
             return
+        }
+        val prevActive = activeTopicSummary
+        if (pushBackStack && prevActive != null && prevActive.id != topic.id) {
+            topicBackStack.push(
+                TopicReaderBackStack.Entry(
+                    summary = prevActive,
+                    view = activePositionStore.view(prevActive.id),
+                    floor = activePositionStore.floor(prevActive.id),
+                    returnSheet = mobileDetailReturnSheet
+                )
+            )
+        } else if (explicitRestoredView == null && !pushBackStack && !isManualRetry && !automaticRecovery && prevActive?.id != topic.id) {
+            topicBackStack.clear()
         }
         val effectiveTargetFloor = targetPostNumber?.takeIf { it > 0 } ?: if (focusPostFooter) 1 else null
         val openFloorPlan = do_.linux.lindo.core.site.resolveTopicOpenFloor(
@@ -3223,6 +3245,10 @@ internal fun LinDoApp(
         readerManuallyCollapsed = false
         readerManuallyExpanded = false
         openTabs?.open(topic)
+        if (openTabs == null) {
+            backStackPositionTracker.retainOnly(setOf(topic.id) + topicBackStack.topicIds())
+            backStackPositionTracker.open(topic)
+        }
         val hadDetailError = activeTopicSummary?.id == topic.id && activeTopicDetail?.loadError != null
         val wasMobileShowingDetail = mobileShowingDetail
         detailLoadJob?.cancel()
@@ -3232,10 +3258,12 @@ internal fun LinDoApp(
             mobileDetailReturnSheet = null
         } else if (returnSheet != null) {
             mobileDetailReturnSheet = returnSheet
+        } else if (explicitRestoredView != null || pushBackStack) {
+            // Preserve existing mobileDetailReturnSheet across in-reader back stack transitions
         } else if (!wasMobileShowingDetail) {
             mobileDetailReturnSheet = null
         }
-        val savedView = if (resumeTab) openTabs?.view(topic.id) else null
+        val savedView = explicitRestoredView ?: if (resumeTab) openTabs?.view(topic.id) else null
         resumedTabView = savedView
         if (savedView != null) {
             targetFloorJumpNonce++
@@ -3383,16 +3411,35 @@ internal fun LinDoApp(
         }
     }
 
+    fun popTopicBackStack(): Boolean {
+        if (!topicBackStack.isNotEmpty) return false
+        readerComposerExitInterceptor.guardNavigation {
+            val prev = topicBackStack.pop() ?: return@guardNavigation
+            mobileDetailReturnSheet = prev.returnSheet
+            openTopic(
+                topic = prev.summary,
+                targetPostNumber = if (prev.view == null) prev.floor else null,
+                bypassComposerGuard = true,
+                returnSheet = prev.returnSheet,
+                explicitRestoredView = prev.view
+            )
+        }
+        return true
+    }
+
     fun closeTopic(id: Int) {
         if (activeTopicSummary?.id != id) {
             openTabs?.remove(id)
+            topicBackStack.removeTopic(id)
             return
         }
         readerComposerExitInterceptor.guardNavigation {
+            topicBackStack.clear()
             val topics = openTabs?.topics
             val index = topics?.indexOfFirst { it.id == id } ?: -1
             val neighbour = if (topics != null && index >= 0) topics.getOrNull(index + 1) ?: topics.getOrNull(index - 1) else null
             openTabs?.remove(id)
+            if (openTabs == null) backStackPositionTracker.clearAll()
             if (neighbour != null) {
                 openTopic(neighbour, bypassComposerGuard = true, resumeTab = true)
             } else {
@@ -3410,11 +3457,52 @@ internal fun LinDoApp(
         }
     }
 
+    var showCloseAllTabsConfirm by remember { mutableStateOf(false) }
+    fun performCloseAllTopics() {
+        readerComposerExitInterceptor.guardNavigation {
+            topicBackStack.clear()
+            openTabs?.clearAll()
+            backStackPositionTracker.clearAll()
+            readerClosed = true
+            detailLoadJob?.cancel()
+            resumedTabView = null
+            activeTopicSummary = null
+            activeTopicDetail = null
+            activeTargetPostNumber = null
+            isLoadingDetail = false
+            isFeedPaneCollapsed = false
+            collapseEmptyReaderPane()
+            if (mobileShowingDetail) closeMobileTopicDetail()
+        }
+    }
+    fun requestCloseAllTopics() {
+        val openIds = openTabs?.topics?.mapTo(hashSetOf()) { it.id }.orEmpty()
+        if (openIds.isEmpty()) return
+        val owner = currentUser?.username.orEmpty()
+        val hasSavedDraft = owner.isNotBlank() &&
+            do_.linux.lindo.core.compose.LocalComposerDrafts.all(owner).any { d ->
+                d.topicId != null && d.topicId in openIds && d.hasContent
+            }
+        if (hasSavedDraft) {
+            showCloseAllTabsConfirm = true
+        } else {
+            performCloseAllTopics()
+        }
+    }
+
     val closeSingleTopic: (() -> Unit)? = activeTopicSummary?.takeUnless { keepOpenTopics }?.let { topic ->
         { closeTopic(topic.id) }
     }
     val topicBar: (@Composable (Int?) -> Unit)? = openTabs?.let { tabs ->
-        { activeId -> OpenTopicBar(tabs, activeId, select = { openTopic(it, resumeTab = true) }, close = ::closeTopic) }
+        { activeId ->
+            OpenTopicBar(
+                tabs = tabs,
+                activeId = activeId,
+                select = { openTopic(it, resumeTab = true) },
+                close = ::closeTopic,
+                closeAll = ::requestCloseAllTopics
+            )
+        }
     }
 
     fun switchMainTabSafely(targetTab: MainTab, fromNavigation: Boolean = true) {
@@ -3870,6 +3958,7 @@ internal fun LinDoApp(
             val resume = guestReturn.waiting?.takeIf { !switchedUser && activeTopicSummary?.id == it.topic &&
                 (mobileShowingDetail || isWideLayout) }
             val recipient = guestReturn.resumeRecipient(nowUsername, switchedUser)
+            val chatTarget = guestReturn.resumeDirectChatRecipient(nowUsername, switchedUser)
             if (recipient != null) {
                 inspectedUsername = null
                 returnToGlobalSearchAfterInspect = false
@@ -3877,6 +3966,13 @@ internal fun LinDoApp(
                 pmStart = null
                 pmInitialRecipient = recipient
                 showPrivateMessagesSheet = true
+            } else if (chatTarget != null) {
+                inspectedUsername = null
+                returnToGlobalSearchAfterInspect = false
+                scope.launch {
+                    runCatching { LinuxDoRepository.openOrCreateDirectChatChannel(chatTarget) }
+                        .onSuccess { created -> community.openDirectChannel(created) }
+                }
             }
             if (!switchedUser && guestReturn.newTopic) showCreateTopicSheet = true
             if (!switchedUser && guestReturn.restrictedCategory != null) {
@@ -4138,7 +4234,8 @@ internal fun LinDoApp(
         categoryColorHex: String = "",
         forceRefresh: Boolean = false,
         returnSheet: MobileDetailReturnSheet? = null,
-        focusPostFooter: Boolean = false
+        focusPostFooter: Boolean = false,
+        pushBackStack: Boolean = false
     ) {
         if (topicId <= 0) return
         val effectiveTargetFloor = targetPostNumber?.takeIf { it > 0 } ?: if (focusPostFooter) 1 else null
@@ -4202,7 +4299,8 @@ internal fun LinDoApp(
             effectiveTargetFloor,
             bypassCache = forceRefresh,
             returnSheet = returnSheet,
-            focusPostFooter = focusPostFooter
+            focusPostFooter = focusPostFooter,
+            pushBackStack = pushBackStack
         )
     }
 
@@ -4253,7 +4351,7 @@ internal fun LinDoApp(
     var blockedExternalLinkNotice by remember { mutableStateOf<String?>(null) }
 
     // 站内链接原生智能路由：点击帖子内的话题、标签、分类、用户名片链接时直接在 App 原生界面打开，避免跳转 WebView 触发 Cloudflare 验证
-    fun openSmartUrl(rawUrl: String, returnSheet: MobileDetailReturnSheet? = null) {
+    fun openSmartUrl(rawUrl: String, returnSheet: MobileDetailReturnSheet? = null, fromInReaderLink: Boolean = false) {
         resolveFeature(rawUrl)?.let { openFeature(it); return }
         val rawTrimmed = rawUrl.trim()
         if (rawTrimmed.isEmpty()) return
@@ -4286,7 +4384,13 @@ internal fun LinDoApp(
         val topicTarget = parseSmartTopicUrlTarget(trimmed)
         if (topicTarget != null) {
             val (tid, pnum) = topicTarget
-            openTopicById(tid, LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(tid), pnum, returnSheet = returnSheet)
+            openTopicById(
+                tid,
+                LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(tid),
+                pnum,
+                returnSheet = returnSheet,
+                pushBackStack = fromInReaderLink
+            )
             return
         }
         val shortPostId = parseShortPostPermalink(trimmed)
@@ -4294,7 +4398,13 @@ internal fun LinDoApp(
             scope.launch {
                 val loc = LinuxDoRepository.fetchPostLocationById(shortPostId)
                 if (loc != null) {
-                    openTopicById(loc.first, LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(loc.first), loc.second, returnSheet = returnSheet)
+                    openTopicById(
+                        loc.first,
+                        LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(loc.first),
+                        loc.second,
+                        returnSheet = returnSheet,
+                        pushBackStack = fromInReaderLink
+                    )
                 } else {
                     openWebPage(trimmed)
                 }
@@ -4719,6 +4829,10 @@ internal fun LinDoApp(
                 }
                 showAboutSheet -> {
                     showAboutSheet = false
+                    true
+                }
+                topicBackStack.isNotEmpty && ((mobileShowingDetail && !isWideLayout) || (isWideLayout && currentTab == MainTab.HOME && activeTopicSummary != null)) -> {
+                    popTopicBackStack()
                     true
                 }
                 mobileShowingDetail && !isWideLayout -> {
@@ -5727,7 +5841,7 @@ internal fun LinDoApp(
                                                     Box(modifier = readerInnerModifier) {
                                                         CommunityTopicReaderPane(
                                                             openTopicsBar = topicBar,
-                                                            openTabs = openTabs, resumedTabView = resumedTabView,
+                                                            openTabs = activePositionStore, resumedTabView = resumedTabView,
                                                             onCloseTopic = closeSingleTopic,
                                                             pauseLiveUpdates = pauseLiveReplies,
                                                             onLivePosts = ::appendLiveReplies,
@@ -5744,7 +5858,7 @@ internal fun LinDoApp(
                                                             composerExitInterceptor = readerComposerExitInterceptor,
                                                             isLoading = isLoadingDetail,
                                                             enableAnimations = enableAnimations,
-                                                            showBackButton = false,
+                                                            showBackButton = topicBackStack.isNotEmpty,
                                                             navigationDockHeight = navigationDockHeight,
                                                             onFloatingActionsWidth = if (mobileWideNav) ({ readerActionsWidth = it }) else null,
                                                             horizontalCenterInset = effectiveReaderCenterInset,
@@ -5754,7 +5868,7 @@ internal fun LinDoApp(
                                                             } else {
                                                                 null
                                                             },
-                                                            onBack = {},
+                                                            onBack = { popTopicBackStack() },
                                                             onRefresh = {
                                                                 val retryFloor = if (activeTopicDetail?.loadError != null) activeTargetPostNumber else null
                                                                 activeTopicSummary?.let { openTopic(it, retryFloor, isManualRetry = true) }
@@ -5764,7 +5878,7 @@ internal fun LinDoApp(
                                                             onInspectBadge = { inspectedBadge = it },
                                                             onInspectUser = { inspectedUsername = it },
                                                             onSelectTag = { tag -> selectTagExternally(tag) },
-                                                            onOpenWebUrl = { openSmartUrl(it) },
+                                                            onOpenWebUrl = { openSmartUrl(it, fromInReaderLink = true) },
                                                             onRequestLogin = ::showLoginOptions
                                                         )
                                                     }
@@ -5878,7 +5992,7 @@ internal fun LinDoApp(
                         if (mobileShowingDetail && activeTopicSummary != null) {
                             CommunityTopicReaderPane(
                                 openTopicsBar = topicBar,
-                                openTabs = openTabs, resumedTabView = resumedTabView,
+                                openTabs = activePositionStore, resumedTabView = resumedTabView,
                                 onCloseTopic = closeSingleTopic,
                                 pauseLiveUpdates = pauseLiveReplies,
                                 onLivePosts = ::appendLiveReplies,
@@ -5896,7 +6010,7 @@ internal fun LinDoApp(
                                 isLoading = isLoadingDetail,
                                 enableAnimations = enableAnimations,
                                 showBackButton = true,
-                                onBack = ::closeMobileTopicDetail,
+                                onBack = { if (!popTopicBackStack()) closeMobileTopicDetail() },
                                 onRefresh = {
                                     val retryFloor = if (activeTopicDetail?.loadError != null) activeTargetPostNumber else null
                                     activeTopicSummary?.let { openTopic(it, retryFloor, isManualRetry = true) }
@@ -5906,7 +6020,7 @@ internal fun LinDoApp(
                                 onInspectBadge = { inspectedBadge = it },
                                 onInspectUser = { inspectedUsername = it },
                                 onSelectTag = { tag -> selectTagExternally(tag) },
-                                onOpenWebUrl = { openSmartUrl(it) },
+                                onOpenWebUrl = { openSmartUrl(it, fromInReaderLink = true) },
                                 onRequestLogin = ::showLoginOptions
                             )
                         } else {
@@ -6504,6 +6618,33 @@ internal fun LinDoApp(
                                 )
                             }
                         },
+                        onStartDirectChat = { targetUser ->
+                            if (!isAuthorized) {
+                                guestReturn.directChatRecipient = targetUser
+                                requestGuestLogin(
+                                    title = "登录后发起一对一聊天",
+                                    subtitle = "登录 LINUX DO 账号，与 @$targetUser 实时聊天"
+                                )
+                                Result.success(Unit)
+                            } else {
+                                val cached = community.channels.orEmpty().firstOrNull {
+                                    it.direct && it.peer.equals(targetUser, ignoreCase = true)
+                                }
+                                if (cached != null) {
+                                    inspectedUsername = null
+                                    returnToGlobalSearchAfterInspect = false
+                                    community.openDirectChannel(cached)
+                                    Result.success(Unit)
+                                } else {
+                                    runCatching { LinuxDoRepository.openOrCreateDirectChatChannel(targetUser) }
+                                        .map { created ->
+                                            inspectedUsername = null
+                                            returnToGlobalSearchAfterInspect = false
+                                            community.openDirectChannel(created)
+                                        }
+                                }
+                            }
+                        },
                         onSelectTopicId = { tid, title, postNum ->
                             inspectedUsername = null
                             returnToGlobalSearchAfterInspect = false
@@ -6546,6 +6687,20 @@ internal fun LinDoApp(
                         },
                         onOpenSavedAccounts = (::openAccountManagement).takeIf { SavedAccounts.accounts.isNotEmpty() },
                         onDismiss = { guestReturn.clear(); guestLoginPrompt = null }
+                    )
+                }
+
+                if (showCloseAllTabsConfirm) {
+                    val tabCount = openTabs?.topics?.size ?: 0
+                    LinDoConfirmDialog(
+                        title = "关闭全部已打开帖子？",
+                        detail = "部分已打开帖子存在未提交草稿（关闭标签不会删除草稿箱记录），确认关闭全部 $tabCount 篇帖子吗？",
+                        confirmLabel = "关闭全部",
+                        onDismiss = { showCloseAllTabsConfirm = false },
+                        onConfirm = {
+                            showCloseAllTabsConfirm = false
+                            performCloseAllTopics()
+                        }
                     )
                 }
 
@@ -11136,6 +11291,18 @@ internal fun CommunityTopicReaderPane(
                 ?: LinuxDoRepository.cachedTopicBookmarkId(summary.id)
         )
     }
+    var topicBookmarkName by remember(summary.id, detail?.bookmarkName) {
+        mutableStateOf(
+            detail?.bookmarkName
+                ?: detail?.posts?.firstOrNull { it.postNumber == 1 }?.bookmarkName
+        )
+    }
+    var topicBookmarkReminderAt by remember(summary.id, detail?.bookmarkReminderAt) {
+        mutableStateOf(
+            detail?.bookmarkReminderAt
+                ?: detail?.posts?.firstOrNull { it.postNumber == 1 }?.bookmarkReminderAt
+        )
+    }
     val latestDetail by androidx.compose.runtime.rememberUpdatedState(detail)
     var showRemoveBookmark by remember(summary.id) { mutableStateOf(false) }
     var bookmarkBusy by remember(summary.id) { mutableStateOf(false) }
@@ -11180,7 +11347,7 @@ internal fun CommunityTopicReaderPane(
     )
     var revisionPostId by remember(summary.id) { mutableStateOf<Int?>(null) }
     var reactionUsersPostId by remember(summary.id) { mutableStateOf<Int?>(null) }
-    var bookmarkReminderPost by remember(summary.id) { mutableStateOf<PostItemModel?>(null) }
+    var bookmarkEditorTarget by remember(summary.id) { mutableStateOf<BookmarkEditorTarget?>(null) }
     LaunchedEffect(detail, filterMode) {
         if (filterMode == TopicRepliesFilterMode.ALL && detail != null && detail.id == summary.id && detail.posts.isNotEmpty()) {
             cachedAllDetail = detail
@@ -12322,6 +12489,18 @@ internal fun CommunityTopicReaderPane(
             visibleFloorProvider = { visibleFloorState.value },
             totalFloorCount = totalFloorCount,
             onClick = { showFloorNavigator = true },
+            onQuickJumpFloor = { targetFloor ->
+                resumedFloorBanner = null
+                jumpToFloor(targetFloor, exact = targetFloor == 1 || targetFloor >= totalFloorCount)
+            },
+            onJumpToTop = {
+                resumedFloorBanner = null
+                if (posts.any { it.postNumber == 1 }) {
+                    scope.launch { runCatching { readerListState.animateScrollToItem(0) } }
+                } else {
+                    jumpToFloor(1)
+                }
+            },
             modifier = modifier
         )
     }
@@ -12342,6 +12521,17 @@ internal fun CommunityTopicReaderPane(
                 GuestGateScenario.BOOKMARK_TOPIC.titleCopy.text,
                 GuestGateScenario.BOOKMARK_TOPIC.subtitleCopy.text
             ) ?: onRequestLogin()
+            return
+        }
+        if (!CommunityCustomization.preferences.quickSilentBookmark) {
+            bookmarkEditorTarget = BookmarkEditorTarget.fromTopicHeader(
+                topicId = summary.id,
+                detail = detail,
+                isBookmarked = isBookmarked,
+                existingBookmarkId = topicBookmarkId,
+                fallbackName = topicBookmarkName,
+                fallbackReminderAt = topicBookmarkReminderAt
+            )
             return
         }
         if (!bookmarkBusy) {
@@ -13189,7 +13379,7 @@ internal fun CommunityTopicReaderPane(
                                 GuestGateScenario.BOOKMARK_TOPIC.subtitleCopy.text
                             ) ?: onRequestLogin()
                         } else {
-                            bookmarkReminderPost = p
+                            bookmarkEditorTarget = BookmarkEditorTarget.fromPost(p, summary.id)
                         }
                     },
                     onReplyFloor = { targetPost ->
@@ -14000,22 +14190,46 @@ internal fun CommunityTopicReaderPane(
             onDismiss = { reactionUsersPostId = null }
         )
     }
-    bookmarkReminderPost?.let { targetPost ->
-        BookmarkReminderDialog(
-            post = targetPost,
-            onDismiss = { bookmarkReminderPost = null },
+    bookmarkEditorTarget?.let { target ->
+        BookmarkEditorDialog(
+            target = target,
+            accountUsername = UserApiKeyAuthManager.currentUser?.username,
+            knownBookmarkNames = detail?.posts?.map { it.bookmarkName }.orEmpty() + listOfNotNull(detail?.bookmarkName, topicBookmarkName),
+            onDismiss = { bookmarkEditorTarget = null },
             onSaved = { bmId, bmName, bmReminder ->
+                val active = bmId != null && bmId > 0
+                if (target.isTopicLevel || target.postNumber <= 1) {
+                    isBookmarked = active
+                    topicBookmarkId = bmId
+                    topicBookmarkName = if (active) bmName else null
+                    topicBookmarkReminderAt = if (active) bmReminder else null
+                }
                 latestDetail?.let { cur ->
-                    onDetailUpdated(cur.copy(posts = cur.posts.map { p ->
-                        if (p.id == targetPost.id) {
+                    val updatedPosts = cur.posts.map { p ->
+                        val matches = (target.bookmarkableType == "Post" && p.id == target.bookmarkableId) ||
+                            (target.isTopicLevel && p.postNumber == 1)
+                        if (matches) {
                             p.copy(
-                                bookmarkedByMe = bmId != null,
+                                bookmarkedByMe = active,
                                 bookmarkId = bmId,
-                                bookmarkName = bmName,
-                                bookmarkReminderAt = bmReminder
+                                bookmarkName = if (active) bmName else null,
+                                bookmarkReminderAt = if (active) bmReminder else null
                             )
                         } else p
-                    }))
+                    }
+                    onDetailUpdated(
+                        if (target.isTopicLevel || target.postNumber <= 1) {
+                            cur.copy(
+                                bookmarked = active,
+                                bookmarkId = bmId,
+                                bookmarkName = if (active) bmName else null,
+                                bookmarkReminderAt = if (active) bmReminder else null,
+                                posts = updatedPosts
+                            )
+                        } else {
+                            cur.copy(posts = updatedPosts)
+                        }
+                    )
                 }
             }
         )
@@ -14846,42 +15060,6 @@ private fun TopicPmInviteDialog(
             }
         }
     )
-}
-
-@Composable
-private fun TopicFloorCounterButton(
-    enabled: Boolean,
-    fetchingJumpWindow: Boolean,
-    visibleFloorProvider: () -> Int,
-    totalFloorCount: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val palette = LocalPalette.current
-    val currentFloor = visibleFloorProvider()
-    TextButton(
-        modifier = modifier,
-        enabled = enabled,
-        contentPadding = PaddingValues(horizontal = 8.dp),
-        onClick = onClick
-    ) {
-        Text(
-            text = if (fetchingJumpWindow) {
-                LinDoReaderCopy.FLOOR_JUMPING.text
-            } else {
-                LinDoReaderCopy.FLOOR_COUNTER.format(currentFloor, totalFloorCount)
-            },
-            fontSize = 12.sp,
-            color = palette.inkSecondary,
-            maxLines = 1
-        )
-        Icon(
-            imageVector = LinDoIcons.ChevronUp,
-            contentDescription = null,
-            modifier = Modifier.size(15.dp),
-            tint = palette.inkSecondary
-        )
-    }
 }
 
 @Composable
@@ -15840,6 +16018,12 @@ internal fun CommunityPostFloor(
             )
         }
 
+        PostSignatureSection(
+            post = post,
+            enableAnimations = enableAnimations,
+            onOpenLink = onOpenWebUrl
+        )
+
         // 2.2 官方小火箭 Boost 气泡列表 (`discourse-boosts`：气泡与 `+🚀` 统一 28dp 同高且严格垂直居中对齐)
         if (localBoosts.isNotEmpty()) {
             Spacer(modifier = Modifier.height(10.dp))
@@ -16013,7 +16197,8 @@ internal fun CommunityPostFloor(
                     }
                 }
 
-                val effectiveChildReplyCount = if (includeRemoteReplies) maxOf(childReplies.size, post.replyCount) else childReplies.size
+                val flatPostStreamLayout = CommunityCustomization.preferences.flatPostStreamLayout
+                val effectiveChildReplyCount = if (flatPostStreamLayout) 0 else if (includeRemoteReplies) maxOf(childReplies.size, post.replyCount) else childReplies.size
                 if (effectiveChildReplyCount > 0) {
                     if (localReactions.isNotEmpty()) {
                         Text(
@@ -16128,6 +16313,17 @@ internal fun CommunityPostFloor(
                     }
                 }
 
+                if (post.bookmarkedByMe && post.postNumber > 1 && onOpenBookmarkReminder != null) {
+                    IconButton(onClick = { onOpenBookmarkReminder(post) }, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = LinDoIcons.BookmarkFilled,
+                            contentDescription = "编辑书签",
+                            modifier = Modifier.size(16.dp),
+                            tint = palette.brandGold
+                        )
+                    }
+                }
+
                 // 3. 更多操作按钮 (`⋯`)：收纳表情表态、引用、复制链接、编辑、删除等操作
                 Box {
                     Box(
@@ -16212,7 +16408,7 @@ internal fun CommunityPostFloor(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        text = if (post.bookmarkedByMe) "编辑书签提醒" else "收藏并设提醒",
+                                        text = if (post.bookmarkedByMe) "编辑书签" else "收藏本楼",
                                         fontSize = 13.5.sp,
                                         color = palette.inkPrimary
                                     )
@@ -16454,23 +16650,25 @@ internal fun CommunityPostFloor(
             }
         }
 
-        // 4. 点击左下角展开的本楼下属回复线程（已抽取至 PostFloorViews.kt，支持 Map 态点赞/取消点赞 + 远端补拉）
-        PostInlineChildRepliesSection(
-            post = post,
-            childReplies = childReplies,
-            showInlineReplies = showInlineReplies,
-            cache = inlineReplyCache,
-            includeRemoteReplies = includeRemoteReplies,
-            opUsername = opUsername,
-            isTopicArchived = isTopicArchived,
-            enableAnimations = enableAnimations,
-            onJumpToFloorNumber = onJumpToFloorNumber,
-            onInspectUser = onInspectUser,
-            onReplyFloor = onReplyFloor,
-            onRequestLogin = onRequestLogin,
-            highlightedInlineReplyId = highlightedInlineReplyId,
-            forceExpandInlineReplies = forceExpandInlineReplies
-        )
+        // 4. 点击左下角展开的本楼下属回复线程（已抽取至 PostFloorViews.kt，支持 Map 态点赞/取消点赞 + 远端补拉；平铺阅读模式下隐藏）
+        if (!CommunityCustomization.preferences.flatPostStreamLayout) {
+            PostInlineChildRepliesSection(
+                post = post,
+                childReplies = childReplies,
+                showInlineReplies = showInlineReplies,
+                cache = inlineReplyCache,
+                includeRemoteReplies = includeRemoteReplies,
+                opUsername = opUsername,
+                isTopicArchived = isTopicArchived,
+                enableAnimations = enableAnimations,
+                onJumpToFloorNumber = onJumpToFloorNumber,
+                onInspectUser = onInspectUser,
+                onReplyFloor = onReplyFloor,
+                onRequestLogin = onRequestLogin,
+                highlightedInlineReplyId = highlightedInlineReplyId,
+                forceExpandInlineReplies = forceExpandInlineReplies
+            )
+        }
         flagSubmittedHint?.let { msg ->
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -20437,6 +20635,7 @@ internal fun LinDoMarkdownWorkbench(
     enabled: Boolean = true,
     autofocus: Boolean = false,
     onUploadingChange: (Boolean) -> Unit = {},
+    uploadController: MarkdownUploadController? = null,
     defaultEditorHeight: Dp = 260.dp,
     externalViewMode: WorkbenchViewMode? = null,
     restoreKeyboardFromPreview: Boolean = false,
@@ -20654,6 +20853,34 @@ internal fun LinDoMarkdownWorkbench(
     var lastUploadedImage by remember { mutableStateOf<UploadedMediaResult?>(null) }
     // (id, fileName, placeholder, isDone, isError)
     val recentBatchUploads = remember { mutableStateListOf<Pair<String, String>>() }
+    val currentOnUploadingChange by rememberUpdatedState(onUploadingChange)
+    DisposableEffect(uploadController) {
+        if (uploadController != null) {
+            uploadController.onStripAndReset = {
+                val cur = tfvState.value
+                val cleaned = stripUnfinishedUploadPlaceholders(cur.text)
+                if (cleaned != cur.text) {
+                    updateTfv(
+                        cur.copy(
+                            text = cleaned,
+                            selection = TextRange(cleaned.length.coerceAtMost(cur.selection.min))
+                        ),
+                        recordHistory = false
+                    )
+                }
+                activeUploadCount = 0
+                uploadStatusText = null
+                uploadStatusIsError = false
+                recentBatchUploads.clear()
+                currentOnUploadingChange(false)
+            }
+        }
+        onDispose {
+            if (uploadController != null) {
+                uploadController.onStripAndReset = null
+            }
+        }
+    }
     val emojiCatalogVerForInline = LinuxDoEmojiCatalog.catalogVersion
     val debouncedInlineEmojiQuery by rememberDebouncedValue(inlineEmojiQuery.orEmpty(), delayMs = 120L)
     var inlineEmojiCatalogSynced by remember { mutableStateOf(false) }
@@ -20735,20 +20962,33 @@ internal fun LinDoMarkdownWorkbench(
             "正在并发上传 ${batchItems.size} 个文件…"
         }
 
+        val epochAtStart = uploadController?.currentEpoch() ?: 0
         batchItems.forEach { (file, placeholder, safeName) ->
-            scope.launch {
+            var launchedJob: kotlinx.coroutines.Job? = null
+            val job = scope.launch {
                 var uploadErrMsg: String? = null
                 val result = try {
                     LinuxDoRepository.uploadMediaToLinuxDo(file.fileName, file.mimeType, file.bytes)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    if (uploadController == null || uploadController.currentEpoch() == epochAtStart) {
+                        val current = tfvState.value
+                        val cleaned = current.text.replace("\n$placeholder\n", "\n").replace(placeholder, "")
+                        if (cleaned != current.text) {
+                            updateTfv(current.copy(text = cleaned, selection = TextRange(cleaned.length.coerceAtMost(current.selection.min))), recordHistory = false)
+                        }
+                    }
                     throw cancelled
                 } catch (error: Exception) {
                     uploadErrMsg = error.message
                     null
                 } finally {
-                    activeUploadCount = (activeUploadCount - 1).coerceAtLeast(0)
-                    onUploadingChange(activeUploadCount > 0)
+                    launchedJob?.let { uploadController?.unregisterJob(it) }
+                    if (uploadController == null || uploadController.currentEpoch() == epochAtStart) {
+                        activeUploadCount = (activeUploadCount - 1).coerceAtLeast(0)
+                        onUploadingChange(activeUploadCount > 0)
+                    }
                 }
+                if (uploadController != null && uploadController.currentEpoch() != epochAtStart) return@launch
                 val entryIdx = recentBatchUploads.indexOfFirst { it.first == placeholder }
                 if (result == null) {
                     LinDoDiagnosticLogger.warn(
@@ -20777,6 +21017,8 @@ internal fun LinDoMarkdownWorkbench(
                     }
                 }
             }
+            launchedJob = job
+            uploadController?.registerJob(job)
         }
     }
 
@@ -24097,7 +24339,7 @@ internal fun GlobalSearchModalSheet(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
-                                        if (u.trustLevel > 0) {
+                                        u.trustLevel?.let { lv ->
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(4.dp))
@@ -24105,7 +24347,7 @@ internal fun GlobalSearchModalSheet(
                                                     .padding(horizontal = 5.dp, vertical = 1.dp)
                                             ) {
                                                 Text(
-                                                    text = "Lv${u.trustLevel}",
+                                                    text = "Lv$lv",
                                                     fontSize = 10.5.sp,
                                                     color = palette.inkTertiary
                                                 )
@@ -24948,6 +25190,7 @@ private fun UserBookmarksSheet(
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(!browse.loaded) }
+    var editingBookmarkItem by remember { mutableStateOf<UserActivityItem?>(null) }
 
     fun loadMoreBookmarks() {
         if (isLoading || isLoadingMore || !hasMore) return
@@ -24961,6 +25204,7 @@ private fun UserBookmarksSheet(
                 }
                 val nextPage = bookmarkPage + 1
                 val nextBatch = LinuxDoRepository.fetchUserBookmarks(username, page = nextPage)
+                BookmarkTagHistoryStore.ingestBookmarkNames(username, nextBatch.map { it.bookmarkName })
                 val merged = (items + nextBatch).distinctBy { it.id }
                 val added = merged.size - items.size
                 items = merged
@@ -24991,6 +25235,7 @@ private fun UserBookmarksSheet(
                 LinuxDoRepository.prepareForManualRecovery()
             }
             val loaded = LinuxDoRepository.fetchUserBookmarks(username, page = 0)
+            BookmarkTagHistoryStore.ingestBookmarkNames(username, loaded.map { it.bookmarkName })
             items = loaded
             bookmarkPage = 0
             hasMore = loaded.size >= 20
@@ -25085,38 +25330,52 @@ private fun UserBookmarksSheet(
                             activity = item,
                             trailingAction = if (item.id > 0) {
                                 {
-                                    IconButton(
-                                        enabled = !isDeleting,
-                                        onClick = {
-                                            if (item.id !in deletingIds) {
-                                                deleteError = null
-                                                deletingIds = deletingIds + item.id
-                                                scope.launch {
-                                                    try {
-                                                        val ok = LinuxDoRepository.deleteBookmark(item.id)
-                                                        if (ok) {
-                                                            items = items.filterNot { it.id == item.id }
-                                                        } else {
-                                                            deleteError = LinuxDoRepository.lastMutationErrorOr(LinDoMessagesCopy.REMOVE_BOOKMARK_FAILED.text)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            enabled = !isDeleting,
+                                            onClick = { editingBookmarkItem = item },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = LinDoIcons.Edit,
+                                                contentDescription = "编辑书签",
+                                                modifier = Modifier.size(15.dp),
+                                                tint = palette.inkSecondary
+                                            )
+                                        }
+                                        IconButton(
+                                            enabled = !isDeleting,
+                                            onClick = {
+                                                if (item.id !in deletingIds) {
+                                                    deleteError = null
+                                                    deletingIds = deletingIds + item.id
+                                                    scope.launch {
+                                                        try {
+                                                            val ok = LinuxDoRepository.deleteBookmark(item.id)
+                                                            if (ok) {
+                                                                items = items.filterNot { it.id == item.id }
+                                                            } else {
+                                                                deleteError = LinuxDoRepository.lastMutationErrorOr(LinDoMessagesCopy.REMOVE_BOOKMARK_FAILED.text)
+                                                            }
+                                                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                            throw cancelled
+                                                        } catch (error: Exception) {
+                                                            deleteError = error.message ?: LinDoMessagesCopy.REMOVE_BOOKMARK_FAILED.text
+                                                        } finally {
+                                                            deletingIds = deletingIds - item.id
                                                         }
-                                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                                        throw cancelled
-                                                    } catch (error: Exception) {
-                                                        deleteError = error.message ?: LinDoMessagesCopy.REMOVE_BOOKMARK_FAILED.text
-                                                    } finally {
-                                                        deletingIds = deletingIds - item.id
                                                     }
                                                 }
-                                            }
-                                        },
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = LinDoIcons.Trash,
-                                            contentDescription = LinDoMessagesCopy.UNBOOKMARK_DESC.text,
-                                            modifier = Modifier.size(16.dp),
-                                            tint = if (isDeleting) palette.inkTertiary else palette.inkSecondary
-                                        )
+                                            },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = LinDoIcons.Trash,
+                                                contentDescription = LinDoMessagesCopy.UNBOOKMARK_DESC.text,
+                                                modifier = Modifier.size(16.dp),
+                                                tint = if (isDeleting) palette.inkTertiary else palette.inkSecondary
+                                            )
+                                        }
                                     }
                                 }
                             } else null
@@ -25135,6 +25394,29 @@ private fun UserBookmarksSheet(
                     }
                 }
             }
+        }
+        editingBookmarkItem?.let { bmItem ->
+            BookmarkEditorDialog(
+                target = BookmarkEditorTarget.fromActivityItem(bmItem),
+                accountUsername = username,
+                knownBookmarkNames = items.map { it.bookmarkName },
+                onDismiss = { editingBookmarkItem = null },
+                onSaved = { savedId, savedName, savedReminder ->
+                    if (savedId == null || savedId <= 0) {
+                        items = items.filterNot { it.id == bmItem.id }
+                    } else {
+                        items = items.map { cur ->
+                            if (cur.id == bmItem.id) {
+                                cur.copy(
+                                    id = savedId,
+                                    bookmarkName = savedName,
+                                    bookmarkReminderAt = savedReminder
+                                )
+                            } else cur
+                        }
+                    }
+                }
+            )
         }
     }
 }
@@ -25368,11 +25650,17 @@ internal fun UserPrivateMessagesSheet(
     }
     var isSending by remember { mutableStateOf(false) }
     var isUploading by remember { mutableStateOf(false) }
+    var showPmUploadAbortConfirm by remember { mutableStateOf(false) }
+    val pmUploadController = remember { MarkdownUploadController() }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
 
     fun handleBack() {
-        if (isSending || isUploading) return
+        if (isSending) return
+        if (isUploading) {
+            showPmUploadAbortConfirm = true
+            return
+        }
         if (viewMode == PrivateMessagesViewMode.COMPOSER) {
             if (pmTitle.isNotBlank() || pmBody.isNotBlank()) {
                 showDiscardConfirm = true
@@ -25612,20 +25900,22 @@ internal fun UserPrivateMessagesSheet(
                     placeholder = LinDoMessagesCopy.PM_BODY_PLACEHOLDER.text,
                     enabled = !isSending,
                     onUploadingChange = { isUploading = it },
+                    uploadController = pmUploadController,
                     defaultEditorHeight = 180.dp,
                     validationHint = if (pmSubmitAttempted && missingPmBody) LinDoComposerCopy.REQUIRED_BODY_HINT.text else null,
                     validationError = pmSubmitAttempted && missingPmBody,
                     externalFocusRequester = pmBodyFocus
                 )
                 Spacer(modifier = Modifier.height(12.dp))
+                val pmHasUnfinishedUpload = hasUnfinishedUploadPlaceholder(pmBody)
                 LinDoPrimaryButton(
                     label = LinDoMessagesCopy.PM_SEND_BUTTON.text,
                     busy = isSending,
                     busyLabel = LinDoCommonCopy.SENDING.text,
                     leadingIcon = LinDoIcons.Send,
-                    enabled = !isSending && !isUploading,
+                    enabled = !isSending && !isUploading && !pmHasUnfinishedUpload,
                     onClick = {
-                        if (!isSending && !isUploading) {
+                        if (!isSending && !isUploading && !pmHasUnfinishedUpload) {
                             if (missingRecipient || missingPmTitle || missingPmBody) {
                                 pmSubmitAttempted = true
                                 when {
@@ -25754,6 +26044,27 @@ internal fun UserPrivateMessagesSheet(
             }
         }
     }
+    if (showPmUploadAbortConfirm) {
+        LinDoConfirmDialog(
+            title = UPLOAD_ABORT_CONFIRM_TITLE,
+            detail = UPLOAD_ABORT_CONFIRM_DETAIL,
+            confirmLabel = UPLOAD_ABORT_CONFIRM_BUTTON,
+            dismissLabel = UPLOAD_ABORT_WAIT_BUTTON,
+            destructive = true,
+            onDismiss = { showPmUploadAbortConfirm = false },
+            onConfirm = {
+                showPmUploadAbortConfirm = false
+                pmUploadController.abortAll()
+                pmBody = stripUnfinishedUploadPlaceholders(pmBody)
+                isUploading = false
+                if (openedDirectlyInComposer) {
+                    onDismiss()
+                } else {
+                    viewMode = returnBox
+                }
+            }
+        )
+    }
     if (showDiscardConfirm) {
         LinDoConfirmDialog(
             title = LinDoMessagesCopy.CONFIRM_DISCARD_PM.text,
@@ -25827,6 +26138,7 @@ internal fun PublicUserCardSheet(
     currentUsername: String = "",
     onDismiss: () -> Unit,
     onSendPrivateMessage: (String) -> Unit,
+    onStartDirectChat: (suspend (String) -> Result<Unit>)? = null,
     onSelectTopicId: (Int, String, Int) -> Unit,
     onInspectBadge: (GrantedBadge) -> Unit = {},
     onOpenUserBadges: (String) -> Unit = {},
@@ -26109,6 +26421,31 @@ internal fun PublicUserCardSheet(
                     TextButton(onClick = { onSendPrivateMessage(username) }) {
                         Text(LinDoMessagesCopy.SEND_PM_SHORT.text, color = palette.inkPrimary)
                     }
+                    if (onStartDirectChat != null && cardProfile?.canChatUser != false) {
+                        var isStartingChat by remember(username) { mutableStateOf(false) }
+                        TextButton(
+                            enabled = !isStartingChat,
+                            onClick = {
+                                if (isStartingChat) return@TextButton
+                                followActionError = null
+                                isStartingChat = true
+                                scope.launch {
+                                    try {
+                                        onStartDirectChat(username).onFailure { err ->
+                                            followActionError = err.message ?: "无法向该用户发起聊天"
+                                        }
+                                    } finally {
+                                        isStartingChat = false
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = "发起聊天",
+                                color = if (isStartingChat) palette.inkTertiary else palette.inkPrimary
+                            )
+                        }
+                    }
                 }
             }
         )
@@ -26174,7 +26511,7 @@ internal fun PublicUserCardSheet(
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
                                 }
-                                p?.let { profile ->
+                                p?.takeIf { it.trustLevel != null }?.let { profile ->
                                     Text(
                                         text = profile.trustLevelName,
                                         fontSize = 11.sp,
@@ -26662,60 +26999,10 @@ internal fun ProfileActivityRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (bmName.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.brandGold.copy(alpha = 0.12f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
-                                .testTag("bookmark_name_badge"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = LinDoIcons.Bookmark,
-                                contentDescription = null,
-                                modifier = Modifier.size(11.dp),
-                                tint = palette.brandGold
-                            )
-                            Text(
-                                text = bmName,
-                                color = palette.brandGold,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    if (bmReminder.isNotEmpty()) {
-                        val reminderDisplay = remember(bmReminder) {
-                            bmReminder.replace('T', ' ').substringBefore('.').substringBefore('Z').take(16)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.subtleSurface)
-                                .border(0.5.dp, palette.hairline, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
-                                .testTag("bookmark_reminder_badge"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = LinDoIcons.HistoryClock,
-                                contentDescription = null,
-                                modifier = Modifier.size(11.dp),
-                                tint = palette.inkSecondary
-                            )
-                            Text(
-                                text = "提醒 $reminderDisplay",
-                                color = palette.inkSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
+                    BookmarkParsedMetaBadges(
+                        rawBookmarkName = bmName,
+                        rawReminderIso = bmReminder
+                    )
                 }
             }
         }
@@ -27404,7 +27691,7 @@ private fun EditProfileModalSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = fullProfile?.trustLevelName ?: LinDoCommonCopy.LINUX_DO_COMMUNITY_MEMBER.text,
+                                text = fullProfile?.trustLevelName?.takeIf { it.isNotBlank() } ?: LinDoCommonCopy.LINUX_DO_COMMUNITY_MEMBER.text,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.brandGold,
@@ -27923,12 +28210,14 @@ private fun UserFollowNetworkSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Text(
-                                        text = "Lv.${user.trustLevel}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.brandGold
-                                    )
+                                    user.trustLevel?.let { lv ->
+                                        Text(
+                                            text = "Lv.$lv",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.brandGold
+                                        )
+                                    }
                                 }
                                 if (user.title.isNotBlank()) {
                                     Spacer(modifier = Modifier.height(3.dp))

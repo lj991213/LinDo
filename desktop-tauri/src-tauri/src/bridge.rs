@@ -5466,6 +5466,31 @@ impl BridgeEngine {
         Ok(rt.upload_backoff(Instant::now()))
     }
 
+    pub async fn cancel_upload(&self, upload_id: &str) {
+        let clean = upload_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let key_json = serde_json::to_string(clean).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            r#"(() => {{
+                const k = {key_json};
+                if (!k) return false;
+                window.__lindoCancelledUploads = window.__lindoCancelledUploads || {{}};
+                window.__lindoCancelledUploads[k] = Date.now();
+                const map = window.__lindoActiveUploads;
+                const fn = map && map[k];
+                if (typeof fn === 'function') {{
+                    delete map[k];
+                    try {{ fn(); }} catch (_) {{}}
+                    return true;
+                }}
+                return false;
+            }})()"#
+        );
+        let _ = native_call("evaluate", json!({ "script": script }), 5).await;
+    }
+
     pub async fn upload(
         &self,
         app: &AppHandle,
@@ -5474,6 +5499,7 @@ impl BridgeEngine {
         data_base64: &str,
         expected_session: Option<&ExpectedSession>,
         upload_type: Option<&str>,
+        upload_id: Option<&str>,
     ) -> Result<SiteHttpResponse, String> {
         let session_gen = self.session_generation.load(Ordering::Acquire);
         if let Some(expected) = expected_session {
@@ -5483,26 +5509,45 @@ impl BridgeEngine {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .unwrap_or("composer");
+        let resolved_upload_id = upload_id.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("");
         let cfg = json!({
             "name": filename,
             "mime": mime,
             "data": data_base64,
-            "uploadType": resolved_upload_type
+            "uploadType": resolved_upload_type,
+            "uploadId": resolved_upload_id
         });
         let script = format!(
             r#"(() => new Promise((resolve) => {{
                 const c = {cfg};
+                const uid = c.uploadId || '';
                 const hardCapMs = 96000;
                 const readResetHdr = (h) =>
                     h.get('x-ratelimit-reset') || h.get('ratelimit-reset') || h.get('x-rate-limit-reset');
                 let settled = false;
                 let activeCtrl = null;
+                const cleanupUid = () => {{
+                    if (!uid) return;
+                    if (window.__lindoActiveUploads) delete window.__lindoActiveUploads[uid];
+                    if (window.__lindoCancelledUploads) delete window.__lindoCancelledUploads[uid];
+                }};
                 const finish = (payload) => {{
                     if (settled) return;
                     settled = true;
                     clearTimeout(hardTimer);
+                    cleanupUid();
                     resolve(payload);
                 }};
+                if (uid) {{
+                    if (window.__lindoCancelledUploads && window.__lindoCancelledUploads[uid]) {{
+                        return finish({{ netErr: 'upload_aborted_by_user', originLost: false }});
+                    }}
+                    window.__lindoActiveUploads = window.__lindoActiveUploads || {{}};
+                    window.__lindoActiveUploads[uid] = () => {{
+                        try {{ if (activeCtrl) activeCtrl.abort(); }} catch (_) {{}}
+                        finish({{ netErr: 'upload_aborted_by_user', originLost: false }});
+                    }};
+                }}
                 const hardTimer = setTimeout(() => {{
                     try {{ if (activeCtrl) activeCtrl.abort(); }} catch (_) {{}}
                     let originLostNow = false;

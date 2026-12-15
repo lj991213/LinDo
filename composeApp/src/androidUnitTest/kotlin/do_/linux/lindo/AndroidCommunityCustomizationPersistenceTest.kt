@@ -127,7 +127,11 @@ class AndroidCommunityCustomizationPersistenceTest {
             hideMascot = true,
             expandFloorRepliesByDefault = true,
             showExactPostTime = true,
-            compactAdjacentReplyQuote = false
+            compactAdjacentReplyQuote = false,
+            flatPostStreamLayout = true,
+            quickSilentBookmark = true,
+            showPostSignatures = false,
+            playAnimatedSignatures = false
         )
 
         persistAndroidCommunityCustomization(prefs, expected)
@@ -138,6 +142,10 @@ class AndroidCommunityCustomizationPersistenceTest {
         assertEquals(true, prefs.getBoolean("ui_expand_floor_replies_by_default", false))
         assertEquals(true, prefs.getBoolean("ui_show_exact_post_time", false))
         assertEquals(false, prefs.getBoolean("ui_compact_adjacent_reply_quote", true))
+        assertEquals(true, prefs.getBoolean("ui_flat_post_stream_layout", false))
+        assertEquals(true, prefs.getBoolean("ui_quick_silent_bookmark", false))
+        assertEquals(false, prefs.getBoolean("ui_show_post_signatures", true))
+        assertEquals(false, prefs.getBoolean("ui_play_animated_signatures", true))
 
         // Reset in-memory state to defaults, then verify restore reconstructs exact persisted prefs
         CommunityCustomization.restore(false, false, null, false, true, null, false)

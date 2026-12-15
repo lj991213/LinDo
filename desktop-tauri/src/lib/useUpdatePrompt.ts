@@ -82,7 +82,7 @@ export function useUpdatePrompt(ready: boolean, canPrompt: boolean, notify: (mes
     } catch (error) {
       diagLog("WARN", "SYSTEM", "GitHubUpdate", "检查更新失败", String(error));
       if (info?.hasUpdate) viewDetails(info);
-      else notify("检查更新失败，请稍后重试");
+      else notify("直连检查更新暂时受限，可稍后重试或前往官网/GitHub Releases 下载");
     }
   };
 

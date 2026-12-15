@@ -158,6 +158,7 @@ describe("Windows frameless integrated titlebar", () => {
     const css = readFileSync(resolve(repoDesktop, "src/styles/app.css"), "utf8");
     expect(css).toContain("--win-caption-width: 0px;");
     expect(css).toMatch(/html\[data-platform="windows"\][\s\S]{0,400}--win-caption-width:\s*132px;/);
+    expect(css).toContain('html[data-platform="windows"] .lindo-reader-top-scrim::before');
 
     // Ensure HomeFeedPane and TopicReaderPane top bars don't attach nested duplicate
     // handleTitlebarMouseDown handlers (which would fire toggleMaximize twice on double-click).

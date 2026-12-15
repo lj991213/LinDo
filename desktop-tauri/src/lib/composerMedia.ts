@@ -324,6 +324,26 @@ export function buildUploadPlaceholder(
   return `${prefix}[正在上传：${safe}…](${uniqueTag})`;
 }
 
+const UNFINISHED_UPLOAD_PLACEHOLDER_TEST_RE =
+  /!?\[正在上传[^\]]*\]\((?:uploading-[a-z0-9_-]+|uploading:\/\/pending-[a-z0-9_-]+)\)|!?\[Uploading:\s*[^\]]+\]\(\)/i;
+
+const UNFINISHED_UPLOAD_PLACEHOLDER_STRIP_LINE_RE =
+  /\n?!?\[正在上传[^\]]*\]\((?:uploading-[a-z0-9_-]+|uploading:\/\/pending-[a-z0-9_-]+)\)\n?|\n?!?\[Uploading:\s*[^\]]+\]\(\)\n?/gi;
+
+export function hasUnfinishedUploadPlaceholder(raw: string): boolean {
+  if (!raw) return false;
+  return UNFINISHED_UPLOAD_PLACEHOLDER_TEST_RE.test(raw);
+}
+
+export function stripUploadPlaceholders(raw: string): string {
+  if (!raw || !hasUnfinishedUploadPlaceholder(raw)) return raw;
+  return raw
+    .replace(UNFINISHED_UPLOAD_PLACEHOLDER_STRIP_LINE_RE, (match) =>
+      match.startsWith("\n") && match.endsWith("\n") ? "\n" : ""
+    )
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 export interface HandlePasteOptions {
   textarea: HTMLTextAreaElement | null;
   value: string;

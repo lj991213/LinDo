@@ -630,10 +630,13 @@ class PreLaunchFullAppUiE2ETest {
         waitUntil(timeoutMillis = 5_000L) { backend.aiSummaryRequestCount.get() >= 1 }
         waitForText("这是预发版全功能巡检生成的 AI 智能总结", substring = true)
 
-        // Bookmark & Post Reaction (Like)
+        // Bookmark (opens direct BookmarkEditorDialog by default per Issue #18) & Post Reaction (Like)
         val bookmarkBefore = backend.bookmarkMutationCount.get()
         onNodeWithContentDescription("收藏").edtClick()
+        waitForText("添加书签")
+        onNodeWithText("保存书签").edtClick()
         waitUntil(timeoutMillis = 5_000L) { backend.bookmarkMutationCount.get() > bookmarkBefore }
+        waitForTextGone("添加书签")
 
         val reactionBefore = backend.reactionMutationCount.get()
         waitForContentDescription("点赞（长按选择表情表态）")

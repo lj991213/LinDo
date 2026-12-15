@@ -162,6 +162,13 @@ internal class CommunityPanelState(val owner: String) {
         if (channel != null) channel = null else page = null
     }
 
+    fun openDirectChannel(row: ChatChannel) {
+        val existing = channels.orEmpty()
+        channels = listOf(row) + existing.filterNot { it.id == row.id }
+        channel = row.id
+        page = CommunityPage.CHAT
+    }
+
     fun open(url: String): Boolean {
         val chat = chatRoute.matchEntire(url)
         val target = when {

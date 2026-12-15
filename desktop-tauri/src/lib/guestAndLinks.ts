@@ -40,4 +40,5 @@ export type GuestTarget =
   | { kind: "reader"; topic: number; floor?: number }
   | { kind: "category"; id: number }
   | { kind: "pm"; recipient: string }
+  | { kind: "chat"; recipient: string }
   | { kind: "new" };

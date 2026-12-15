@@ -332,4 +332,94 @@ class Challenge429RecoveryRegressionTest {
         )
         assertTrue(clampedDiff <= 50L, "Expected transient rate limit to clamp to serverWaitDeadline, diff=$clampedDiff")
     }
+
+    @Test
+    fun challenge429SessionHitsIncrementAcrossRetriesAndEndpointsWhileLocalGuardLogsBlocksAndPausesBgTraffic() = runBlocking {
+        do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger.resetForTest()
+        val classifier = NetworkPolicyEngine.cf429Classifier
+        // Hit #1 on /t/1.json
+        assertEquals(ForegroundChallenge429Action.Backoff(30_000L),
+            NetworkPolicyEngine.handleForegroundChallenge429(429, cfChallengeHtml, nowMs = 100_000L, operation = "op-topic-1", manualRetry = false))
+        assertEquals(1, classifier.currentConsecutiveHits())
+        assertEquals(1, classifier.totalHitsSinceReset())
+        // Hit #2 inside active backoff window (retry 2s later) increments totalHitsSinceReset to 2 without breaking backoff counter
+        assertEquals(ForegroundChallenge429Action.Backoff(28_000L),
+            NetworkPolicyEngine.handleForegroundChallenge429(429, cfChallengeHtml, nowMs = 102_000L, operation = "op-topic-1", manualRetry = true))
+        assertEquals(1, classifier.currentConsecutiveHits())
+        assertEquals(2, classifier.totalHitsSinceReset())
+        // Hit #3 after backoff expires on a DIFFERENT endpoint still increments sessionHits to 3
+        assertEquals(ForegroundChallenge429Action.Backoff(30_000L),
+            NetworkPolicyEngine.handleForegroundChallenge429(429, cfChallengeHtml, nowMs = 135_000L, operation = "op-chat-dm", manualRetry = false))
+        assertEquals(3, classifier.totalHitsSinceReset())
+
+        // Local guard logs foreground rejection during active challenge-429 cooldown
+        val now = System.currentTimeMillis()
+        classifier.reset()
+        NetworkPolicyEngine.handleForegroundChallenge429(429, cfChallengeHtml, nowMs = now, operation = "op-top")
+        LinuxDoRepository.noteForegroundChallenge429Cooldown(30_000L)
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ -> 200 to "{}" }
+        val blocked = LinuxDoRepository.fetchTopicDetail(3328943, trackVisit = false)
+        assertTrue(blocked.loadError != null)
+        val guardEntries = do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger.snapshot()
+            .filter { it.tag == "LocalGuard" }
+        assertTrue(guardEntries.any { it.summary.contains("challenge429_other_op") && it.summary.contains("/t/:id.json") },
+            "Expected LocalGuard entry for blocked foreground topic read, got ${guardEntries.map { it.summary }}")
+
+        // Even after backoff expires, verifyAttentionNeeded pauses background timings until verified
+        classifier.reset()
+        LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
+        assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+        CookieSentinel.ingestRawCookieString("_t=valid_tok; cf_clearance=stale", domain = "linux.do", hostOnly = true)
+        var bgDispatched = 0
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ -> bgDispatched++; 200 to "{}" }
+        val batch = do_.linux.lindo.core.connect.ConsolidatedTimingBatch(42, 1000, mutableMapOf(1 to 1000))
+        val timingStatus = LinuxDoRepository.sendTopicTimings(batch)
+        assertEquals(0, bgDispatched, "Background timings must stay paused while verifyAttentionNeeded is true")
+        assertEquals(do_.linux.lindo.core.connect.ScreenTrackEngine.STATUS_SITE_VERIFICATION_REQUIRED, timingStatus)
+    }
+
+    @Test
+    fun softChallenge429ClearanceRehabilitatesOnConfirmedExactReadRecoveryButNeverOnHard403() = runBlocking {
+        CookieSentinel.ingestRawCookieString("_t=valid_tok; cf_clearance=cf_soft_429", domain = "linux.do", hostOnly = true)
+        CfClearanceAuthority.confirmHealthy("cf_soft_429")
+
+        val topicUrl = "https://linux.do/t/424242.json"
+        val opKey = do_.linux.lindo.core.network.challengeReadKey(UserApiKeyAuthManager.sessionGeneration, "GET", topicUrl)
+        val now = System.currentTimeMillis()
+        NetworkPolicyEngine.handleForegroundChallenge429(429, cfChallengeHtml, nowMs = now - 35_000L, operation = opKey)
+        NetworkPolicyEngine.handleForegroundChallenge429(429, cfChallengeHtml, nowMs = now - 34_000L, operation = opKey)
+        CfClearanceAuthority.noteChallenged("cf_soft_429", soft429 = true)
+        assertTrue(CfClearanceAuthority.isChallenged("cf_soft_429"))
+        assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+
+        // 1. An unrelated 200 read (different endpoint) must NOT rehabilitate the soft-challenged clearance or clear verifyAttentionNeeded
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            when {
+                url.contains("/notifications.json") -> 200 to """{"notifications":[]}"""
+                url.contains("/t/424242.json") -> 200 to """{"id":424242,"title":"recovered","post_stream":{"stream":[1],"posts":[{"id":1,"post_number":1,"username":"alice","cooked":"<p>ok</p>"}]}}"""
+                url.contains("/topics/timings") -> 200 to "{}"
+                else -> 200 to "{}"
+            }
+        }
+        LinuxDoRepository.refreshUnreadNotifications()
+        assertTrue(CfClearanceAuthority.isChallenged("cf_soft_429"))
+        assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+
+        // 2. Exact challenged read succeeding with 200 OK rehabilitates soft-429 clearance, clears pill, and resumes timings
+        val detail = LinuxDoRepository.fetchTopicDetail(424242, trackVisit = false)
+        assertEquals(null, detail.loadError)
+        assertFalse(CfClearanceAuthority.isChallenged("cf_soft_429"))
+        assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+        val batch = do_.linux.lindo.core.connect.ConsolidatedTimingBatch(424242, 1000, mutableMapOf(1 to 1000))
+        assertEquals(200, LinuxDoRepository.sendTopicTimings(batch))
+
+        // 3. Hard 403 challenged clearance is NEVER rehabilitated by a 200 read
+        CfClearanceAuthority.noteChallenged("cf_soft_429", soft429 = false)
+        NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+        assertTrue(CfClearanceAuthority.isChallenged("cf_soft_4242").not())
+        assertFalse(CfClearanceAuthority.rehabilitateSoft429IfConfirmed("cf_soft_429"))
+        assertTrue(CfClearanceAuthority.isChallenged("cf_soft_429"))
+        assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+    }
 }

@@ -350,6 +350,8 @@ private class ComposerSheetState(
     var unconfirmedDraft by mutableStateOf<ComposerDraft?>(null)
     var confirmResubmit by mutableStateOf(false)
     var showExit by mutableStateOf(false)
+    var showUploadAbortConfirm by mutableStateOf(false)
+    val uploadController = MarkdownUploadController()
     var pendingAfterExit by mutableStateOf<(() -> Unit)?>(null)
     var discardError by mutableStateOf<String?>(null)
     var clearDraftFailed by mutableStateOf(false)
@@ -465,7 +467,7 @@ private class ComposerSheetState(
         bodyEditRevision++
         bodyRawState.value = nextRaw
         draftSyncVersion++
-        val snap = snapshotDraft()
+        val snap = snapshotDraft().let { it.copy(raw = stripUnfinishedUploadPlaceholders(it.raw)) }
         session?.update(snap, keepLocal = hasDraftChanges(snap))
         clearTransientErrorsAfterEdit()
     }
@@ -518,6 +520,9 @@ private class ComposerSheetState(
 
     fun computeBodyValidation(): String? {
         val currentRaw = bodyRawState.value
+        if (uploading || hasUnfinishedUploadPlaceholder(currentRaw)) {
+            return UPLOAD_IN_PROGRESS_SUBMIT_BLOCK_HINT
+        }
         if (!prepared || (config.action == ComposerAction.EDIT && currentRaw == originalRaw)) return null
         val rawLen = trimmedTextLength(currentRaw)
         val bodyRemaining = LinuxDoSiteRules.MIN_POST_RAW_LENGTH - rawLen
@@ -748,7 +753,11 @@ private fun ComposerSheetImpl(
         after?.invoke()
     }
     val exitEditor: ((() -> Unit)?) -> Unit = { after ->
-        if (!state.busy) {
+        if (state.uploading) {
+            keyboard?.hide()
+            state.pendingAfterExit = after
+            state.showUploadAbortConfirm = true
+        } else if (!state.busy) {
             keyboard?.hide()
             state.pendingAfterExit = after
             if (state.hasDraftChanges(state.snapshotDraft())) {
@@ -776,7 +785,13 @@ private fun ComposerSheetImpl(
         }
     }
     val requestClose: () -> Unit = {
-        if (!state.busy) {
+        if (state.uploading) {
+            if (state.activePicker != ActiveComposerPicker.NONE) {
+                state.activePicker = ActiveComposerPicker.NONE
+            } else {
+                exitEditor(null)
+            }
+        } else if (!state.busy) {
             when {
                 state.activePicker != ActiveComposerPicker.NONE -> state.activePicker = ActiveComposerPicker.NONE
                 state.viewMode == WorkbenchViewMode.PREVIEW -> state.viewMode = WorkbenchViewMode.SOURCE
@@ -801,7 +816,9 @@ private fun ComposerSheetImpl(
         )
     val needsVerification = state.submitError.isSiteVerificationError()
     val hasChanges by state.hasChangesState
+    val hasUnfinishedUploadInRaw = hasUnfinishedUploadPlaceholder(state.bodyRawState.value)
     val canClickSubmit = state.prepared && state.conflictRemoteDraft == null && !state.busy &&
+        !hasUnfinishedUploadInRaw &&
         !needsVerification && !PlatformSessionRecovery.verifying &&
         !(validateTags && tagState.tagsLoading) &&
         (config.action != ComposerAction.EDIT || hasChanges)
@@ -1348,7 +1365,7 @@ private fun ComposerSheetHeader(
         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(end = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconButton(enabled = !state.busy, onClick = onBack) {
+        IconButton(enabled = !state.submitting && !state.pendingReview, onClick = onBack) {
             Icon(LinDoIcons.ArrowLeft, LinDoCommonCopy.BACK.text, tint = palette.inkPrimary, modifier = Modifier.size(20.dp))
         }
         Text(
@@ -1909,6 +1926,7 @@ private fun ComposerWorkbenchSection(
             enabled = !state.submitting,
             autofocus = focusBodyInitially,
             onUploadingChange = { state.uploading = it },
+            uploadController = state.uploadController,
             externalViewMode = state.viewMode,
             restoreKeyboardFromPreview = state.keyboardBeforePreview,
             validationHint = visibleBodyError,
@@ -2062,6 +2080,53 @@ private fun ComposerSheetDialogs(
         confirmLabel = LinDoComposerCopy.RESUBMIT_ACTION.text,
         onDismiss = { state.confirmResubmit = false },
         onConfirm = { state.confirmResubmit = false; onSubmit(true) }
+    )
+    if (state.showUploadAbortConfirm) LinDoConfirmDialog(
+        title = UPLOAD_ABORT_CONFIRM_TITLE,
+        detail = UPLOAD_ABORT_CONFIRM_DETAIL,
+        confirmLabel = UPLOAD_ABORT_CONFIRM_BUTTON,
+        dismissLabel = UPLOAD_ABORT_WAIT_BUTTON,
+        destructive = true,
+        onDismiss = {
+            state.showUploadAbortConfirm = false
+            state.pendingAfterExit = null
+        },
+        onConfirm = {
+            state.showUploadAbortConfirm = false
+            onHideKeyboard()
+            state.uploadController.abortAll()
+            val cleanedRaw = stripUnfinishedUploadPlaceholders(state.bodyRawState.value)
+            if (cleanedRaw != state.bodyRawState.value) {
+                state.bodyRawState.value = cleanedRaw
+                state.externalBodyRaw = cleanedRaw
+                state.externalBodySyncVersion++
+            }
+            val cleanSnap = state.snapshotDraft().copy(raw = cleanedRaw)
+            if (state.hasDraftChanges(cleanSnap)) {
+                state.session?.update(cleanSnap, keepLocal = true)
+                state.session?.syncInBackground()
+                onFinishExit()
+            } else {
+                val active = state.session
+                if (active == null || (!active.userModifiedInSession && !(state.config.action == ComposerAction.EDIT && active.existsOnServer))) {
+                    onFinishExit()
+                } else {
+                    state.submitting = true
+                    scope.launch {
+                        try {
+                            active.closeClearedDraft()
+                            onFinishExit()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            state.clearDraftFailed = true
+                        } finally {
+                            state.submitting = false
+                        }
+                    }
+                }
+            }
+        }
     )
     if (state.showExit) LinDoConfirmDialog(
         title = LinDoComposerCopy.SAVE_DRAFT_PROMPT.text,

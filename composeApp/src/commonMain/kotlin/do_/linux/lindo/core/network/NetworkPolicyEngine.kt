@@ -395,6 +395,7 @@ internal fun challengeReadKey(generation: Long, method: String, url: String): St
 
 class Cf429AdaptiveClassifier {
     private var consecutiveHits = 0
+    private var sessionHits = 0
     private var backoffUntilMs = 0L
     private var operation: String? = null
     private var manualUntil = 0L
@@ -416,6 +417,10 @@ class Cf429AdaptiveClassifier {
 
     @Synchronized
     fun challengeBackoff(nowMs: Long, target: String? = "default", manual: Boolean = true): Long {
+        // Track every real server challenge-429 in the current unverified round (including retries
+        // inside an active backoff window or hits across different endpoints) so stale cf_clearance
+        // tickets are marked challenged by hit #2 instead of looping forever at consecutiveHits=1.
+        sessionHits++
         if (nowMs >= backoffUntilMs) {
             val repeat = manual && target != null && target == operation
             operation = target
@@ -431,6 +436,13 @@ class Cf429AdaptiveClassifier {
 
     @Synchronized
     fun currentConsecutiveHits(): Int = consecutiveHits
+
+    @Synchronized
+    fun totalHitsSinceReset(): Int = sessionHits
+
+    @Synchronized
+    fun backoffRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
+        (backoffUntilMs - nowMs).coerceAtLeast(0L)
 
     @Synchronized
     fun isBackingOff(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < backoffUntilMs
@@ -455,6 +467,7 @@ class Cf429AdaptiveClassifier {
         manualUntil = 0L
         earlyRetryUsed = false
         consecutiveHits = 0
+        sessionHits = 0
         backoffUntilMs = 0L
     }
 

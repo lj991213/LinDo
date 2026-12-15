@@ -186,5 +186,36 @@ class DiagnosticLoggingPolishTest {
                 isMainFrame = false
             )
         )
+        // Report-Only CSP warnings are noisy telemetry and must be filtered cleanly
+        assertTrue(
+            LinDoDiagnosticLogger.isNoisyWebViewConsoleError(
+                "linux.do",
+                "[Report Only] Refused to load the script because it violates CSP"
+            )
+        )
+    }
+
+    @Test
+    fun telemetryPathKeepsSafePaginationQueryAndReportIncludesMediaAndDetailedGuardState() {
+        val topPage0 = LinDoDiagnosticLogger.normalizePathForTelemetry(
+            "https://linux.do/top.json?period=daily&q=secretQuery&token=abc123"
+        )
+        val topPage1 = LinDoDiagnosticLogger.normalizePathForTelemetry(
+            "https://linux.do/top.json?period=daily&page=1&order=views"
+        )
+        assertTrue(topPage0 == "/top.json?period=daily", "Expected safe period preserved & secrets stripped, got $topPage0")
+        assertTrue(topPage1 == "/top.json?period=daily&page=1&order=views", "Expected page & order preserved, got $topPage1")
+
+        LinDoDiagnosticLogger.recordMediaObservation(200, 120L, "okhttp_tlsbridge")
+        LinDoDiagnosticLogger.recordMediaObservation(429, 85L, "wv_bin")
+        val report = LinDoDiagnosticLogger.buildExportReport()
+        assertTrue(report.contains("Media(60s)   : total=2 (2xx=1, 429=1, 403=0, err=0"))
+        assertTrue(report.contains("okhttp_tlsbridgex1"))
+        assertTrue(report.contains("wv_binx1"))
+        assertTrue(report.contains("Guard State  : rateLimited="))
+        assertTrue(report.contains("serverWait="))
+        assertTrue(report.contains("cf429Backoff="))
+        assertTrue(report.contains("cf429Hits="))
+        assertTrue(report.contains("verifyAttention="))
     }
 }

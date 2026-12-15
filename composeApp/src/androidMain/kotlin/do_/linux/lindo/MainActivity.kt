@@ -276,6 +276,10 @@ internal fun persistAndroidCommunityCustomization(
         .putBoolean("ui_floating_refresh_button", custom.floatingRefreshButton)
         .putBoolean("ui_floating_refresh_on_right", custom.floatingRefreshOnRight)
         .putFloat("ui_floating_refresh_y_ratio", custom.floatingRefreshYRatio)
+        .putBoolean("ui_flat_post_stream_layout", custom.flatPostStreamLayout)
+        .putBoolean("ui_quick_silent_bookmark", custom.quickSilentBookmark)
+        .putBoolean("ui_show_post_signatures", custom.showPostSignatures)
+        .putBoolean("ui_play_animated_signatures", custom.playAnimatedSignatures)
         .apply()
 }
 
@@ -293,7 +297,11 @@ internal fun restoreAndroidCommunityCustomization(prefs: SharedPreferences) {
         floatingRefreshYRatio = prefs.getFloat("ui_floating_refresh_y_ratio", do_.linux.lindo.ui.FLOATING_REFRESH_DEFAULT_Y_RATIO),
         expandFloorRepliesByDefault = prefs.getBoolean("ui_expand_floor_replies_by_default", false),
         showExactPostTime = prefs.getBoolean("ui_show_exact_post_time", false),
-        compactAdjacentReplyQuote = prefs.getBoolean("ui_compact_adjacent_reply_quote", true)
+        compactAdjacentReplyQuote = prefs.getBoolean("ui_compact_adjacent_reply_quote", true),
+        flatPostStreamLayout = prefs.getBoolean("ui_flat_post_stream_layout", false),
+        quickSilentBookmark = prefs.getBoolean("ui_quick_silent_bookmark", false),
+        showPostSignatures = prefs.getBoolean("ui_show_post_signatures", true),
+        playAnimatedSignatures = prefs.getBoolean("ui_play_animated_signatures", true)
     )
 }
 
@@ -767,6 +775,15 @@ class MainActivity : ComponentActivity() {
     private var lastApiWebViewRouteSignature: String = ""
     @Volatile
     private var pendingTransportRecycleOnNextUse: Boolean = false
+    @Volatile
+    private var pendingTransportRecycleReason: String = "network_changed_recycle"
+
+    private fun armPendingTransportRecycle(reason: String) {
+        if (!pendingTransportRecycleOnNextUse || reason == "network_changed_recycle") {
+            pendingTransportRecycleReason = reason
+        }
+        pendingTransportRecycleOnNextUse = true
+    }
 
     private fun currentApiWebViewRouteSignature(): String {
         val snap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
@@ -1880,7 +1897,7 @@ class MainActivity : ComponentActivity() {
 
         // Initialize BoringSSL ECH + DoH + physical-socket gateway before booting the shared WebView.
         do_.linux.lindo.ech.EchGatewayManager.initialize(applicationContext) {
-            pendingTransportRecycleOnNextUse = true
+            armPendingTransportRecycle("network_changed_recycle")
             runOnUiThread {
                 abortPendingHttpRequests("ech_route_changed") { true }
             }
@@ -1937,6 +1954,12 @@ class MainActivity : ComponentActivity() {
         }
         AppLibrary.read = { owner -> prefs.getString("lindo.apps.$owner", null) }
         AppLibrary.write = { owner, data -> prefs.edit().putString("lindo.apps.$owner", data).apply() }
+        do_.linux.lindo.ui.BookmarkTagHistoryStore.read = { owner ->
+            prefs.getString("lindo.bookmark_tags.$owner", null)
+        }
+        do_.linux.lindo.ui.BookmarkTagHistoryStore.write = { owner, data ->
+            prefs.edit().putString("lindo.bookmark_tags.$owner", data).apply()
+        }
         CommunityCustomization.onPersist = { custom ->
             persistAndroidCommunityCustomization(prefs, custom)
         }
@@ -2590,7 +2613,7 @@ class MainActivity : ComponentActivity() {
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.NETWORK,
                 "WebViewBridge",
-                "Rebuild apiWebView (reason=$reason, gen=$apiWebViewGeneration, abortedHttp=$pendingHttpCount, net=${activeTransportSignature.ifBlank { "none" }})"
+                "Rebuild apiWebView (reason=$reason, gen=$apiWebViewGeneration, abortedHttp=$pendingHttpCount, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()}, net=${activeTransportSignature.ifBlank { "none" }})"
             )
             withContext(Dispatchers.Main) {
                 runCatching {
@@ -2740,7 +2763,7 @@ class MainActivity : ComponentActivity() {
             rebuildApiWebView(
                 reason = when {
                     current == null -> "missing_webview"
-                    pendingTransportRecycleOnNextUse -> "network_changed_recycle"
+                    pendingTransportRecycleOnNextUse -> pendingTransportRecycleReason
                     else -> "unhealthy_origin_doc"
                 },
                 force = forceRecycle,
@@ -3478,8 +3501,9 @@ class MainActivity : ComponentActivity() {
         }
         if (pendingTransportRecycleOnNextUse && !isFinishing && !isDestroyed) {
             val recycleGen = apiWebViewGeneration
+            val recycleReason = pendingTransportRecycleReason
             do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-            rebuildApiWebView(reason = "pending_network_recycle", force = true, expectedGeneration = recycleGen)
+            rebuildApiWebView(reason = recycleReason, force = true, expectedGeneration = recycleGen)
         }
         if (apiWebView == null && !isFinishing && !isDestroyed) {
             withContext(Dispatchers.Main) {
@@ -3869,7 +3893,7 @@ class MainActivity : ComponentActivity() {
                 consecutiveBridgeFailures.incrementAndGet()
                 val hasInFlightForeground = pendingHttpMeta.values.any { !it.isBackground }
                 if (isBackground && hasInFlightForeground) {
-                    pendingTransportRecycleOnNextUse = true
+                    armPendingTransportRecycle("bg_timeout_recycle")
                     LinDoDiagnosticLogger.warn(
                         DiagnosticCategory.NETWORK,
                         "WebViewBridge",
@@ -3937,10 +3961,12 @@ class MainActivity : ComponentActivity() {
                     ) {
                         ForegroundChallenge429Action.Ignore -> Unit
                         is ForegroundChallenge429Action.Backoff -> {
-                            // If CF challenge-429 has escalated past the first transient burst, mark dispatched
-                            // cf_clearance values challenged so interactive verification knows to rotate cleanly.
-                            if (NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits() >= 2) {
-                                dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                            // If CF challenge-429 has repeated in this unverified session (including retries
+                            // inside the backoff window or across endpoints), mark dispatched cf_clearance
+                            // challenged so interactive verification purges and rotates cleanly.
+                            val sessionHits = NetworkPolicyEngine.cf429Classifier.totalHitsSinceReset()
+                            if (sessionHits >= 2) {
+                                dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it, soft429 = true) }
                             }
                             val read = AndroidForumRead.fromRequest(url, method, headers)
                             val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
@@ -3950,7 +3976,7 @@ class MainActivity : ComponentActivity() {
                             }
                             LinuxDoRepository.noteForegroundChallenge429Cooldown(action.remainingMs)
                             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
-                                "Foreground API challenge-429 (request=${reqId.take(8)}, method=$method, backoffMs=${action.remainingMs}, autoPopup=false)")
+                                "Foreground API challenge-429 (request=${reqId.take(8)}, method=$method, backoffMs=${action.remainingMs}, hits=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}/$sessionHits, markedChallenged=${sessionHits >= 2}, autoPopup=false)")
                         }
                     }
                 }
@@ -4115,8 +4141,9 @@ class MainActivity : ComponentActivity() {
         }
         if (pendingTransportRecycleOnNextUse && !isFinishing && !isDestroyed) {
             val recycleGen = apiWebViewGeneration
+            val recycleReason = pendingTransportRecycleReason
             do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-            rebuildApiWebView(reason = "pending_network_recycle", force = true, expectedGeneration = recycleGen)
+            rebuildApiWebView(reason = recycleReason, force = true, expectedGeneration = recycleGen)
         }
         if (apiWebView == null && !isFinishing && !isDestroyed) {
             withContext(Dispatchers.Main) {
@@ -4206,6 +4233,7 @@ class MainActivity : ComponentActivity() {
             "/user_avatar/" in lowerUrl || "/letter_avatar" in lowerUrl -> webViewAvatarSemaphore
             else -> webViewMediaSemaphore
         }
+        val mediaStartMs = android.os.SystemClock.elapsedRealtime()
         mediaLaneSemaphore.acquire()
         val rawTriple = try {
             val mediaPaceDelayMs = do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.reserveDelayMs()
@@ -4218,9 +4246,21 @@ class MainActivity : ComponentActivity() {
             }
         } finally {
             mediaLaneSemaphore.release()
-        } ?: return null
+        } ?: run {
+            LinDoDiagnosticLogger.recordMediaObservation(
+                statusCode = 0,
+                elapsedMs = android.os.SystemClock.elapsedRealtime() - mediaStartMs,
+                route = "wv_bin"
+            )
+            return null
+        }
 
         val (status, contentType, b64Body) = rawTriple
+        LinDoDiagnosticLogger.recordMediaObservation(
+            statusCode = status,
+            elapsedMs = android.os.SystemClock.elapsedRealtime() - mediaStartMs,
+            route = "wv_bin"
+        )
         if (status in 200..299) {
             do_.linux.lindo.core.network.NetworkPolicyEngine.mediaTokenBucket.onSuccess2xx()
         } else if (status == 429) {
@@ -4283,8 +4323,9 @@ class MainActivity : ComponentActivity() {
     private suspend fun uploadOnce(fileName: String, mimeType: String, rawBytes: ByteArray): Pair<Int, String>? {
         if (pendingTransportRecycleOnNextUse && !isFinishing && !isDestroyed) {
             val recycleGen = apiWebViewGeneration
+            val recycleReason = pendingTransportRecycleReason
             do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-            rebuildApiWebView(reason = "pending_network_recycle", force = true, expectedGeneration = recycleGen)
+            rebuildApiWebView(reason = recycleReason, force = true, expectedGeneration = recycleGen)
         }
         if (apiWebView == null && !isFinishing && !isDestroyed) {
             withContext(Dispatchers.Main) {
@@ -4666,10 +4707,16 @@ class MainActivity : ComponentActivity() {
                     ) {
                         ForegroundChallenge429Action.Ignore -> Unit
                         is ForegroundChallenge429Action.Backoff -> {
+                            val sessionHits = NetworkPolicyEngine.cf429Classifier.totalHitsSinceReset()
+                            if (sessionHits >= 2) {
+                                dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it, soft429 = true) }
+                            }
                             if (verificationPage?.first != requestAccount) {
                                 verificationPage = requestAccount to "https://linux.do/"
                             }
                             LinuxDoRepository.noteForegroundChallenge429Cooldown(action.remainingMs)
+                            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
+                                "Foreground upload challenge-429 (request=${reqId.take(8)}, backoffMs=${action.remainingMs}, hits=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}/$sessionHits, markedChallenged=${sessionHits >= 2})")
                         }
                     }
                 }
@@ -5246,7 +5293,7 @@ class MainActivity : ComponentActivity() {
         do_.linux.lindo.core.network.SmartDohDns.clearCache()
         if (routeFlipped) {
             discardHandoffVerifyWebView()
-            pendingTransportRecycleOnNextUse = true
+            armPendingTransportRecycle("network_changed_recycle")
         }
         ensureHealthyApiWebView(forceCheck = false)
         withContext(Dispatchers.Main) {
@@ -5345,7 +5392,7 @@ class MainActivity : ComponentActivity() {
                             val prevPhys = lastCommittedPhysicalTransports
                             lastCommittedPhysicalTransports = settledPhys
                             discardHandoffVerifyWebView()
-                            pendingTransportRecycleOnNextUse = true
+                            armPendingTransportRecycle("network_changed_recycle")
                             do_.linux.lindo.core.network.NetworkPolicyEngine.resetOnNetworkChange()
                             PlatformSessionRecovery.forumConnection.clearIfNotChecking()
                             LinDoDiagnosticLogger.info(
@@ -5505,6 +5552,8 @@ class MainActivity : ComponentActivity() {
             RecentSearches.onPersist = null
             AppLibrary.read = null
             AppLibrary.write = null
+            do_.linux.lindo.ui.BookmarkTagHistoryStore.read = null
+            do_.linux.lindo.ui.BookmarkTagHistoryStore.write = null
             CommunityCustomization.onPersist = null
             UserApiKeyAuthManager.onPersistHomeSearchExpanded = null
             UserApiKeyAuthManager.onPersistSplitFraction = null
@@ -5683,7 +5732,7 @@ class MainActivity : ComponentActivity() {
             )
         ) {
             // 深度休眠满 5 分钟且唤醒期间尚未因切网完成重建：标记在下次发请求前无损刷新常驻 apiWebView，防止复用僵尸连接超时
-            pendingTransportRecycleOnNextUse = true
+            armPendingTransportRecycle("long_resume_recycle")
         }
         if (pausedMs >= 60_000L) {
             activityScope.launch {
@@ -5954,6 +6003,15 @@ internal fun AndroidWebLoginModal(
     val lastLoadedKeyRef = remember(initialUrl) { java.util.concurrent.atomic.AtomicReference<Pair<Int, Int>?>(null) }
     val openedAtMs = remember(initialUrl) { android.os.SystemClock.elapsedRealtime() }
     val lastReportedPageState = remember(initialUrl) { java.util.concurrent.atomic.AtomicReference("") }
+    val modalSubresourceNetErrCount = remember(initialUrl) { java.util.concurrent.atomic.AtomicInteger(0) }
+    val modalSubresourceHttpErrCount = remember(initialUrl) { java.util.concurrent.atomic.AtomicInteger(0) }
+    val cfTagAtOpen = remember(initialUrl) {
+        LinDoDiagnosticLogger.secretTag(
+            "cf",
+            CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                ?: do_.linux.lindo.core.network.CfClearanceAuthority.incumbent
+        )
+    }
     var circuitBroken by remember(initialUrl) { mutableStateOf(false) }
     var fallbackToRootAttempted by remember(initialUrl) { mutableStateOf(false) }
     var challengeFallbackAttempted by remember(initialUrl) { mutableStateOf(false) }
@@ -6260,7 +6318,7 @@ internal fun AndroidWebLoginModal(
             LinDoDiagnosticLogger.info(
                 DiagnosticCategory.NETWORK,
                 "SiteVerify",
-                "Visible verification page opened (webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, profile=${MainActivity.currentProfileName()}, suffix=${BrowserEnvironmentReset.activeDataDirectorySuffix}, target=${LinDoDiagnosticLogger.sanitizeUrl(startUrl)})"
+                "Visible verification page opened (webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, profile=${MainActivity.currentProfileName()}, suffix=${BrowserEnvironmentReset.activeDataDirectorySuffix}, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()}, cf429Hits=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}/${NetworkPolicyEngine.cf429Classifier.totalHitsSinceReset()}, cfBefore=$cfTagAtOpen, target=${LinDoDiagnosticLogger.sanitizeUrl(startUrl)})"
             )
         } else if (login) {
             NetworkRecoveryPolicy.beginAndroidLogin(loginOwner)
@@ -6268,7 +6326,7 @@ internal fun AndroidWebLoginModal(
             LinDoDiagnosticLogger.info(
                 DiagnosticCategory.AUTH,
                 "WebLogin",
-                "Visible login page opened (host=$host, webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, sdk=${android.os.Build.VERSION.SDK_INT})"
+                "Visible login page opened (host=$host, webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, sdk=${android.os.Build.VERSION.SDK_INT}, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()})"
             )
         }
         onDispose {
@@ -6276,16 +6334,21 @@ internal fun AndroidWebLoginModal(
             if (login) NetworkRecoveryPolicy.endAndroidLogin(loginOwner)
             if (verifying) {
                 NetworkRecoveryPolicy.androidVerifying = false
+                val cfAfter = LinDoDiagnosticLogger.secretTag(
+                    "cf",
+                    CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                        ?: do_.linux.lindo.core.network.CfClearanceAuthority.incumbent
+                )
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
                     "SiteVerify",
-                    "Visible verification page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, forumReached=$completed, closeRequested=$dismissed, challengeObserved=$sawChallenge, reloadedAfterChallenge=$reloadedAfterChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted)"
+                    "Visible verification page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, forumReached=$completed, closeRequested=$dismissed, challengeObserved=$sawChallenge, reloadedAfterChallenge=$reloadedAfterChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted, lastState=${lastReportedPageState.get().ifBlank { "none" }}, subresNetErr=${modalSubresourceNetErrCount.get()}, subresHttpErr=${modalSubresourceHttpErrCount.get()}, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()}, cf=$cfTagAtOpen->$cfAfter)"
                 )
             } else if (login) {
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.AUTH,
                     "WebLogin",
-                    "Visible login page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, authenticated=$completed, closeRequested=$dismissed, host=$host, viewportPx=${webViewRef?.width ?: 0}x${webViewRef?.height ?: 0}, imeVisible=$imeVisibleLatest)"
+                    "Visible login page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, authenticated=$completed, closeRequested=$dismissed, host=$host, subresNetErr=${modalSubresourceNetErrCount.get()}, subresHttpErr=${modalSubresourceHttpErrCount.get()}, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()}, viewportPx=${webViewRef?.width ?: 0}x${webViewRef?.height ?: 0}, imeVisible=$imeVisibleLatest)"
                 )
             }
         }
@@ -6591,7 +6654,6 @@ internal fun AndroidWebLoginModal(
                         }
                         val modalConsoleErrorCount = java.util.concurrent.atomic.AtomicInteger(0)
                         val seenModalConsoleErrors = java.util.Collections.synchronizedSet(HashSet<String>())
-                        val modalSubresourceHttpErrCount = java.util.concurrent.atomic.AtomicInteger(0)
                         downloadListener?.let { listener -> runCatching { view.setDownloadListener(listener) } }
                         view.webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(v: WebView?, newProgress: Int) {
@@ -6957,7 +7019,19 @@ internal fun AndroidWebLoginModal(
                                 error: WebResourceError?
                             ) {
                                 super.onReceivedError(v, request, error)
-                                if (v == null || webViewRef !== v || request?.isForMainFrame != true) return
+                                if (v == null || webViewRef !== v || request == null) return
+                                if (!request.isForMainFrame) {
+                                    if ((verifying || login) && !completed && !dismissed) {
+                                        logModalSubresourceNetworkError(
+                                            request = request,
+                                            error = error,
+                                            verifying = verifying,
+                                            openedAtMs = openedAtMs,
+                                            counter = modalSubresourceNetErrCount
+                                        )
+                                    }
+                                    return
+                                }
                                 if (completed || dismissed || circuitBroken || noChallengePrompted) return
                                 val failedUrl = request.url?.toString().orEmpty()
                                 if (failedUrl.startsWith("chrome://", ignoreCase = true)) return
@@ -6989,6 +7063,11 @@ internal fun AndroidWebLoginModal(
                                 if (do_.linux.lindo.ech.EchGatewayManager.verifyWebViewSslError(error, sslHost)) {
                                     handler?.proceed()
                                 } else {
+                                    LinDoDiagnosticLogger.warn(
+                                        if (verifying) DiagnosticCategory.NETWORK else DiagnosticCategory.AUTH,
+                                        if (verifying) "SiteVerify" else "WebLogin",
+                                        "Modal SSL error cancelled (host=${sslHost ?: "unknown"}, primaryError=${error?.primaryError ?: -1}, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()})"
+                                    )
                                     handler?.cancel()
                                 }
                             }
@@ -7303,6 +7382,33 @@ internal fun AndroidWebLoginModal(
             }
         }
     }
+}
+
+private fun logModalSubresourceNetworkError(
+    request: WebResourceRequest,
+    error: WebResourceError?,
+    verifying: Boolean,
+    openedAtMs: Long,
+    counter: java.util.concurrent.atomic.AtomicInteger
+) {
+    val reqHost = request.url?.host.orEmpty().lowercase()
+    val relevant = reqHost.contains("cloudflare.com") ||
+        reqHost.contains("hcaptcha.com") ||
+        reqHost.contains("recaptcha.net") ||
+        reqHost.endsWith("linux.do")
+    if (!relevant) return
+    val code = error?.errorCode ?: WebViewClient.ERROR_UNKNOWN
+    if (code == WebViewClient.ERROR_UNSUPPORTED_SCHEME) return
+    val count = counter.incrementAndGet()
+    if (count > 12) return
+    val normPath = LinDoDiagnosticLogger.normalizePathForTelemetry(request.url?.toString().orEmpty())
+    val desc = runCatching { error?.description?.toString().orEmpty() }.getOrDefault("").take(80)
+    val sinceOpenMs = (android.os.SystemClock.elapsedRealtime() - openedAtMs).coerceAtLeast(0L)
+    LinDoDiagnosticLogger.warn(
+        if (verifying) DiagnosticCategory.NETWORK else DiagnosticCategory.AUTH,
+        if (verifying) "SiteVerify" else "WebLogin",
+        "Subresource network error (host=$reqHost, path=$normPath, code=$code, desc=${desc.ifBlank { "none" }}, sinceOpenMs=$sinceOpenMs, proxyOverride=${do_.linux.lindo.ech.EchGatewayManager.proxyOverrideDiagnosticTag()})"
+    )
 }
 
 private fun decodeJsStringResult(raw: String?): String? {
