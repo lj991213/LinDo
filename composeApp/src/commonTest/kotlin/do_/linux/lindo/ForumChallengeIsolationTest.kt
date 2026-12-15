@@ -383,6 +383,31 @@ class ForumChallengeIsolationTest {
             policy.evaluateForumDocumentCompletion(false, false, true, false))
     }
 
+    @Test fun silentlyRotatedClearanceCompletesAndSlowCdnSubresourceDoesNotStallForumCompletion() {
+        val policy = AndroidVerificationEnginePolicy
+        // Silent cf_clearance rotation completes cleanly even without an observed 403/429 challenge or onPageFinished.
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE,
+            policy.evaluateForumDocumentCompletion(
+                challengeObserved = false,
+                pageFinished = false,
+                hasHealthyClearance = false,
+                challengeFallbackAttempted = false,
+                reloadedAfterChallenge = false,
+                freshClearanceRotated = true
+            )
+        )
+        // Committed Discourse DOM settles after 2.5s even if a slow CDN script delays onPageFinished for 70s.
+        assertFalse(policy.isForumDomSettledForCompletion(pageFinished = false, forumObservedDurationMs = 1_500L))
+        assertTrue(
+            policy.isForumDomSettledForCompletion(
+                pageFinished = false,
+                forumObservedDurationMs = AndroidVerificationEnginePolicy.FORUM_DOM_SETTLE_WITHOUT_PAGE_FINISH_MS
+            )
+        )
+        assertTrue(policy.isForumDomSettledForCompletion(pageFinished = true, forumObservedDurationMs = 0L))
+    }
+
     @Test fun cachedAccountCannotSubmitWithoutBrowserCredentialsButApiKeyRemainsUsable() {
         assertFailsWith<ApiMutationException> { repo.requireBrowserWriteCredential(false, false) }
         repo.requireBrowserWriteCredential(false, true)

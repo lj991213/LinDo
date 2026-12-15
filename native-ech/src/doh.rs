@@ -550,10 +550,11 @@ impl DohResolver {
             }
         }
 
-        // Supplement from an alternate DoH provider if a Cloudflare zone yielded fewer than 2 IPs.
-        if cf_zone && candidates.len() < 2 {
+        // Supplement from alternate DoH providers if a Cloudflare zone yielded fewer than 2 IPs
+        // or all candidates fall inside a single /16 (e.g. two 104.16.x.x nodes from one domestic DoH).
+        if cf_zone && (candidates.len() < 2 || all_share_same_prefix16(&candidates)) {
             let query = build_dns_query(&clean, QTYPE_A);
-            for upstream in DOH_UPSTREAMS.iter().skip(2).take(3) {
+            for upstream in DOH_UPSTREAMS.iter().skip(2) {
                 if let Ok(extra) = self
                     .query_single_upstream(*upstream, &query, &clean, QTYPE_A)
                     .await
@@ -563,7 +564,7 @@ impl DohResolver {
                             candidates.push(ip);
                         }
                     }
-                    if candidates.len() >= 3 {
+                    if candidates.len() >= 3 && !all_share_same_prefix16(&candidates) {
                         break;
                     }
                 }
@@ -574,8 +575,22 @@ impl DohResolver {
             return Err(format!("DoH A/HTTPS for {clean} yielded no clean public IPv4"));
         }
 
-        let ordered = order_candidates_by_fast_tcp(&candidates, 443).await;
-        let ttl = Duration::from_secs(min_ttl_secs.clamp(60, 600) as u64);
+        let (ordered, ttl) = if cf_zone {
+            let (verified_ips, verified_any) =
+                order_candidates_by_verified_tls(&self.tls_connector, &clean, &candidates, 443)
+                    .await;
+            let cache_ttl = if verified_any {
+                Duration::from_secs(min_ttl_secs.clamp(60, 600) as u64)
+            } else {
+                Duration::from_secs(15)
+            };
+            (verified_ips, cache_ttl)
+        } else {
+            (
+                order_candidates_by_fast_tcp(&candidates, 443).await,
+                Duration::from_secs(min_ttl_secs.clamp(60, 600) as u64),
+            )
+        };
         let mut cache = self.host_cache.lock();
         if net_bind::network_gen() != cur_gen {
             return Err("network changed during address resolution".into());
@@ -589,6 +604,26 @@ impl DohResolver {
             },
         );
         Ok(ordered)
+    }
+
+    #[cfg(test)]
+    pub fn seed_host_cache_for_test(&self, host: &str, ips: Vec<Ipv4Addr>) {
+        let clean = crate::ca::normalize_host(host);
+        let cur_gen = net_bind::network_gen();
+        self.host_cache.lock().insert(
+            clean,
+            HostCacheEntry {
+                ips,
+                network_gen: cur_gen,
+                expires_at: Instant::now() + Duration::from_secs(300),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub fn cached_host_ips_for_test(&self, host: &str) -> Option<Vec<Ipv4Addr>> {
+        let clean = crate::ca::normalize_host(host);
+        self.host_cache.lock().get(&clean).map(|e| e.ips.clone())
     }
 
     #[cfg(test)]
@@ -846,6 +881,122 @@ pub async fn order_candidates_by_fast_tcp(candidates: &[Ipv4Addr], port: u16) ->
         .collect()
 }
 
+/// Probes candidate transparent-tunnel endpoints with a real plain-SNI verified TLS handshake
+/// matching what Chromium WebView / WebView2 sends over HTTP `CONNECT`.
+///
+/// Any candidate that accepts TCP `SYN-ACK` but drops or resets TLS `ClientHello` is excluded
+/// whenever at least one TLS-verified candidate succeeds. Once the first verified candidate wins,
+/// a brief grace window collects additional fast verified backups before aborting slow/dead probes.
+pub async fn order_socket_addrs_by_verified_tls(
+    tls_connector: &Arc<SslConnector>,
+    sni_host: &str,
+    addrs: &[SocketAddr],
+    tcp_timeout: Duration,
+    tls_timeout: Duration,
+) -> (Vec<SocketAddr>, bool) {
+    if addrs.is_empty() {
+        return (Vec::new(), false);
+    }
+    let probe_limit = addrs.len().min(6);
+    let mut set = JoinSet::new();
+    for &addr in addrs.iter().take(probe_limit) {
+        let connector = Arc::clone(tls_connector);
+        let sni = sni_host.to_string();
+        set.spawn(async move {
+            let Ok((tcp, _)) = net_bind::connect_tcp(addr, tcp_timeout).await else {
+                return (addr, false);
+            };
+            let Ok(cfg) = connector.configure() else {
+                return (addr, false);
+            };
+            let Ok(ssl) = cfg.into_ssl(&sni) else {
+                return (addr, false);
+            };
+            let Ok(mut tls) = SslStream::new(ssl, tcp) else {
+                return (addr, false);
+            };
+            let ok = matches!(
+                timeout(tls_timeout, Pin::new(&mut tls).connect()).await,
+                Ok(Ok(()))
+            );
+            (addr, ok)
+        });
+    }
+
+    let mut winners: Vec<SocketAddr> = Vec::new();
+    let mut grace_deadline: Option<Instant> = None;
+
+    loop {
+        let joined = if let Some(deadline) = grace_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, set.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) | Err(_) => break,
+            }
+        } else {
+            match set.join_next().await {
+                Some(res) => res,
+                None => break,
+            }
+        };
+
+        if let Ok((addr, true)) = joined {
+            if !winners.contains(&addr) {
+                winners.push(addr);
+            }
+            if grace_deadline.is_none() {
+                grace_deadline = Some(Instant::now() + Duration::from_millis(250));
+            }
+            if winners.len() >= 3 {
+                break;
+            }
+        }
+    }
+    set.abort_all();
+
+    if !winners.is_empty() {
+        return (winners, true);
+    }
+    (
+        order_socket_addrs_by_fast_tcp(addrs, Duration::from_millis(1800)).await,
+        false,
+    )
+}
+
+pub async fn order_candidates_by_verified_tls(
+    tls_connector: &Arc<SslConnector>,
+    sni_host: &str,
+    candidates: &[Ipv4Addr],
+    port: u16,
+) -> (Vec<Ipv4Addr>, bool) {
+    if candidates.is_empty() {
+        return (Vec::new(), false);
+    }
+    let sock_addrs: Vec<SocketAddr> = candidates
+        .iter()
+        .map(|&ip| SocketAddr::new(IpAddr::V4(ip), port))
+        .collect();
+    let (ordered_addrs, verified) = order_socket_addrs_by_verified_tls(
+        tls_connector,
+        sni_host,
+        &sock_addrs,
+        Duration::from_millis(1600),
+        Duration::from_millis(2000),
+    )
+    .await;
+    let ips = ordered_addrs
+        .into_iter()
+        .filter_map(|sa| match sa.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    (ips, verified)
+}
+
 fn is_cloudflare_zone_host(clean_host: &str) -> bool {
     clean_host == "challenges.cloudflare.com"
         || clean_host == "cloudflare.com"
@@ -946,6 +1097,13 @@ fn same_cf_prefix16(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     let ao = a.octets();
     let bo = b.octets();
     ao[0] == bo[0] && ao[1] == bo[1]
+}
+
+fn all_share_same_prefix16(candidates: &[Ipv4Addr]) -> bool {
+    let Some(&first) = candidates.first() else {
+        return false;
+    };
+    candidates.len() >= 2 && candidates.iter().all(|&ip| same_cf_prefix16(first, ip))
 }
 
 /// Orders candidate IPs so healthy IPs from distinct `/16` Cloudflare prefixes lead the slice,
@@ -1263,5 +1421,117 @@ mod resolver_tests {
         response.ech_configs = vec![vec![0], valid.clone()];
         assert!(resolver.usable_response(DnsGoal::Ech, &mut response));
         assert_eq!(response.ech_configs, vec![valid]);
+    }
+
+    #[test]
+    fn all_share_same_prefix16_detects_single_subnet_clusters() {
+        assert!(!all_share_same_prefix16(&[]));
+        assert!(!all_share_same_prefix16(&[Ipv4Addr::new(104, 16, 123, 96)]));
+        assert!(all_share_same_prefix16(&[
+            Ipv4Addr::new(104, 16, 123, 96),
+            Ipv4Addr::new(104, 16, 124, 96),
+        ]));
+        assert!(!all_share_same_prefix16(&[
+            Ipv4Addr::new(104, 16, 123, 96),
+            Ipv4Addr::new(172, 66, 166, 61),
+        ]));
+    }
+
+    #[tokio::test]
+    async fn order_socket_addrs_by_verified_tls_excludes_tcp_open_tls_blackhole() {
+        use boring2::ssl::SslAcceptor;
+        use tokio::net::TcpListener;
+
+        let (ca_cert_pem, ca_key_pem) = crate::ca::generate_root_ca_pem().unwrap();
+        let ca = crate::ca::CaAuthority::from_pem(&ca_cert_pem, &ca_key_pem).unwrap();
+        let leaf = ca.leaf_for_host("challenges.cloudflare.com").unwrap();
+        let mut acceptor_builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor_builder.set_certificate(&leaf.cert).unwrap();
+        let _ = acceptor_builder.add_extra_chain_cert(ca.root_cert().clone());
+        acceptor_builder.set_private_key(&leaf.key).unwrap();
+        acceptor_builder.check_private_key().unwrap();
+        let leaf_acceptor: SslAcceptor = acceptor_builder.build();
+
+        let mut builder = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        builder.set_verify(SslVerifyMode::PEER);
+        let mut store = X509StoreBuilder::new().unwrap();
+        store
+            .add_cert(X509::from_pem(ca_cert_pem.as_bytes()).unwrap())
+            .unwrap();
+        builder.set_cert_store(store.build());
+        let connector = Arc::new(builder.build());
+
+        // Blackhole 1: accepts TCP immediately and drops the socket before TLS ServerHello.
+        let blackhole_drop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = blackhole_drop.local_addr().unwrap();
+        let drop_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = blackhole_drop.accept().await {
+                drop(stream);
+            }
+        });
+
+        // Blackhole 2: accepts TCP immediately and silently stalls without replying.
+        let blackhole_stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = blackhole_stall.local_addr().unwrap();
+        let stall_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = blackhole_stall.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        // Healthy TLS server: slightly delayed, completes verified TLS for challenges.cloudflare.com.
+        let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+        let healthy_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = healthy.accept().await {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let ssl = boring2::ssl::Ssl::new(leaf_acceptor.context()).unwrap();
+                let mut tls = SslStream::new(ssl, stream).unwrap();
+                let _ = Pin::new(&mut tls).accept().await;
+            }
+        });
+
+        let (ordered, verified) = order_socket_addrs_by_verified_tls(
+            &connector,
+            "challenges.cloudflare.com",
+            &[drop_addr, stall_addr, healthy_addr],
+            Duration::from_millis(400),
+            Duration::from_millis(500),
+        )
+        .await;
+
+        assert!(verified, "healthy TLS candidate must verify cleanly");
+        assert_eq!(
+            ordered,
+            vec![healthy_addr],
+            "TCP-open/TLS-blackholed candidates must be excluded from verified winners"
+        );
+
+        drop_task.abort();
+        stall_task.abort();
+        healthy_task.abort();
+
+        // When ZERO candidates speak valid TLS, fallback returns TCP-ordered candidates with verified = false.
+        let tcp_only = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_only_addr = tcp_only.local_addr().unwrap();
+        let tcp_only_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = tcp_only.accept().await {
+                    drop(stream);
+                }
+            }
+        });
+
+        let (fallback, fallback_verified) = order_socket_addrs_by_verified_tls(
+            &connector,
+            "challenges.cloudflare.com",
+            &[tcp_only_addr],
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(!fallback_verified);
+        assert_eq!(fallback, vec![tcp_only_addr]);
+        tcp_only_task.abort();
     }
 }

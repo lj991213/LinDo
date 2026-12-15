@@ -326,6 +326,7 @@ class MainActivity : ComponentActivity() {
                 java.io.ByteArrayInputStream(BRIDGE_BOOTSTRAP_HTML.toByteArray(Charsets.UTF_8))
             )
         private const val ROTATED_PROFILE_PREFIX = "lindo_net_"
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 1_500L
 
         @Volatile
         internal var activeInstance: MainActivity? = null
@@ -346,7 +347,9 @@ class MainActivity : ComponentActivity() {
          * and flushes before loading the forum page — NEVER touching `_t`/`_forum_session`/`__cf_bm`/`_cfuvid`
          * and NEVER synthesizing a fake `cf_clearance`.
          */
-        internal suspend fun sanitizeStaleClearanceCookiesBeforeVerify(): AndroidVerificationEnginePolicy.ClearanceHygieneReport =
+        internal suspend fun sanitizeStaleClearanceCookiesBeforeVerify(
+            purgeIfOnlyChallenged: Boolean = false
+        ): AndroidVerificationEnginePolicy.ClearanceHygieneReport =
             runOnCookieIo {
                 val cm = currentWebViewCookieManager()
                 cm.setAcceptCookie(true)
@@ -361,7 +364,8 @@ class MainActivity : ComponentActivity() {
                 val report = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
                     rawCookieHeader = rawHeader,
                     rawCookieInfos = rawInfos,
-                    isChallenged = CfClearanceAuthority::isChallenged
+                    isChallenged = CfClearanceAuthority::isChallenged,
+                    purgeIfOnlyChallenged = purgeIfOnlyChallenged
                 )
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
@@ -5338,7 +5342,7 @@ class MainActivity : ComponentActivity() {
                 physicalUplinkDebounceJob?.cancel()
                 networkChangeDebounceJob?.cancel()
                 networkChangeDebounceJob = activityScope.launch {
-                    delay(400L)
+                    delay(NETWORK_CHANGE_DEBOUNCE_MS)
                     val settledRaw = activeTransportSignature.ifBlank { rawSig }
                     val settledEffective = do_.linux.lindo.core.network.NetworkPolicyEngine.normalizeEffectiveNetworkSignature(settledRaw)
                     if (!wasInterrupted && settledEffective == lastCommittedEffectiveNetSig) return@launch
@@ -5377,7 +5381,7 @@ class MainActivity : ComponentActivity() {
                 if (lastCommittedEffectiveNetSig.isNotEmpty() && effectiveSig != lastCommittedEffectiveNetSig) {
                     networkChangeDebounceJob?.cancel()
                     networkChangeDebounceJob = activityScope.launch {
-                        delay(400L)
+                        delay(NETWORK_CHANGE_DEBOUNCE_MS)
                         val settledRaw = activeTransportSignature.ifBlank { rawSig }
                         val settledEffective = do_.linux.lindo.core.network.NetworkPolicyEngine.normalizeEffectiveNetworkSignature(settledRaw)
                         if (settledEffective == lastCommittedEffectiveNetSig) return@launch
@@ -5926,8 +5930,6 @@ internal fun AndroidWebLoginModal(
     val openedAtMs = remember(initialUrl) { android.os.SystemClock.elapsedRealtime() }
     val lastReportedPageState = remember(initialUrl) { java.util.concurrent.atomic.AtomicReference("") }
     var circuitBroken by remember(initialUrl) { mutableStateOf(false) }
-    var confirmingDeepReset by remember(initialUrl) { mutableStateOf(false) }
-    var autoResetInProgress by remember(initialUrl) { mutableStateOf(false) }
     var fallbackToRootAttempted by remember(initialUrl) { mutableStateOf(false) }
     var challengeFallbackAttempted by remember(initialUrl) { mutableStateOf(false) }
     var noChallengePrompted by remember(initialUrl) { mutableStateOf(false) }
@@ -5986,23 +5988,20 @@ internal fun AndroidWebLoginModal(
 
     fun tripVerificationCircuitBreaker(view: WebView?, tag: String?) {
         circuitBroken = true
-        confirmingDeepReset = false
-        autoResetInProgress = false
         activeSettleToken++
         settlingToComplete = false
         isLoading = false
         progress = 100
         runCatching { view?.stopLoading() }
-        val deepSupported = BrowserEnvironmentReset.isDeepResetSupported()
-        pageError = if (deepSupported) {
-            "站点连续拒收验证结果，已自动重置网页环境但仍未通过。可尝试深度重置（需重启应用），或关闭后更换网络节点重试。"
-        } else {
-            "站点连续拒收验证结果，已自动重置网页环境但仍未通过。请关闭后更换网络节点或稍后再试。"
-        }
+        val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+        pageError = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(
+            echActive = echSnap.active,
+            vpnActive = echSnap.vpnActive
+        )
         LinDoDiagnosticLogger.warn(
             DiagnosticCategory.NETWORK,
             "SiteVerify",
-            "Verification circuit breaker tripped (tag=${tag ?: "none"}, deepResetSupported=$deepSupported)"
+            "Verification circuit breaker tripped (tag=${tag ?: "none"}, echActive=${echSnap.active}, vpnActive=${echSnap.vpnActive})"
         )
     }
 
@@ -6059,9 +6058,10 @@ internal fun AndroidWebLoginModal(
     suspend fun settleAndFinishVerification(
         view: WebView,
         expectedEpoch: Long = epochGate.currentEpoch(),
-        challengeRoute404: Boolean = false
+        challengeRoute404: Boolean = false,
+        freshClearanceObserved: Boolean = false
     ): Boolean {
-        if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress || settlingToComplete || webViewRef !== view) {
+        if (completed || dismissed || circuitBroken || noChallengePrompted || settlingToComplete || webViewRef !== view) {
             return false
         }
         val expectedLoadTrigger = loadTrigger
@@ -6077,7 +6077,6 @@ internal fun AndroidWebLoginModal(
                 !dismissed &&
                 !circuitBroken &&
                 !noChallengePrompted &&
-                !autoResetInProgress &&
                 webViewRef === view &&
                 activeSettleToken == myToken &&
                 (!reloadedAfterChallenge || (verifyAccount == UserApiKeyAuthManager.sessionGeneration &&
@@ -6091,7 +6090,7 @@ internal fun AndroidWebLoginModal(
 
         try {
             var settledClearance: String? = null
-            if (sawChallenge || reloadedAfterChallenge) {
+            if (sawChallenge || reloadedAfterChallenge || freshClearanceObserved) {
                 val settleStartMs = android.os.SystemClock.elapsedRealtime()
                 val tracker = AndroidVerificationEnginePolicy.ClearanceSettleTracker(
                     initialClearances = preVerifyClearanceValues,
@@ -6141,7 +6140,7 @@ internal fun AndroidWebLoginModal(
     }
 
     fun handleChallengeRoute404(view: WebView) {
-        if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress || webViewRef !== view) return
+        if (completed || dismissed || circuitBroken || noChallengePrompted || webViewRef !== view) return
         val epoch = epochGate.claimChallengeRoute404() ?: return
         // Chromium may report the HTTP error before onPageStarted. Only its navigation owns it.
         activeSettleToken++
@@ -6171,8 +6170,6 @@ internal fun AndroidWebLoginModal(
         attempt++
         challengeResponses = 0
         circuitBroken = false
-        confirmingDeepReset = false
-        autoResetInProgress = false
         activeSettleToken++
         settlingToComplete = false
         fallbackToRootAttempted = false
@@ -6284,7 +6281,7 @@ internal fun AndroidWebLoginModal(
     // sets it during layout) never launches a doomed coroutine that gets cancelled on Frame 2 before loadUrl runs.
     webViewRef?.let { view ->
         LaunchedEffect(view, initialUrl, webViewRecreationKey, loadTrigger) {
-            if (completed || dismissed || circuitBroken || autoResetInProgress) return@LaunchedEffect
+            if (completed || dismissed || circuitBroken) return@LaunchedEffect
             if (NativeWebViewReleaseGuard.isReleased(view)) return@LaunchedEffect
             val loadKey = System.identityHashCode(view) to loadTrigger
             if (lastLoadedKeyRef.get() == loadKey) return@LaunchedEffect
@@ -6295,7 +6292,7 @@ internal fun AndroidWebLoginModal(
                 }
                 val preSnap = BrowserEnvironmentReset.readCloudflareCookieSnapshot()
                 rejectionTracker.seedInitialClearance(preSnap.clearanceTag)
-                if (completed || dismissed || circuitBroken || autoResetInProgress || webViewRef !== view || NativeWebViewReleaseGuard.isReleased(view)) return@LaunchedEffect
+                if (completed || dismissed || circuitBroken || webViewRef !== view || NativeWebViewReleaseGuard.isReleased(view)) return@LaunchedEffect
                 if (lastLoadedKeyRef.getAndSet(loadKey) == loadKey) return@LaunchedEffect
                 runCatching {
                     withContext(Dispatchers.Main.immediate) {
@@ -6331,50 +6328,34 @@ internal fun AndroidWebLoginModal(
     }
 
     val toolbarTitle = if (verifying) "安全确认" else webPageToolbarLabel(initialUrl, currentUrl.ifBlank { startUrl }, pageTitle)
-    val deepResetSupported = BrowserEnvironmentReset.isDeepResetSupported()
-    val effectiveErrorMessage = when {
-        circuitBroken && confirmingDeepReset ->
-            "确认深度重置网页环境并重启 Lindo？\n将切换全新的浏览器数据目录；linux.do 登录状态会保留，connect、credit 等子站可能需要重新登录。"
-        else -> pageError
+    val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+    fun switchToSystemNetworkAndReload() {
+        do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(
+            do_.linux.lindo.core.network.EchRoutingMode.SYSTEM_DEFAULT
+        )
+        triggerReload()
     }
     val effectiveErrorPrimaryLabel = when {
         noChallengePrompted -> "返回原页面"
-        circuitBroken && confirmingDeepReset -> "确认并重启"
-        circuitBroken && deepResetSupported -> "深度重置（需重启）"
-        circuitBroken -> "关闭"
+        circuitBroken && echSnap.active -> "切换为跟随系统网络并重试"
+        circuitBroken -> "重新加载"
         pageError == LinDoNetworkCopy.CONNECTION_FAILED.text -> LinDoCommonCopy.RETRY.text
         else -> "重新加载"
     }
     val effectiveErrorPrimaryAction: (() -> Unit)? = when {
         noChallengePrompted -> ::closePage
-        circuitBroken && confirmingDeepReset -> {
-            {
-                modalScope.launch {
-                    val hostActivity = MainActivity.activeInstance
-                    val triggered = if (hostActivity != null) {
-                        BrowserEnvironmentReset.triggerDeepResetAndRestart(hostActivity, reason = "verify_circuit_breaker")
-                    } else {
-                        false
-                    }
-                    if (!triggered) {
-                        confirmingDeepReset = false
-                        pageError = "当前无法执行深度重置，请关闭后稍后再试。"
-                    }
-                }
-            }
-        }
-        circuitBroken && deepResetSupported -> ({ confirmingDeepReset = true })
-        circuitBroken -> ::closePage
+        circuitBroken && echSnap.active -> ::switchToSystemNetworkAndReload
+        circuitBroken -> ::triggerReload
         else -> null
     }
     val effectiveErrorSecondaryLabel = when {
-        circuitBroken && confirmingDeepReset -> "返回"
-        circuitBroken && deepResetSupported -> "关闭"
+        circuitBroken -> "关闭"
+        !noChallengePrompted && verifying && pageError != null && echSnap.active -> "切换为跟随系统网络"
         else -> null
     }
     val effectiveErrorSecondaryAction: (() -> Unit)? = when {
-        circuitBroken && confirmingDeepReset -> ({ confirmingDeepReset = false })
-        circuitBroken && deepResetSupported -> ::closePage
+        circuitBroken -> ::closePage
+        !noChallengePrompted && verifying && pageError != null && echSnap.active -> ::switchToSystemNetworkAndReload
         else -> null
     }
 
@@ -6397,8 +6378,11 @@ internal fun AndroidWebLoginModal(
             UserApiKeyAuthManager.openExternalUrlLauncher?.invoke(target)
         }) else null,
         expandPending = if (verifying && !presentCard && pageError == null) ({ presentCard = true }) else null,
-        showRecoveryHint = verifying && showRecovery && !circuitBroken && !noChallengePrompted && !autoResetInProgress && !settlingToComplete,
-        errorMessage = effectiveErrorMessage,
+        showRecoveryHint = verifying && showRecovery && !circuitBroken && !noChallengePrompted && !settlingToComplete,
+        echDirectActive = verifying && echSnap.active,
+        vpnActive = verifying && echSnap.vpnActive,
+        onSwitchToSystemNetwork = if (verifying && echSnap.active) ::switchToSystemNetworkAndReload else null,
+        errorMessage = pageError,
         errorPrimaryLabel = effectiveErrorPrimaryLabel,
         onErrorPrimaryAction = effectiveErrorPrimaryAction,
         errorSecondaryLabel = effectiveErrorSecondaryLabel,
@@ -6728,7 +6712,7 @@ internal fun AndroidWebLoginModal(
 
                             override fun onPageCommitVisible(v: WebView?, url: String?) {
                                 super.onPageCommitVisible(v, url)
-                                if (!verifying || v == null || webViewRef !== v || circuitBroken || noChallengePrompted || autoResetInProgress) return
+                                if (!verifying || v == null || webViewRef !== v || circuitBroken || noChallengePrompted) return
                                 val epoch = epochGate.currentEpoch()
                                 epochGate.onMainFrameCommitted(epoch)
                                 if (epochGate.shouldEvaluateCommittedForum(epoch)) {
@@ -6834,7 +6818,7 @@ internal fun AndroidWebLoginModal(
                                     }
                                 }
                                 if (webViewRef !== v || !request.isForMainFrame || completed || dismissed ||
-                                    circuitBroken || noChallengePrompted || autoResetInProgress) return
+                                    circuitBroken || noChallengePrompted) return
                                 val challenged = response.responseHeaders.orEmpty().any { (name, value) ->
                                     name.equals("cf-mitigated", true) && value.trim().equals("challenge", true)
                                 }
@@ -6870,7 +6854,7 @@ internal fun AndroidWebLoginModal(
                                 )
                                 val reqUrl = request.url.toString()
                                 handleChallengeRoute404(v)
-                                if (!completed && !dismissed && !circuitBroken && !noChallengePrompted && !autoResetInProgress &&
+                                if (!completed && !dismissed && !circuitBroken && !noChallengePrompted &&
                                     AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
                                         url = reqUrl,
                                         statusCode = response.statusCode,
@@ -6885,7 +6869,7 @@ internal fun AndroidWebLoginModal(
                                         "Sub-path returned non-challenge HTTP ${response.statusCode}; redirecting verification to forum root"
                                     )
                                     v.post {
-                                        if (webViewRef === v && !completed && !dismissed && !circuitBroken && !noChallengePrompted && !autoResetInProgress &&
+                                        if (webViewRef === v && !completed && !dismissed && !circuitBroken && !noChallengePrompted &&
                                             !NativeWebViewReleaseGuard.isReleased(v)
                                         ) {
                                             runCatching { v.loadUrl(AndroidVerificationEnginePolicy.DEFAULT_FORUM_URL) }
@@ -6893,11 +6877,11 @@ internal fun AndroidWebLoginModal(
                                     }
                                 }
                                 if (challenged && (response.statusCode == 403 || response.statusCode == 429) &&
-                                    !completed && !dismissed && !circuitBroken && !autoResetInProgress
+                                    !completed && !dismissed && !circuitBroken
                                 ) {
                                     modalScope.launch {
                                         challengeCheckMutex.withLock {
-                                            if (completed || dismissed || circuitBroken || autoResetInProgress || webViewRef !== v) {
+                                            if (completed || dismissed || circuitBroken || webViewRef !== v) {
                                                 return@withLock
                                             }
                                             val cfSnap = BrowserEnvironmentReset.readCloudflareCookieSnapshot()
@@ -6906,50 +6890,21 @@ internal fun AndroidWebLoginModal(
                                                 "SiteVerify",
                                                 "Challenge cookie snapshot (status=${response.statusCode}, responses=$responseCountSnapshot, ray=${ray ?: "none"}, ${cfSnap.diagnosticSummary})"
                                             )
-                                            if (completed || dismissed || circuitBroken || autoResetInProgress || webViewRef !== v) {
+                                            if (completed || dismissed || circuitBroken || webViewRef !== v) {
                                                 return@withLock
                                             }
                                             val outcome = rejectionTracker.onChallengedMainFrame(
-                                                observedClearanceTag = cfSnap.clearanceTag,
-                                                inAutoResetCooldown = AndroidVerificationEnginePolicy.isInAutoResetCooldown()
+                                                observedClearanceTag = cfSnap.clearanceTag
                                             )
                                             if (outcome.rejectedFreshTicket) {
                                                 LinDoDiagnosticLogger.warn(
                                                     DiagnosticCategory.NETWORK,
                                                     "SiteVerify",
-                                                    "Fresh cf_clearance rejected (tag=${outcome.observedClearanceTag ?: "none"}, rejections=${outcome.freshRejectionsInPhase}, resetDone=${outcome.resetAlreadyPerformed}, action=${outcome.action})"
+                                                    "Fresh cf_clearance rejected (tag=${outcome.observedClearanceTag ?: "none"}, rejections=${outcome.freshRejectionsInPhase}, action=${outcome.action})"
                                                 )
                                             }
                                             when (outcome.action) {
                                                 AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE -> Unit
-                                                AndroidVerificationEnginePolicy.ClearanceRejectionAction.AUTO_RESET_IN_PLACE -> {
-                                                    autoResetInProgress = true
-                                                    isLoading = true
-                                                    progress = 15
-                                                    runCatching { v.stopLoading() }
-                                                    val hostActivity = MainActivity.activeInstance
-                                                    val resetOk = if (hostActivity != null) {
-                                                        BrowserEnvironmentReset.resetInPlace(
-                                                            activity = hostActivity,
-                                                            reason = "verify_rejection_loop",
-                                                            manual = false,
-                                                            useAccountGate = false
-                                                        )
-                                                    } else {
-                                                        false
-                                                    }
-                                                    if (completed || dismissed || webViewRef !== v) return@withLock
-                                                    if (resetOk) {
-                                                        autoResetInProgress = false
-                                                        challengeResponses = 0
-                                                        challengeFallbackAttempted = false
-                                                        noChallengePrompted = false
-                                                        lastLoadedKeyRef.set(null)
-                                                        loadTrigger++
-                                                    } else {
-                                                        tripVerificationCircuitBreaker(v, outcome.observedClearanceTag)
-                                                    }
-                                                }
                                                 AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK -> {
                                                     tripVerificationCircuitBreaker(v, outcome.observedClearanceTag)
                                                 }
@@ -6966,7 +6921,7 @@ internal fun AndroidWebLoginModal(
                             ) {
                                 super.onReceivedError(v, request, error)
                                 if (v == null || webViewRef !== v || request?.isForMainFrame != true) return
-                                if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress) return
+                                if (completed || dismissed || circuitBroken || noChallengePrompted) return
                                 val failedUrl = request.url?.toString().orEmpty()
                                 if (failedUrl.startsWith("chrome://", ignoreCase = true)) return
                                 val code = error?.errorCode ?: ERROR_UNKNOWN
@@ -7083,11 +7038,13 @@ internal fun AndroidWebLoginModal(
             val forumDocument = asset("visible-forum-page.js")
             if (verifying) {
                 val verifyScript = "JSON.stringify(($forumDocument)(document, true, true, true))"
+                var forumReadyEpoch = -1L
+                var forumReadyAtMs = 0L
                 while (!completed && !dismissed && webViewRef === view) {
                     var observedEpoch = runCatching { probeEvents.receive() }.getOrNull() ?: break
                     while (!completed && !dismissed && webViewRef === view) {
                         if (observedEpoch != epochGate.currentEpoch()) break
-                        if (circuitBroken || noChallengePrompted || autoResetInProgress || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) break
+                        if (circuitBroken || noChallengePrompted || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) break
                         val result = CompletableDeferred<String?>()
                         withContext(Dispatchers.Main.immediate) {
                             if (webViewRef === view && !NativeWebViewReleaseGuard.isReleased(view)) {
@@ -7109,28 +7066,52 @@ internal fun AndroidWebLoginModal(
                         if (obj?.optBoolean("widgetVisible") == true) presentCard = true
                         reportPageState(pageState, view)
                         if (epochGate.canCompleteVerification(observedEpoch, isForumDocument = isForum, isChallengeDocument = isChallenge)) {
-                            val pageFinished = epochGate.isEpochFinished(observedEpoch)
-                            val hasHealthyCf = if (!sawChallenge && pageFinished) {
-                                MainActivity.hasHealthyUnchallengedClearanceInWebView()
+                            val nowMs = android.os.SystemClock.elapsedRealtime()
+                            if (forumReadyEpoch != observedEpoch) {
+                                forumReadyEpoch = observedEpoch
+                                forumReadyAtMs = nowMs
+                            }
+                            val effectivePageFinished = AndroidVerificationEnginePolicy.isForumDomSettledForCompletion(
+                                pageFinished = epochGate.isEpochFinished(observedEpoch),
+                                forumObservedDurationMs = nowMs - forumReadyAtMs
+                            )
+                            val currentClearances = MainActivity.readCurrentClearanceValues()
+                            val hasFreshRotatedCf = AndroidVerificationEnginePolicy.hasUsableClearance(
+                                currentClearances,
+                                excluding = preVerifyClearanceValues,
+                                isChallenged = CfClearanceAuthority::isChallenged
+                            )
+                            val hasHealthyCf = if (!sawChallenge && effectivePageFinished) {
+                                AndroidVerificationEnginePolicy.hasUsableClearance(
+                                    currentClearances,
+                                    excluding = emptySet(),
+                                    isChallenged = CfClearanceAuthority::isChallenged
+                                )
                             } else {
                                 false
                             }
                             if (completed || dismissed || webViewRef !== view) {
                                 return@LaunchedEffect
                             }
-                            if (circuitBroken || noChallengePrompted || autoResetInProgress) break
+                            if (circuitBroken || noChallengePrompted) break
                             if (observedEpoch != epochGate.currentEpoch()) break
                             when (
                                 AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
                                     challengeObserved = sawChallenge,
-                                    pageFinished = pageFinished,
+                                    pageFinished = effectivePageFinished,
                                     hasHealthyClearance = hasHealthyCf,
                                     challengeFallbackAttempted = challengeFallbackAttempted,
-                                    reloadedAfterChallenge = reloadedAfterChallenge
+                                    reloadedAfterChallenge = reloadedAfterChallenge,
+                                    freshClearanceRotated = hasFreshRotatedCf
                                 )
                             ) {
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE -> {
-                                    if (settleAndFinishVerification(view, expectedEpoch = observedEpoch)) {
+                                    if (settleAndFinishVerification(
+                                            view,
+                                            expectedEpoch = observedEpoch,
+                                            freshClearanceObserved = hasFreshRotatedCf
+                                        )
+                                    ) {
                                         return@LaunchedEffect
                                     }
                                     break
@@ -7140,6 +7121,9 @@ internal fun AndroidWebLoginModal(
                                     challengeFallbackAttempted = true
                                     isLoading = true
                                     progress = 15
+                                    // If only a proven-rejected cf_clearance exists, expire cf_clearance alone
+                                    // (keeping __cf_bm, _cfuvid, _t, and WebStorage intact) so /challenge triggers a solve.
+                                    MainActivity.sanitizeStaleClearanceCookiesBeforeVerify(purgeIfOnlyChallenged = true)
                                     LinDoDiagnosticLogger.info(
                                         DiagnosticCategory.NETWORK,
                                         "SiteVerify",
@@ -7157,42 +7141,45 @@ internal fun AndroidWebLoginModal(
                                     break
                                 }
                             }
-                        } else if (!isChallenge &&
-                            !isForum &&
-                            epochGate.isEpochFinished(observedEpoch) &&
-                            AndroidVerificationEnginePolicy.isChallengeFallbackUrl(currentUrl)
-                        ) {
-                            val hasHealthyCf = MainActivity.hasHealthyUnchallengedClearanceInWebView()
-                            if (completed || dismissed || webViewRef !== view) {
-                                return@LaunchedEffect
-                            }
-                            if (circuitBroken || noChallengePrompted || autoResetInProgress) break
-                            if (observedEpoch != epochGate.currentEpoch()) break
-                            when (
-                                AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
-                                    url = currentUrl,
-                                    statusCode = 200,
-                                    challenged = false,
-                                    challengeObserved = sawChallenge,
-                                    hasHealthyClearance = hasHealthyCf
-                                )
+                        } else {
+                            forumReadyEpoch = -1L
+                            if (!isChallenge &&
+                                !isForum &&
+                                epochGate.isEpochFinished(observedEpoch) &&
+                                AndroidVerificationEnginePolicy.isChallengeFallbackUrl(currentUrl)
                             ) {
-                                AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE -> {
-                                    LinDoDiagnosticLogger.info(
-                                        DiagnosticCategory.NETWORK,
-                                        "SiteVerify",
-                                        "Challenge route settled cleanly (status=200, challengeObserved=$sawChallenge, hasHealthyCf=$hasHealthyCf)"
+                                val hasHealthyCf = MainActivity.hasHealthyUnchallengedClearanceInWebView()
+                                if (completed || dismissed || webViewRef !== view) {
+                                    return@LaunchedEffect
+                                }
+                                if (circuitBroken || noChallengePrompted) break
+                                if (observedEpoch != epochGate.currentEpoch()) break
+                                when (
+                                    AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
+                                        url = currentUrl,
+                                        statusCode = 200,
+                                        challenged = false,
+                                        challengeObserved = sawChallenge,
+                                        hasHealthyClearance = hasHealthyCf
                                     )
-                                    if (settleAndFinishVerification(view, expectedEpoch = observedEpoch)) {
-                                        return@LaunchedEffect
+                                ) {
+                                    AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE -> {
+                                        LinDoDiagnosticLogger.info(
+                                            DiagnosticCategory.NETWORK,
+                                            "SiteVerify",
+                                            "Challenge route settled cleanly (status=200, challengeObserved=$sawChallenge, hasHealthyCf=$hasHealthyCf)"
+                                        )
+                                        if (settleAndFinishVerification(view, expectedEpoch = observedEpoch)) {
+                                            return@LaunchedEffect
+                                        }
+                                        break
                                     }
-                                    break
+                                    AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE -> {
+                                        showNoChallengePrompt(view, currentUrl)
+                                        break
+                                    }
+                                    AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.IGNORE -> Unit
                                 }
-                                AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE -> {
-                                    showNoChallengePrompt(view, currentUrl)
-                                    break
-                                }
-                                AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.IGNORE -> Unit
                             }
                         }
                         // Never poll while a challenge page is active or once the document finished loading.

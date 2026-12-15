@@ -626,7 +626,7 @@ class AndroidNetworkRecoveryTest {
         assertFalse("fallback_cf_val" in fallback.diagnosticSummary)
     }
 
-    @Test fun clearanceRejectionTrackerTriggersSingleAutoResetThenCircuitBreaks() {
+    @Test fun clearanceRejectionTrackerCircuitBreaksDirectlyWithoutDestructiveAutoReset() {
         val tracker = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
         tracker.seedInitialClearance("cf#pre_existing")
 
@@ -653,28 +653,15 @@ class AndroidNetworkRecoveryTest {
         assertEquals(1, r1Dup.freshRejectionsInPhase)
         assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, r1Dup.action)
 
-        // 3. Second newly minted cf_clearance rejected -> AUTO_RESET_IN_PLACE (once) & phase counter resets.
+        // 3. Second newly minted cf_clearance rejected -> CIRCUIT_BREAK directly without wiping cookies/WebStorage.
         val r2 = tracker.onChallengedMainFrame("cf#fresh_2", inAutoResetCooldown = false)
         assertTrue(r2.rejectedFreshTicket)
-        assertEquals(0, r2.freshRejectionsInPhase)
-        assertTrue(r2.resetAlreadyPerformed)
-        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.AUTO_RESET_IN_PLACE, r2.action)
-        assertFalse(tracker.isCircuitBroken())
-
-        // 4. After reset, 1st fresh rejection -> NONE; 2nd fresh rejection -> CIRCUIT_BREAK.
-        val post1 = tracker.onChallengedMainFrame("cf#post_1", inAutoResetCooldown = true)
-        assertTrue(post1.rejectedFreshTicket)
-        assertEquals(1, post1.freshRejectionsInPhase)
-        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, post1.action)
-
-        val post2 = tracker.onChallengedMainFrame("cf#post_2", inAutoResetCooldown = true)
-        assertTrue(post2.rejectedFreshTicket)
-        assertEquals(2, post2.freshRejectionsInPhase)
-        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, post2.action)
+        assertEquals(2, r2.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, r2.action)
         assertTrue(tracker.isCircuitBroken())
 
         // Sticky while circuit-broken.
-        val sticky = tracker.onChallengedMainFrame("cf#post_3", inAutoResetCooldown = true)
+        val sticky = tracker.onChallengedMainFrame("cf#post_3", inAutoResetCooldown = false)
         assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, sticky.action)
 
         // Reaching forum resets circuit break & phase counter.
@@ -685,33 +672,42 @@ class AndroidNetworkRecoveryTest {
         assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, afterForum.action)
     }
 
-    @Test fun clearanceRejectionTrackerHonorsCrossModalCooldownAndManualReload() {
-        AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
-        try {
-            val t0 = 1_000_000L
-            assertFalse(AndroidVerificationEnginePolicy.isInAutoResetCooldown(t0))
-            AndroidVerificationEnginePolicy.recordAutoReset(t0)
-            assertTrue(AndroidVerificationEnginePolicy.isInAutoResetCooldown(t0 + 60_000L))
-            assertFalse(
-                AndroidVerificationEnginePolicy.isInAutoResetCooldown(
-                    t0 + AndroidVerificationEnginePolicy.AUTO_RESET_COOLDOWN_MS
-                )
-            )
+    @Test fun circuitBreakerRecoveryGuidanceAndManualReloadReset() {
+        val echCopy = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(echActive = true, vpnActive = false)
+        assertTrue("跟随系统网络" in echCopy)
+        val vpnCopy = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(echActive = false, vpnActive = true)
+        assertTrue("challenges.cloudflare.com" in vpnCopy)
+        val plainCopy = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(echActive = false, vpnActive = false)
+        assertTrue("重新加载" in plainCopy)
 
-            // Reopened modal within 10-minute cooldown skips auto-reset and circuit-breaks after 2 fresh rejections.
-            val reopened = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
-            val c1 = reopened.onChallengedMainFrame("cf#reopen_1", inAutoResetCooldown = true)
-            assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, c1.action)
-            val c2 = reopened.onChallengedMainFrame("cf#reopen_2", inAutoResetCooldown = true)
-            assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, c2.action)
-            assertTrue(reopened.isCircuitBroken())
+        val tracker = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, tracker.onChallengedMainFrame("cf#reopen_1").action)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, tracker.onChallengedMainFrame("cf#reopen_2").action)
+        assertTrue(tracker.isCircuitBroken())
 
-            // Manual reload clears circuit break for user retry.
-            reopened.onManualReload()
-            assertFalse(reopened.isCircuitBroken())
-        } finally {
-            AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
-        }
+        // Manual reload clears circuit break for user retry.
+        tracker.onManualReload()
+        assertFalse(tracker.isCircuitBroken())
+    }
+
+    @Test fun singleProvenChallengedClearancePurgedOnlyWhenRequestedBeforeChallengeEscalation() {
+        val reportDefault = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+            rawCookieHeader = "cf_clearance=dead_tok_1; __cf_bm=keep_bm; _t=keep_t",
+            rawCookieInfos = emptyList(),
+            isChallenged = { it == "dead_tok_1" },
+            purgeIfOnlyChallenged = false
+        )
+        assertFalse(reportDefault.shouldPurgeStale)
+
+        val reportEscalate = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+            rawCookieHeader = "cf_clearance=dead_tok_1; __cf_bm=keep_bm; _t=keep_t",
+            rawCookieInfos = emptyList(),
+            isChallenged = { it == "dead_tok_1" },
+            purgeIfOnlyChallenged = true
+        )
+        assertTrue(reportEscalate.shouldPurgeStale)
+        assertTrue(reportEscalate.expirySpecs.isNotEmpty())
+        assertTrue(reportEscalate.expirySpecs.all { (_, spec) -> spec.startsWith("cf_clearance=;") })
     }
 
     @Test fun challengeFallbackUrlMatchingAndSubpathFallbackExclusionPreventLoops() {

@@ -6190,15 +6190,36 @@ impl BridgeEngine {
         needs_user: bool,
         challenge_active: bool,
     ) -> Duration {
-        if !needs_user && challenge_active && !loading {
-            // While an interactive Cloudflare challenge is stationary on screen, back off polling
-            // to minimize JS probes (especially on Windows WebView2 pageWorld); `verify_event_notify`
-            // still wakes the loop immediately when Turnstile commits a navigation to the forum.
+        if challenge_active && !loading {
+            // While an interactive Cloudflare challenge is stationary on screen (during Verification,
+            // Login, or OTP), back off polling to minimize JS probes (especially on Windows WebView2
+            // pageWorld); `verify_event_notify` still wakes the loop immediately on navigation commit.
             Duration::from_millis(650)
         } else if !needs_user && (loading || origin_committed) {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(200)
+        }
+    }
+
+    fn site_window_stall_guidance(
+        changed_route: bool,
+        challenge_tunnel_stage: Option<&str>,
+        snap: &crate::ech_desktop::EchDesktopSnapshot,
+    ) -> &'static str {
+        if changed_route {
+            "验证期间网络发生变化。请待网络稳定后重试，或关闭窗口重新发起验证。"
+        } else if matches!(
+            challenge_tunnel_stage,
+            Some("connect_failed" | "connect_timeout" | "connect_rejected" | "closed_before_reply")
+        ) {
+            "验证组件（challenges.cloudflare.com）连接失败。若开启了代理或 TUN，请确保 challenges.cloudflare.com 与 linux.do 走同一可用节点；也可在设置中切换网络连接模式后重试。"
+        } else if snap.proxy_or_vpn_active || snap.tun_active || !snap.http_proxy.is_empty() {
+            "验证反复刷新无法通过：检测到系统代理或 TUN 已开启。请确认代理规则中 linux.do 与 challenges.cloudflare.com 走同一固定节点（勿直连分流或负载均衡），或暂时关闭代理/TUN 改用内置直连重试。"
+        } else if snap.active {
+            "验证长时间无响应，已自动切换备用直连边缘节点。若仍未加载，可关闭窗口重试，或在「设置 → 网络连接模式」切换为「跟随系统网络」。"
+        } else {
+            "站点仍在验证。若验证框长时间未加载或反复刷新，请检查代理分流规则或切换网络后重试。"
         }
     }
 
@@ -6385,38 +6406,46 @@ impl BridgeEngine {
         };
         let initial_route = self.bootstrap_route_generation.load(Ordering::Acquire);
         let mut last_observation = None;
-        let mut phase_start = opened;
+        let mut challenge_stall_start: Option<Instant> = None;
         let mut warned = false;
         let mut report_observation = |reason: &'static str, status: &Value, probe: &Value| {
             let route = self.bootstrap_route_generation.load(Ordering::Acquire);
             let observation = (reason, status["mainFrameStatus"].as_u64(), route,
                 status["subframeBlocked"].as_u64().unwrap_or(0) > 0,
                 status["subframeAllowed"].as_u64().unwrap_or(0) > 0);
-            if last_observation.map(|s: (&str, _, _, _, _)| s.0) != Some(reason) {
-                phase_start = Instant::now();
+            let in_challenge_stall = matches!(reason, "interstitial" | "widget" | "login_challenge" | "main_frame_blocked");
+            if in_challenge_stall {
+                challenge_stall_start.get_or_insert_with(Instant::now);
+            } else if matches!(reason, "forum" | "ready" | "login" | "forum_with_idle_widget") {
+                challenge_stall_start = None;
             }
             let changed_route = route != initial_route;
             let stalled = !warned && status["cancelled"] != true
-                && matches!(reason, "interstitial" | "widget" | "login_challenge" | "main_frame_blocked")
-                && phase_start.elapsed() >= Duration::from_secs(30);
+                && in_challenge_stall
+                && challenge_stall_start.is_some_and(|t| t.elapsed() >= Duration::from_secs(18));
             if last_observation != Some(observation) || stalled {
                 last_observation = Some(observation);
+                let challenge_stage = lindo_ech::proxy::recent_challenge_tunnel_stage();
+                let ech_snap = crate::ech_desktop::current_snapshot();
                 let mut evidence = site_window_evidence(status, probe);
                 evidence["mode"] = json!(kind);
                 evidence["state"] = json!(reason);
                 evidence["sinceOpenMs"] = json!(opened.elapsed().as_millis());
                 evidence["routeChanged"] = json!(changed_route);
+                evidence["challengeTunnel"] = json!(challenge_stage);
+                evidence["echActive"] = json!(ech_snap.active);
+                evidence["tun"] = json!(ech_snap.tun_active);
+                evidence["proxyOrVpn"] = json!(ech_snap.proxy_or_vpn_active);
                 if stalled {
                     warned = true;
-                    let hint = if changed_route {
-                        "验证期间网络发生变化。请保持网络稳定，若页面一直没有进展，可关闭后重新打开验证。"
-                    } else {
-                        "站点仍在验证。若页面一直没有进展，请保持网络稳定，关闭后重新打开验证。"
-                    };
+                    if ech_snap.active && !changed_route {
+                        let _ = lindo_ech::rotate_sticky_ip();
+                    }
+                    let hint = Self::site_window_stall_guidance(changed_route, challenge_stage, &ech_snap);
                     let _ = app.emit("lindo://auth-notice", hint);
                 }
                 emit_diag(app, if stalled { "WARN" } else { "INFO" }, "AUTH", "SiteWindow",
-                    if stalled { "站点确认停留超过 30 秒" } else { "安全确认窗口页面状态" },
+                    if stalled { "站点确认停留超过 18 秒" } else { "安全确认窗口页面状态" },
                     Some(&evidence.to_string()));
             }
         };
@@ -6513,6 +6542,10 @@ impl BridgeEngine {
             let mut login_cookie_store: Option<Value> = None;
             if needs_user {
                 report_observation(login_observation(&page), &status, &page);
+                challenge_active = status["mainFrameChallenge"] == true
+                    || matches!(page["state"].as_str(), Some("challenge"))
+                    || page["challengePage"] == true;
+                next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, true, challenge_active);
                 if page["state"] != "ready" { identity_ready_since = None; }
                 match page["state"].as_str() {
                     Some("ready") => {
@@ -9255,9 +9288,28 @@ mod tests {
             Duration::from_millis(650)
         );
         assert_eq!(
+            BridgeEngine::verify_poll_interval_for_state(false, false, true, true),
+            Duration::from_millis(650)
+        );
+        assert_eq!(
             BridgeEngine::verify_poll_interval_for_state(true, false, false, true),
             Duration::from_millis(100)
         );
+
+        // Stall guidance distinguishes route changes, Turnstile tunnel failures, TUN/proxy split-routing, and EchDirect.
+        let mut snap = crate::ech_desktop::EchDesktopSnapshot::default();
+        assert!(BridgeEngine::site_window_stall_guidance(true, None, &snap).contains("网络发生变化"));
+        assert!(BridgeEngine::site_window_stall_guidance(false, Some("closed_before_reply"), &snap).contains("challenges.cloudflare.com"));
+        assert!(BridgeEngine::site_window_stall_guidance(false, Some("connect_timeout"), &snap).contains("连接失败"));
+        snap.proxy_or_vpn_active = true;
+        snap.tun_active = true;
+        assert!(BridgeEngine::site_window_stall_guidance(false, Some("exchanged"), &snap).contains("系统代理或 TUN"));
+        snap.proxy_or_vpn_active = false;
+        snap.tun_active = false;
+        snap.active = true;
+        assert!(BridgeEngine::site_window_stall_guidance(false, None, &snap).contains("跟随系统网络"));
+        snap.active = false;
+        assert!(BridgeEngine::site_window_stall_guidance(false, None, &snap).contains("站点仍在验证"));
 
         // Sub-path non-challenge 403/404/410 redirects once to forum root without weakening root or challenge gates.
         assert!(BridgeEngine::should_fallback_verify_subpath_to_root(

@@ -59,6 +59,7 @@ internal object VerificationModalTestTags {
     const val HIDE_KEYBOARD_BUTTON = "verify_modal_hide_keyboard_button"
     const val RECOVERY_FOOTER = "verify_modal_recovery_footer"
     const val RECOVERY_RELOAD_BUTTON = "verify_modal_recovery_reload_button"
+    const val RECOVERY_SWITCH_NETWORK_BUTTON = "verify_modal_recovery_switch_network_button"
     const val ERROR_OVERLAY = "verify_modal_error_overlay"
     const val CIRCUIT_BREAKER_DEEP_RESET_DIALOG = "verify_modal_deep_reset_dialog"
 }
@@ -293,6 +294,9 @@ internal fun VerificationModalScaffold(
     onOpenExternal: (() -> Unit)? = null,
     expandPending: (() -> Unit)? = null,
     showRecoveryHint: Boolean = false,
+    echDirectActive: Boolean = false,
+    vpnActive: Boolean = false,
+    onSwitchToSystemNetwork: (() -> Unit)? = null,
     errorMessage: String? = null,
     errorPrimaryLabel: String = "重新加载",
     onErrorPrimaryAction: (() -> Unit)? = null,
@@ -410,7 +414,12 @@ internal fun VerificationModalScaffold(
                 enter = if (animations) expandVertically(expandFrom = Alignment.Bottom) + fadeIn() else EnterTransition.None,
                 exit = if (animations) shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut() else ExitTransition.None
             ) {
-                VerificationRecoveryFooter(onReload = onReload)
+                VerificationRecoveryFooter(
+                    onReload = onReload,
+                    echDirectActive = echDirectActive,
+                    vpnActive = vpnActive,
+                    onSwitchToSystemNetwork = onSwitchToSystemNetwork
+                )
             }
         }
     }
@@ -589,10 +598,19 @@ internal fun WebModalTopBar(
 @Composable
 internal fun VerificationRecoveryFooter(
     onReload: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    echDirectActive: Boolean = false,
+    vpnActive: Boolean = false,
+    onSwitchToSystemNetwork: (() -> Unit)? = null
 ) {
     val palette = LocalPalette.current
     val footerBg = if (palette.isDark) palette.tonalPill.copy(alpha = 0.55f) else palette.subtleSurface
+    val canSwitchSystem = echDirectActive && onSwitchToSystemNetwork != null
+    val hintText = when {
+        canSwitchSystem -> "加载较慢？可切换系统网络或重试"
+        vpnActive -> "验证无响应？请确认 linux.do 与 challenges.cloudflare.com 走同一节点"
+        else -> "加载较慢？可重试验证"
+    }
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
         Row(
@@ -605,13 +623,30 @@ internal fun VerificationRecoveryFooter(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "加载较慢？可重试验证",
+                text = hintText,
                 fontSize = 12.sp,
                 color = palette.inkSecondary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            if (canSwitchSystem) {
+                TextButton(
+                    onClick = onSwitchToSystemNetwork!!,
+                    modifier = Modifier
+                        .heightIn(min = 38.dp)
+                        .testTag(VerificationModalTestTags.RECOVERY_SWITCH_NETWORK_BUTTON),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "切换系统网络",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.brandGold,
+                        maxLines = 1
+                    )
+                }
+            }
             TextButton(
                 onClick = onReload,
                 modifier = Modifier

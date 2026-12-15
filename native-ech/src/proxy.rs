@@ -633,6 +633,66 @@ pub fn recent_forum_proxy_stage() -> Option<&'static str> {
     forum_tunnel::recent()
 }
 
+// Cross-platform recent observation for Turnstile challenge tunnels (`challenges.cloudflare.com`).
+// Diagnostic and stall-guidance only; valid across EchDirect and system proxy/TUN pass-through.
+mod challenge_tunnel {
+    use super::*;
+    use std::time::Instant;
+
+    struct Observation {
+        generation: u64,
+        started: Instant,
+        stage: &'static str,
+    }
+
+    static LAST: parking_lot::Mutex<Option<Observation>> = parking_lot::Mutex::new(None);
+
+    pub(super) fn is_challenge_host(host: &str) -> bool {
+        let clean = crate::ca::normalize_host(host);
+        clean == "challenges.cloudflare.com"
+    }
+
+    pub(super) fn begin(host: &str, port: u16) -> Option<Instant> {
+        if port != 443 || !is_challenge_host(host) {
+            return None;
+        }
+        let mut last = LAST.lock();
+        let started = Instant::now();
+        *last = Some(Observation {
+            generation: net_bind::network_gen(),
+            started,
+            stage: "connecting",
+        });
+        Some(started)
+    }
+
+    pub(super) fn update(attempt: Option<Instant>, stage: &'static str) {
+        let Some(started) = attempt else { return };
+        if let Some(last) = LAST.lock().as_mut().filter(|last| last.started == started) {
+            last.stage = stage;
+        }
+    }
+
+    pub(super) fn recent() -> Option<&'static str> {
+        LAST.lock()
+            .as_ref()
+            .filter(|last| {
+                last.generation == net_bind::network_gen()
+                    && last.started.elapsed() < Duration::from_secs(45)
+            })
+            .map(|last| last.stage)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_for_test() {
+        *LAST.lock() = None;
+    }
+}
+
+pub fn recent_challenge_tunnel_stage() -> Option<&'static str> {
+    challenge_tunnel::recent()
+}
+
 pub struct GatewayServer {
     pub listen_port: u16,
     pub ca: Arc<CaAuthority>,
@@ -1012,6 +1072,8 @@ async fn handle_proxy_client(
         // Transparent tunnel pass-through: either Turnstile/third-party host or SystemPassThrough mode.
         #[cfg(any(windows, test))]
         let attempt = forum_tunnel::begin(&mode_now, &host, port);
+        let challenge_attempt = challenge_tunnel::begin(&host, port);
+        let is_ech_direct = matches!(mode_now, GatewayRouteMode::EchDirect);
         let remote = match mode_now {
             GatewayRouteMode::SystemPassThrough { http_proxy }
             | GatewayRouteMode::SystemTlsBridge { http_proxy } => {
@@ -1025,20 +1087,29 @@ async fn handle_proxy_client(
         let mut remote_stream = match remote {
             Ok(s) => s,
             Err(err_msg) => {
-                #[cfg(any(windows, test))]
-                forum_tunnel::update(attempt, if err_msg.starts_with("upstream proxy rejected CONNECT:") {
+                let fail_stage = if err_msg.starts_with("upstream proxy rejected CONNECT:") {
                     "connect_rejected"
                 } else if err_msg.contains("timeout") {
                     "connect_timeout"
                 } else {
                     "connect_failed"
-                });
+                };
+                #[cfg(any(windows, test))]
+                forum_tunnel::update(attempt, fail_stage);
+                challenge_tunnel::update(challenge_attempt, fail_stage);
                 let _ = client_stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                     .await;
                 return Err(err_msg);
             }
         };
+        let peer_v4 = remote_stream
+            .peer_addr()
+            .ok()
+            .and_then(|a| match a.ip() {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
         client_stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -1046,14 +1117,27 @@ async fn handle_proxy_client(
         let _ = client_stream.flush().await;
         #[cfg(any(windows, test))]
         forum_tunnel::update(attempt, "established");
+        challenge_tunnel::update(challenge_attempt, "established");
         let _result = tokio::io::copy_bidirectional(&mut client_stream, &mut remote_stream).await;
-        #[cfg(any(windows, test))]
-        forum_tunnel::update(attempt, match _result {
+        let final_stage = match _result {
             Ok((0, _)) => "unused",
             Ok((_, 0)) => "closed_before_reply",
             Ok(_) => "exchanged",
             Err(_) => "io_error",
-        });
+        };
+        #[cfg(any(windows, test))]
+        forum_tunnel::update(attempt, final_stage);
+        challenge_tunnel::update(challenge_attempt, final_stage);
+        // If an EchDirect transparent tunnel accepted TCP SYN-ACK but dropped/reset before replying
+        // to the client's TLS ClientHello (down > 0, up == 0) or errored out, rotate that blackholed
+        // Anycast IP to the back of host_cache so the next Turnstile retry picks a healthy edge.
+        if is_ech_direct
+            && matches!(final_stage, "closed_before_reply" | "io_error")
+        {
+            if let Some(failed_v4) = peer_v4 {
+                doh.rotate_host_cache_ip(&host, failed_v4);
+            }
+        }
         Ok(())
     }
 }
@@ -2234,5 +2318,68 @@ mod tests {
             .unwrap_err();
         assert!(timed_out.contains("timed out"));
         assert!(!timed_out.contains("secret"));
+    }
+
+    #[test]
+    fn challenge_tunnel_tracker_records_transitions_and_ignores_other_hosts() {
+        challenge_tunnel::clear_for_test();
+        assert_eq!(recent_challenge_tunnel_stage(), None);
+
+        assert!(challenge_tunnel::begin("linux.do", 443).is_none());
+        assert!(challenge_tunnel::begin("challenges.cloudflare.com", 80).is_none());
+        assert_eq!(recent_challenge_tunnel_stage(), None);
+
+        let a1 = challenge_tunnel::begin("Challenges.Cloudflare.com.", 443).expect("should track challenge host");
+        assert_eq!(recent_challenge_tunnel_stage(), Some("connecting"));
+        challenge_tunnel::update(Some(a1), "connect_failed");
+        assert_eq!(recent_challenge_tunnel_stage(), Some("connect_failed"));
+
+        let a2 = challenge_tunnel::begin("challenges.cloudflare.com", 443).expect("should track new attempt");
+        challenge_tunnel::update(Some(a2), "established");
+        assert_eq!(recent_challenge_tunnel_stage(), Some("established"));
+        // Stale update from older attempt must not overwrite newer attempt's stage.
+        challenge_tunnel::update(Some(a1), "connect_timeout");
+        assert_eq!(recent_challenge_tunnel_stage(), Some("established"));
+        challenge_tunnel::update(Some(a2), "closed_before_reply");
+        assert_eq!(recent_challenge_tunnel_stage(), Some("closed_before_reply"));
+        challenge_tunnel::update(Some(a2), "exchanged");
+        assert_eq!(recent_challenge_tunnel_stage(), Some("exchanged"));
+
+        challenge_tunnel::clear_for_test();
+    }
+
+    #[tokio::test]
+    async fn ech_direct_tunnel_rotates_host_cache_on_closed_before_reply() {
+        use std::net::Ipv4Addr;
+        use tokio::io::AsyncWriteExt;
+
+        let doh = DohResolver::new().unwrap();
+        let bad_ip = Ipv4Addr::new(104, 16, 123, 96);
+        let good_ip = Ipv4Addr::new(172, 66, 166, 61);
+        doh.seed_host_cache_for_test("challenges.cloudflare.com", vec![bad_ip, good_ip]);
+        assert_eq!(
+            doh.cached_host_ips_for_test("challenges.cloudflare.com"),
+            Some(vec![bad_ip, good_ip])
+        );
+
+        // Simulate closed_before_reply rotation (down > 0, up == 0 on bad_ip)
+        let (mut client_a, mut client_b) = tokio::io::duplex(128);
+        let (mut remote_a, remote_b) = tokio::io::duplex(128);
+        drop(remote_b);
+        client_a.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
+        drop(client_a);
+        let res = tokio::io::copy_bidirectional(&mut client_b, &mut remote_a).await;
+        let stage = match res {
+            Ok((0, _)) => "unused",
+            Ok((_, 0)) => "closed_before_reply",
+            Ok(_) => "exchanged",
+            Err(_) => "io_error",
+        };
+        assert!(matches!(stage, "closed_before_reply" | "io_error"));
+        doh.rotate_host_cache_ip("challenges.cloudflare.com", bad_ip);
+        assert_eq!(
+            doh.cached_host_ips_for_test("challenges.cloudflare.com"),
+            Some(vec![good_ip, bad_ip])
+        );
     }
 }

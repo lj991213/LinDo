@@ -3585,6 +3585,9 @@ internal fun LinDoApp(
             activeTopicDetail?.posts.isNullOrEmpty() &&
             isSafeCanaryRecoverableError(currentDetailErr)
 
+        val canRetryLoadMore = shouldRetryLoadMore && (isAuthorized || isGuestMode) && !isLoadingTopics && !isLoadingMoreTopics && topics.isNotEmpty()
+        val hadRecoverableForegroundError = hasRecoverableDetailError || hasRecoverableFeedError || canRetryLoadMore
+
         // 错峰恢复：先只恢复用户当前眼睛正在看的 1 个主视图，彻底避免切网瞬间齐射 4~6 个请求触发 Cloudflare 429 限流
         when {
             hasRecoverableDetailError -> {
@@ -3594,14 +3597,16 @@ internal fun LinDoApp(
                 if (topics.isNotEmpty()) feedError = null
                 loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod, isManualRefresh = true, automaticRecovery = true)
             }
-            shouldRetryLoadMore && (isAuthorized || isGuestMode) && !isLoadingTopics && !isLoadingMoreTopics && topics.isNotEmpty() -> {
+            canRetryLoadMore -> {
                 loadMoreError = false
                 loadMoreErrorMessage = LinDoCommonCopy.NETWORK_ERROR.text
                 loadNextPageTopics(forcePrepareRecovery = true, automaticRecovery = true)
             }
         }
 
-        // 次要后台同步延后 1.8s 错峰执行，且遇限流/验证自动让路
+        // 无前台待恢复错误时不在切网后主动发起后台请求（避免新 IP 下携带旧 cf_clearance 触发 403/429）；
+        // 仅在刚恢复了前台报错后延后 1.8s 温和同步未读通知，且遇限流/验证自动让路。
+        if (!hadRecoverableForegroundError) return@LaunchedEffect
         kotlinx.coroutines.delay(1_800L)
         if (LinuxDoRepository.isRateLimitedNow() ||
             LinuxDoRepository.isChallengeCooldownActive() ||
@@ -3610,7 +3615,7 @@ internal fun LinDoApp(
             return@LaunchedEffect
         }
         if (isAuthorized && feedError == null) {
-            syncUnreadNotificationsNow(background = true, force = true)
+            syncUnreadNotificationsNow(background = true, force = false)
         }
     }
 

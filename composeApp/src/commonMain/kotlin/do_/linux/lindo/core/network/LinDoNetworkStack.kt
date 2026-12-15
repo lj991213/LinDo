@@ -721,13 +721,27 @@ internal object AndroidVerificationEnginePolicy {
         return allValues
     }
 
+    const val FORUM_DOM_SETTLE_WITHOUT_PAGE_FINISH_MS: Long = 2_500L
+
+    /**
+     * Prevents a single slow/stalled third-party or CDN subresource from blocking verification
+     * completion for tens of seconds once Discourse `#data-preloaded` / `[data-discourse-setup]`
+     * is already committed in the non-challenged forum DOM.
+     */
+    fun isForumDomSettledForCompletion(
+        pageFinished: Boolean,
+        forumObservedDurationMs: Long
+    ): Boolean = pageFinished || forumObservedDurationMs >= FORUM_DOM_SETTLE_WITHOUT_PAGE_FINISH_MS
+
     /**
      * Decides how the visible verification modal should proceed when a non-challenged Discourse forum
      * document is observed (`isForumDocument && !isChallengeDocument`):
-     * - If a Cloudflare challenge was ALREADY observed (`challengeObserved == true`), complete immediately
-     *   (keeping the fast early-forum close path after Turnstile passes).
-     * - If NO challenge was observed yet:
-     *   - Wait for `onPageFinished` before deciding, rather than aborting load early with `stopLoading()`.
+     * - If a Cloudflare challenge was ALREADY observed (`challengeObserved == true`), or the user
+     *   reloaded after observing a challenge (`reloadedAfterChallenge == true`), or Cloudflare
+     *   silently minted a fresh unchallenged `cf_clearance` (`freshClearanceRotated == true`),
+     *   complete immediately via the settle check.
+     * - If NO challenge or fresh clearance rotation was observed yet:
+     *   - Wait for `onPageFinished` (or bounded Discourse DOM settle window) before deciding.
      *   - Once finished, report an unchallenged visit if a healthy `cf_clearance` already exists.
      *   - Otherwise, escalate strictly ONCE to `https://linux.do/challenge` to trigger site verification.
      *   - If `/challenge` was already attempted, stop and show an honest prompt instead of looping or
@@ -738,11 +752,13 @@ internal object AndroidVerificationEnginePolicy {
         pageFinished: Boolean,
         hasHealthyClearance: Boolean,
         challengeFallbackAttempted: Boolean,
-        reloadedAfterChallenge: Boolean = false
+        reloadedAfterChallenge: Boolean = false,
+        freshClearanceRotated: Boolean = false
     ): ForumDocumentVerificationDecision = when {
         // This only starts the settle check. On reload the original baseline and a
         // fresh stable clearance are both required, even before onPageFinished.
-        challengeObserved || reloadedAfterChallenge -> ForumDocumentVerificationDecision.COMPLETE
+        challengeObserved || reloadedAfterChallenge || freshClearanceRotated ->
+            ForumDocumentVerificationDecision.COMPLETE
         !pageFinished -> ForumDocumentVerificationDecision.WAIT_FOR_PAGE_FINISH
         hasHealthyClearance -> ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE
         !challengeFallbackAttempted -> ForumDocumentVerificationDecision.ESCALATE_TO_CHALLENGE_ROUTE
@@ -784,7 +800,8 @@ internal object AndroidVerificationEnginePolicy {
     fun inspectClearanceCookieHygiene(
         rawCookieHeader: String?,
         rawCookieInfos: List<String>,
-        isChallenged: (String) -> Boolean
+        isChallenged: (String) -> Boolean,
+        purgeIfOnlyChallenged: Boolean = false
     ): ClearanceHygieneReport {
         val headerValues = buildList {
             rawCookieHeader.orEmpty().split(';').forEach { segment ->
@@ -807,7 +824,8 @@ internal object AndroidVerificationEnginePolicy {
         }
         val hasDuplicates = headerValues.size > 1 || cfInfos.size > 1
         val hasChallenged = allValues.any(isChallenged)
-        val shouldPurgeStale = hasDuplicates
+        val shouldPurgeStale = hasDuplicates ||
+            (purgeIfOnlyChallenged && allValues.isNotEmpty() && allValues.all(isChallenged))
 
         val attrSummaries = cfInfos.map { raw ->
             val attrs = raw.substringAfter(';', "")
@@ -1170,7 +1188,6 @@ internal object AndroidVerificationEnginePolicy {
 
     enum class ClearanceRejectionAction {
         NONE,
-        AUTO_RESET_IN_PLACE,
         CIRCUIT_BREAK
     }
 
@@ -1182,21 +1199,27 @@ internal object AndroidVerificationEnginePolicy {
         val observedClearanceTag: String?
     )
 
+    fun describeCircuitBreakerRecovery(echActive: Boolean, vpnActive: Boolean): String = when {
+        echActive ->
+            "站点连续拒收验证结果，当前内置直连通道可能与验证节点出口不一致。建议切换为跟随系统网络后重试，或稍后再试。"
+        vpnActive ->
+            "站点连续拒收验证结果。检测到当前开启了 VPN 或代理，请确认代理规则中 linux.do 与 challenges.cloudflare.com 走同一固定节点（避免直连分流或自动负载均衡），调整后点击重新加载。"
+        else ->
+            "站点连续拒收验证结果，请切换网络环境后点击重新加载，或稍后再试。"
+    }
+
     /**
      * Tracks newly minted `cf_clearance` cookies that are immediately rejected by subsequent challenged
      * main-frame responses inside the visible verification modal:
-     * - 2 newly minted ticket rejections -> trigger a single Level-1 in-place browser environment reset
-     *   (unless an auto-reset already ran within the 10-minute cross-modal cooldown window, in which case
-     *   circuit-break directly).
-     * - 2 more newly minted ticket rejections after reset -> circuit-break and stop infinite reloading.
-     * - Identical or absent tickets do NOT increment the counter; reaching the forum resets all state.
+     * - 2 newly minted ticket rejections -> circuit-break cleanly without wiping `__cf_bm`, `_cfuvid`,
+     *   Turnstile `WebStorage`, or sub-site sessions (preserving Cloudflare trust continuity).
+     * - Identical or absent tickets do NOT increment the counter; reaching the forum or manual reload resets state.
      */
     class ClearanceRejectionTracker(
         private val rejectionsBeforeAction: Int = 2
     ) {
         private var lastObservedClearanceTag: String? = null
         private var freshRejectionsInPhase: Int = 0
-        private var resetAttemptedInModal: Boolean = false
         private var circuitBroken: Boolean = false
 
         @Synchronized
@@ -1207,7 +1230,7 @@ internal object AndroidVerificationEnginePolicy {
         @Synchronized
         fun onChallengedMainFrame(
             observedClearanceTag: String?,
-            inAutoResetCooldown: Boolean
+            inAutoResetCooldown: Boolean = false
         ): ClearanceRejectionOutcome {
             val cleanTag = observedClearanceTag?.takeIf { it.isNotBlank() && it != "none" }
             if (circuitBroken) {
@@ -1215,7 +1238,7 @@ internal object AndroidVerificationEnginePolicy {
                     action = ClearanceRejectionAction.CIRCUIT_BREAK,
                     rejectedFreshTicket = false,
                     freshRejectionsInPhase = freshRejectionsInPhase,
-                    resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                    resetAlreadyPerformed = inAutoResetCooldown,
                     observedClearanceTag = cleanTag
                 )
             }
@@ -1225,7 +1248,7 @@ internal object AndroidVerificationEnginePolicy {
                     action = ClearanceRejectionAction.NONE,
                     rejectedFreshTicket = false,
                     freshRejectionsInPhase = freshRejectionsInPhase,
-                    resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                    resetAlreadyPerformed = inAutoResetCooldown,
                     observedClearanceTag = null
                 )
             }
@@ -1234,22 +1257,15 @@ internal object AndroidVerificationEnginePolicy {
                     action = ClearanceRejectionAction.NONE,
                     rejectedFreshTicket = false,
                     freshRejectionsInPhase = freshRejectionsInPhase,
-                    resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                    resetAlreadyPerformed = inAutoResetCooldown,
                     observedClearanceTag = cleanTag
                 )
             }
             lastObservedClearanceTag = cleanTag
             freshRejectionsInPhase += 1
             val action = if (freshRejectionsInPhase >= rejectionsBeforeAction) {
-                if (!resetAttemptedInModal && !inAutoResetCooldown) {
-                    resetAttemptedInModal = true
-                    freshRejectionsInPhase = 0
-                    lastObservedClearanceTag = null
-                    ClearanceRejectionAction.AUTO_RESET_IN_PLACE
-                } else {
-                    circuitBroken = true
-                    ClearanceRejectionAction.CIRCUIT_BREAK
-                }
+                circuitBroken = true
+                ClearanceRejectionAction.CIRCUIT_BREAK
             } else {
                 ClearanceRejectionAction.NONE
             }
@@ -1257,7 +1273,7 @@ internal object AndroidVerificationEnginePolicy {
                 action = action,
                 rejectedFreshTicket = true,
                 freshRejectionsInPhase = freshRejectionsInPhase,
-                resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                resetAlreadyPerformed = inAutoResetCooldown,
                 observedClearanceTag = cleanTag
             )
         }
@@ -10137,8 +10153,8 @@ object LinuxDoRepository {
     }
     private val inFlightAvatarJobs = java.util.concurrent.ConcurrentHashMap<String, Deferred<String?>>()
     private val inFlightNotificationActorJobs = java.util.concurrent.ConcurrentHashMap<String, Deferred<TopicUser?>>()
-    // 独立的轻量头像/作者元数据解析并发信号量（与后台帖子摘要爬取完全隔离，消除排队饥饿）
-    private val avatarResolveSemaphore = Semaphore(6)
+    // 独立的轻量头像/作者元数据解析并发信号量（与后台帖子摘要爬取完全隔离，限制冷缓存瞬时并发防止触发 429）
+    private val avatarResolveSemaphore = Semaphore(2)
 
     internal fun clearAvatarAndActorCachesForTest() {
         inFlightAvatarJobs.values.forEach { it.cancel() }
