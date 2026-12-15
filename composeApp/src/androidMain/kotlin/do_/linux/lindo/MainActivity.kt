@@ -6207,14 +6207,16 @@ internal fun AndroidWebLoginModal(
         view: WebView,
         expectedEpoch: Long = epochGate.currentEpoch(),
         challengeRoute404: Boolean = false,
-        freshClearanceObserved: Boolean = false
+        freshClearanceObserved: Boolean = false,
+        fastTrackBeforeForumDom: Boolean = false
     ): Boolean {
         if (completed || dismissed || circuitBroken || noChallengePrompted || settlingToComplete || webViewRef !== view) {
             return false
         }
         val expectedLoadTrigger = loadTrigger
         val expectedChallenges = challengeResponses
-        val requireFresh = challengeRoute404 || reloadedAfterChallenge
+        val requireFresh = challengeRoute404 || reloadedAfterChallenge || fastTrackBeforeForumDom
+        val pinExpectedEpoch = reloadedAfterChallenge || fastTrackBeforeForumDom
         val myToken = activeSettleToken + 1L
         activeSettleToken = myToken
         settlingToComplete = true
@@ -6227,7 +6229,7 @@ internal fun AndroidWebLoginModal(
                 !noChallengePrompted &&
                 webViewRef === view &&
                 activeSettleToken == myToken &&
-                (!reloadedAfterChallenge || (verifyAccount == UserApiKeyAuthManager.sessionGeneration &&
+                (!pinExpectedEpoch || (verifyAccount == UserApiKeyAuthManager.sessionGeneration &&
                     currentEp == expectedEpoch)) &&
                 loadTrigger == expectedLoadTrigger &&
                 challengeResponses == expectedChallenges &&
@@ -6243,7 +6245,8 @@ internal fun AndroidWebLoginModal(
                 val tracker = AndroidVerificationEnginePolicy.ClearanceSettleTracker(
                     initialClearances = preVerifyClearanceValues,
                     startedAtMs = settleStartMs,
-                    maxBudgetMs = if (requireFresh) AndroidVerificationEnginePolicy.POST_CHALLENGE_SETTLE_404_BUDGET_MS
+                    maxBudgetMs = if (challengeRoute404 || reloadedAfterChallenge)
+                        AndroidVerificationEnginePolicy.POST_CHALLENGE_SETTLE_404_BUDGET_MS
                         else AndroidVerificationEnginePolicy.POST_CHALLENGE_SETTLE_MAX_BUDGET_MS
                 )
                 while (canStillFinish()) {
@@ -6262,7 +6265,7 @@ internal fun AndroidWebLoginModal(
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
                     "SiteVerify",
-                    "Post-challenge clearance observation ended (stable=${settledClearance != null}, settleMs=${android.os.SystemClock.elapsedRealtime() - settleStartMs})"
+                    "Post-challenge clearance observation ended (stable=${settledClearance != null}, fastTrack=$fastTrackBeforeForumDom, settleMs=${android.os.SystemClock.elapsedRealtime() - settleStartMs})"
                 )
             }
             MainActivity.flushWebViewCookies()
@@ -6274,7 +6277,9 @@ internal fun AndroidWebLoginModal(
                 } == true
                 if (!canStillFinish()) return false
                 if (!fresh) {
-                    showNoChallengePrompt(view, if (challengeRoute404) AndroidVerificationEnginePolicy.CHALLENGE_FALLBACK_URL else startUrl)
+                    if (!fastTrackBeforeForumDom) {
+                        showNoChallengePrompt(view, if (challengeRoute404) AndroidVerificationEnginePolicy.CHALLENGE_FALLBACK_URL else startUrl)
+                    }
                     return false
                 }
             }
@@ -6305,11 +6310,65 @@ internal fun AndroidWebLoginModal(
         }
     }
 
-    fun closePage() {
+    var closingSalvageCheck by remember(initialUrl) { mutableStateOf(false) }
+
+    fun dismissNow() {
         if (completed || dismissed) return
         dismissed = true
         if (verifying) NetworkRecoveryPolicy.androidVerifying = false
         if (noChallengePrompted) onNoChallenge(webViewRef) else onClose(webViewRef)
+    }
+
+    fun closePage() {
+        if (completed || dismissed || closingSalvageCheck) return
+        val canTrySalvage = verifying &&
+            !circuitBroken &&
+            !noChallengePrompted &&
+            pageError == null &&
+            verifyAccount == UserApiKeyAuthManager.sessionGeneration &&
+            (sawChallenge || reloadedAfterChallenge) &&
+            host.equals("linux.do", ignoreCase = true) &&
+            epochGate.canSalvagePostChallengeDismiss()
+        if (!canTrySalvage) {
+            dismissNow()
+            return
+        }
+        closingSalvageCheck = true
+        modalScope.launch {
+            try {
+                val hasFresh = withTimeoutOrNull(600L) {
+                    MainActivity.hasHealthyUnchallengedClearanceInWebView(excluding = preVerifyClearanceValues)
+                } == true
+                if (completed || dismissed) return@launch
+                if (AndroidVerificationEnginePolicy.shouldSalvageManualDismissAsVerified(
+                        verifying = verifying,
+                        circuitBroken = circuitBroken,
+                        noChallengePrompted = noChallengePrompted,
+                        hasPageError = pageError != null,
+                        sameAccountSession = verifyAccount == UserApiKeyAuthManager.sessionGeneration,
+                        challengeObserved = sawChallenge,
+                        reloadedAfterChallenge = reloadedAfterChallenge,
+                        host = host,
+                        epochEligible = epochGate.canSalvagePostChallengeDismiss(),
+                        freshClearanceRotated = hasFresh
+                    )
+                ) {
+                    withTimeoutOrNull(400L) { MainActivity.flushWebViewCookies() }
+                    if (!completed && !dismissed) {
+                        LinDoDiagnosticLogger.info(
+                            DiagnosticCategory.NETWORK,
+                            "SiteVerify",
+                            "Salvaged manual verification close after fresh cf_clearance rotation (page=${epochGate.currentEpoch()})"
+                        )
+                        finishVerification()
+                    }
+                } else {
+                    dismissNow()
+                }
+            } finally {
+                closingSalvageCheck = false
+            }
+        }
     }
 
     fun triggerReload() {
@@ -6357,7 +6416,7 @@ internal fun AndroidWebLoginModal(
         }
     }
 
-    BackHandler {
+    fun handleModalBack() {
         val live = webViewRef?.takeUnless(NativeWebViewReleaseGuard::isReleased)
         val navigatedBack = if (!verifying && live != null) {
             runCatching {
@@ -6375,6 +6434,9 @@ internal fun AndroidWebLoginModal(
             closePage()
         }
     }
+
+    BackHandler(onBack = ::handleModalBack)
+    do_.linux.lindo.ui.BackNavigationBridge.Handler(onBack = ::handleModalBack)
 
     DisposableEffect(initialUrl) {
         if (verifying) {
@@ -7250,7 +7312,10 @@ internal fun AndroidWebLoginModal(
                             isForum -> "forum"
                             else -> "waiting"
                         }
-                        if (isChallenge) sawChallenge = true
+                        if (isChallenge) {
+                            sawChallenge = true
+                            epochGate.onJsChallengeObserved(observedEpoch)
+                        }
                         if (obj?.optBoolean("widgetVisible") == true) presentCard = true
                         reportPageState(pageState, view)
                         if (epochGate.canCompleteVerification(observedEpoch, isForumDocument = isForum, isChallengeDocument = isChallenge)) {
@@ -7331,6 +7396,41 @@ internal fun AndroidWebLoginModal(
                             }
                         } else {
                             forumReadyEpoch = -1L
+                            if (epochGate.canFastTrackCommittedPostChallenge(observedEpoch, isChallengeDocument = isChallenge) &&
+                                host.equals("linux.do", ignoreCase = true) &&
+                                (sawChallenge || reloadedAfterChallenge)
+                            ) {
+                                val hasFreshRotatedCf = MainActivity.hasHealthyUnchallengedClearanceInWebView(
+                                    excluding = preVerifyClearanceValues
+                                )
+                                if (completed || dismissed || webViewRef !== view) {
+                                    return@LaunchedEffect
+                                }
+                                if (circuitBroken || noChallengePrompted) break
+                                if (observedEpoch != epochGate.currentEpoch()) break
+                                if (AndroidVerificationEnginePolicy.canFastTrackPostChallengeClearance(
+                                        host = host,
+                                        challengeObserved = sawChallenge,
+                                        reloadedAfterChallenge = reloadedAfterChallenge,
+                                        epochEligible = epochGate.canFastTrackCommittedPostChallenge(
+                                            observedEpoch,
+                                            isChallengeDocument = isChallenge
+                                        ),
+                                        freshClearanceRotated = hasFreshRotatedCf
+                                    )
+                                ) {
+                                    if (settleAndFinishVerification(
+                                            view,
+                                            expectedEpoch = observedEpoch,
+                                            freshClearanceObserved = true,
+                                            fastTrackBeforeForumDom = true
+                                        )
+                                    ) {
+                                        return@LaunchedEffect
+                                    }
+                                    break
+                                }
+                            }
                             if (!isChallenge &&
                                 !isForum &&
                                 epochGate.isEpochFinished(observedEpoch) &&

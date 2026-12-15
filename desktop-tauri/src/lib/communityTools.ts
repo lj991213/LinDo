@@ -1,4 +1,4 @@
-export type CommunityRoute = { page: "chat"; channel?: number } | { page: "profile" | "apps" | "wiki" };
+export type CommunityRoute = { page: "profile" | "apps" | "wiki" };
 export type Channel = {
   id: number; title: string; direct: boolean; unread: number;
   date?: string; preview?: string; muted?: boolean; lastId?: number;

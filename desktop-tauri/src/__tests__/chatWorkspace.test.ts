@@ -2,10 +2,11 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
-import { ChatWorkspace } from "../components/ChatWorkspace";
+import { TestChatWorkspace } from "./testChatWorkspace";
 import { chatFile, isChatImageFile, messageRows } from "../lib/communityTools";
 
 afterEach(() => {
+  document.body.replaceChildren();
   clearMocks();
   vi.unstubAllGlobals();
 });
@@ -27,11 +28,11 @@ function chat(response: (id: number, before: number) => any, readStatus = 200) {
     }
     return response(id, before);
   });
-  const root = createRoot(document.createElement("div"));
-  const render = () => act(async () => root.render(createElement(ChatWorkspace, {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const render = () => act(async () => root.render(createElement(TestChatWorkspace, {
     initial: 7, username: "reader",
     channels: [7, 8].map(id => ({id, title: "Channel" + id, direct: true, unread: 1})),
-    onClose: vi.fn(), onWeb: vi.fn(),
+    onWeb: vi.fn(),
   })));
   const click = (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
   return {render, click, requests, stop: () => act(async () => root.unmount())};
@@ -164,12 +165,12 @@ it("shows verify action on chat send 403 challenge without replaying write on re
     }
     return { status: 200, body: '{"success":"OK"}' };
   });
-  const root = createRoot(document.createElement("div"));
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
   try {
-    await act(async () => root.render(createElement(ChatWorkspace, {
+    await act(async () => root.render(createElement(TestChatWorkspace, {
       initial: 7, username: "reader",
       channels: [{ id: 7, title: "Channel7", direct: true, unread: 0 }],
-      onClose: vi.fn(), onWeb: vi.fn(), onVerify, verifyNeeded: true,
+      onWeb: vi.fn(), onVerify, verifyNeeded: true,
     })));
     const field = document.querySelector<HTMLTextAreaElement>(".chat-edit textarea")!;
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
@@ -217,16 +218,16 @@ it("blocks sending after a challenged chat upload, sends uploadType=chat-compose
     }
     return {};
   });
-  const root = createRoot(document.createElement("div"));
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
   try {
-    await act(async () => root.render(createElement(ChatWorkspace, {
+    await act(async () => root.render(createElement(TestChatWorkspace, {
       initial: 7, username: "reader",
       channels: [{ id: 7, title: "Channel7", direct: true, unread: 0 }],
       chatList: {
         ready: true, failed: false, paused: false, deferred: false, retry: vi.fn(),
         listen: (_id, handler) => { listener = handler; return () => {}; },
       },
-      onClose: vi.fn(), onWeb: vi.fn(), onVerify,
+      onWeb: vi.fn(), onVerify,
     })));
     const field = document.querySelector<HTMLTextAreaElement>(".chat-edit textarea")!;
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
@@ -330,15 +331,15 @@ it("auto-reloads failed chat list and room history on lastVerifiedAtMs without a
     }
     return {};
   });
-  const root = createRoot(document.createElement("div"));
-  const render = (lastVerifiedAtMs: number | null, listFailed: boolean) => act(async () => root.render(createElement(ChatWorkspace, {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const render = (lastVerifiedAtMs: number | null, listFailed: boolean) => act(async () => root.render(createElement(TestChatWorkspace, {
     initial: 7, username: "reader",
     channels: listFailed ? [] : [{ id: 7, title: "Channel7", direct: true, unread: 0 }],
     chatList: {
       ready: !listFailed, failed: listFailed, paused: false, deferred: false, retry: retryList,
       listen: () => () => {},
     },
-    onClose: vi.fn(), onWeb: vi.fn(), onVerify: vi.fn(),
+    onWeb: vi.fn(), onVerify: vi.fn(),
     lastVerifiedAtMs,
   })));
   try {
@@ -408,16 +409,16 @@ it("routes chat file attachment downloads through Save dialog without auto-open 
     }
     return {};
   });
-  const root = createRoot(document.createElement("div"));
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
   try {
-    await act(async () => root.render(createElement(ChatWorkspace, {
+    await act(async () => root.render(createElement(TestChatWorkspace, {
       initial: 7, username: "reader",
       channels: [{ id: 7, title: "Channel7", direct: true, unread: 0 }],
       chatList: {
         ready: true, failed: false, paused: false, deferred: false, retry: vi.fn(),
         listen: () => () => {},
       },
-      onClose: vi.fn(), onWeb, onVerify,
+      onWeb, onVerify,
     })));
     const fileBtn = document.querySelector<HTMLButtonElement>("button.chat-file")!;
     expect(fileBtn).not.toBeNull();
@@ -480,8 +481,8 @@ it("surfaces refresh prompt and pauses auto-read when an out-of-window arrival c
     }
     return {};
   });
-  const root = createRoot(document.createElement("div"));
-  const render = (updates?: Record<number, number>) => act(async () => root.render(createElement(ChatWorkspace, {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const render = (updates?: Record<number, number>) => act(async () => root.render(createElement(TestChatWorkspace, {
     initial: 7, username: "reader",
     channels: [{ id: 7, title: "Channel7", direct: true, unread: 1, lastId: 6 }],
     updates,
@@ -489,7 +490,7 @@ it("surfaces refresh prompt and pauses auto-read when an out-of-window arrival c
       ready: true, failed: false, paused: false, deferred: false, retry: vi.fn(),
       listen: (_id, handler) => { listener = handler; return () => {}; },
     },
-    onClose: vi.fn(), onWeb: vi.fn(),
+    onWeb: vi.fn(),
   })));
   try {
     await render(undefined);
@@ -572,15 +573,15 @@ it("uploads pasted clipboard images directly (browser + macOS native fallback) a
     else evt.dataTransfer = dt;
     return evt;
   };
-  const root = createRoot(document.createElement("div"));
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
   try {
-    await act(async () => root.render(createElement(ChatWorkspace, {
+    await act(async () => root.render(createElement(TestChatWorkspace, {
       initial: 7, username: "reader",
       channels: [
         { id: 7, title: "Channel7", direct: true, unread: 0 },
         { id: 8, title: "Channel8", direct: true, unread: 0 },
       ],
-      onClose: vi.fn(), onWeb: vi.fn(),
+      onWeb: vi.fn(),
     })));
     const textarea = document.querySelector<HTMLTextAreaElement>(".chat-edit textarea")!;
 
@@ -648,14 +649,14 @@ it("locks room switch while uploading and discards a late upload response if acc
     }
     return {};
   });
-  const root = createRoot(document.createElement("div"));
-  const renderFor = (username: string) => act(async () => root.render(createElement(ChatWorkspace, {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const renderFor = (username: string) => act(async () => root.render(createElement(TestChatWorkspace, {
     initial: 7, username,
     channels: [
       { id: 7, title: "Channel7", direct: true, unread: 0 },
       { id: 8, title: "Channel8", direct: true, unread: 0 },
     ],
-    onClose: vi.fn(), onWeb: vi.fn(),
+    onWeb: vi.fn(),
   })));
   try {
     await renderFor("reader");
@@ -726,11 +727,11 @@ it("never unlocks plain-text send after verification when chat upload failed unt
     }
     return {};
   });
-  const root = createRoot(document.createElement("div"));
-  const renderWith = (verifyNeeded: boolean, lastVerifiedAtMs: number | null) => act(async () => root.render(createElement(ChatWorkspace, {
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const renderWith = (verifyNeeded: boolean, lastVerifiedAtMs: number | null) => act(async () => root.render(createElement(TestChatWorkspace, {
     initial: 7, username: "reader",
     channels: [{ id: 7, title: "Channel7", direct: true, unread: 0 }],
-    onClose: vi.fn(), onWeb: vi.fn(), onVerify: vi.fn(),
+    onWeb: vi.fn(), onVerify: vi.fn(),
     verifyNeeded, lastVerifiedAtMs,
   })));
   try {
@@ -786,6 +787,54 @@ it("never unlocks plain-text send after verification when chat upload failed unt
     expect(document.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(false);
     await act(async () => document.querySelector<HTMLButtonElement>("button.primary")!.click());
     expect(sentPosts).toEqual([{ message: "带附件", uploadId: "88" }]);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("auto-fetches new messages when channel lastId advances at bottom, and shows refresh pill without jumping scroll when scrolled up", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mockWindows("main");
+  const bgFlags: boolean[] = [];
+  let serverIds = [10, 11];
+  mockIPC((cmd, args: any) => {
+    if (cmd === "site_request" && args.method === "GET") {
+      bgFlags.push(args.headers?.["Discourse-Background"] === "true");
+      return result(...serverIds);
+    }
+    return { status: 200, body: '{"success":"OK"}' };
+  });
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  const render = (lastId: number) => act(async () => root.render(createElement(TestChatWorkspace, {
+    initial: 7,
+    username: "reader",
+    channels: [{ id: 7, title: "Channel7", direct: true, unread: 1, lastId }],
+    onWeb: vi.fn(),
+  })));
+  try {
+    await render(11);
+    expect(bgFlags).toEqual([false]);
+    expect(Array.from(document.querySelectorAll(".chat-log article")).map(a => a.getAttribute("data-message"))).toEqual(["10", "11"]);
+
+    // At bottom: channel directory advances lastId to 12 -> immediately pulls message-12 silently in background
+    serverIds = [10, 11, 12];
+    await render(12);
+    expect(bgFlags).toEqual([false, true]);
+    expect(Array.from(document.querySelectorAll(".chat-log article")).map(a => a.getAttribute("data-message"))).toEqual(["10", "11", "12"]);
+
+    // Scrolled up reading history: channel directory advances lastId to 13 -> shows "有新消息" pill without auto-jumping scroll
+    const log = document.querySelector<HTMLDivElement>(".chat-log")!;
+    Object.defineProperties(log, { clientHeight: { value: 100 }, scrollHeight: { value: 400 } });
+    log.scrollTop = 20;
+    await act(async () => { log.dispatchEvent(new Event("scroll")); });
+    serverIds = [10, 11, 12, 13];
+    await render(13);
+    expect(bgFlags).toEqual([false, true]);
+    expect(document.querySelector(".chat-jump")?.textContent).toContain("有新消息");
+
+    // Clicking "有新消息" reconciles message-13 cleanly
+    await act(async () => { document.querySelector<HTMLButtonElement>(".chat-jump")!.click(); });
+    expect(Array.from(document.querySelectorAll(".chat-log article")).map(a => a.getAttribute("data-message"))).toEqual(["10", "11", "12", "13"]);
   } finally {
     await act(async () => root.unmount());
   }

@@ -2330,6 +2330,7 @@ export const MessagesView: React.FC<{
   onOpenAuth: () => void;
   chatUnread?: boolean;
   onOpenChat: (id?: number) => void;
+  chat?: { list: React.ReactNode; onWeb: () => void; onLeave: () => void };
   onTriggerVerify?: () => void;
   cfAttentionNeeded?: boolean;
   lastVerifiedAtMs?: number | null;
@@ -2360,6 +2361,7 @@ export const MessagesView: React.FC<{
   onOpenAuth,
   chatUnread,
   onOpenChat,
+  chat,
   onTriggerVerify,
   lastVerifiedAtMs = null,
   readerCollapsed = false,
@@ -2367,7 +2369,8 @@ export const MessagesView: React.FC<{
   centeredFeedMaxWidthPx,
   onToggleReaderCollapse,
 }) => {
-  const [subTab, setSubTab] = useState<"NOTIFICATIONS" | "PM" | "COMPOSE_PM">("NOTIFICATIONS");
+  const [mailTab, setSubTab] = useState<"NOTIFICATIONS" | "PM" | "COMPOSE_PM">("NOTIFICATIONS");
+  const subTab = chat ? "CHAT" : mailTab;
   const [catFilter, setCatFilter] = useState<
     "ALL" | "UNREAD" | "REPLY" | "REACTION" | "MENTION" | "SYSTEM"
   >("ALL");
@@ -2943,7 +2946,7 @@ export const MessagesView: React.FC<{
       lastJump.current = jumpNonce;
       pendingJump.current = list;
     }
-    if (pendingJump.current !== list || !isAuthorized || subTab === "COMPOSE_PM" || loadError) {
+    if (pendingJump.current !== list || !isAuthorized || subTab === "COMPOSE_PM" || subTab === "CHAT" || loadError) {
       pendingJump.current = null;
     } else if (!loading) {
       pendingJump.current = null;
@@ -2953,7 +2956,7 @@ export const MessagesView: React.FC<{
 
   const msgSelectedInList =
     selectedTopicId !== null &&
-    subTab !== "COMPOSE_PM" &&
+    subTab !== "COMPOSE_PM" && subTab !== "CHAT" &&
     (subTab === "PM"
       ? pmList.some((pm) => pm.id === selectedTopicId)
       : filteredItems.some((n) => n.topicId === selectedTopicId));
@@ -2994,7 +2997,10 @@ export const MessagesView: React.FC<{
     <div
       data-reader-collapsed={readerCollapsed ? "true" : "false"}
       className="lindo-pane-divider-r relative flex h-full w-full flex-col"
-      style={{ backgroundColor: "var(--feed-surface)" }}
+      style={{
+        backgroundColor: "var(--feed-surface)",
+        ...(centeredFeedMaxWidthPx ? { ["--centered-track-max" as string]: `${centeredFeedMaxWidthPx}px` } : {}),
+      }}
     >
       <div
         onMouseDown={handleTitlebarMouseDown}
@@ -3012,7 +3018,7 @@ export const MessagesView: React.FC<{
           >
             {isAuthorized && subTab === "PM" && pmBox === "archive" ? "已归档" : "消息"}
           </h2>
-          {isAuthorized && subTab !== "COMPOSE_PM" && !loading && !loadError && (scrolled || unreadIndex > 0) && (
+          {isAuthorized && subTab !== "COMPOSE_PM" && subTab !== "CHAT" && !loading && !loadError && (scrolled || unreadIndex > 0) && (
             <button
               type="button"
               onClick={jumpToLatest}
@@ -3031,6 +3037,15 @@ export const MessagesView: React.FC<{
                 style={{ color: "var(--active-chip-text)" }}
               >
                 登录
+              </button>
+            ) : chat ? (
+              <button
+                type="button"
+                onClick={chat.onWeb}
+                className="lindo-interactive flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12px]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                网页版聊天<LinDoIcons.ExternalLink size={14} />
               </button>
             ) : subTab === "NOTIFICATIONS" ? (
               <>
@@ -3124,21 +3139,25 @@ export const MessagesView: React.FC<{
 
         {isAuthorized && (
           <div className="lindo-no-drag mt-2 flex select-none items-center gap-5 text-[13.5px]">
-            {[
+            {([
               { key: "NOTIFICATIONS", label: "通知" },
               { key: "PM", label: "私信" },
               { key: "CHAT", label: "聊天" },
-            ].map((t) => {
+            ] as const).map((t) => {
               const active =
                 t.key === "PM" ? subTab === "PM" || subTab === "COMPOSE_PM" : subTab === t.key;
               return (
                 <button
                   key={t.key}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => {
                     const go = () => {
                       if (t.key === "CHAT") onOpenChat();
-                      else setSubTab(t.key as any);
+                      else {
+                        chat?.onLeave();
+                        setSubTab(t.key);
+                      }
                     };
                     if (subTab === "COMPOSE_PM") guardPmExit(go);
                     else go();
@@ -3282,7 +3301,7 @@ export const MessagesView: React.FC<{
             去登录
           </button>
         </div>
-      ) : (
+      ) : chat ? chat.list : (
         <div
           ref={msgScrollRef}
           className="lindo-scroll flex-1 min-h-0"

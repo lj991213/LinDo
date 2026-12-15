@@ -222,6 +222,31 @@ export function ChatEditor({ owner, channel, id, peer, draft, input, edit, disab
   const markup = dateMarkup(date, time, zone.trim());
   const richSeed = useRef("");
   const selection = useRef<[number,number] | null>(null);
+  const fitDraft = useCallback(() => {
+    const field = input.current;
+    if (!field || !field.clientWidth) return;
+    field.style.height = "auto";
+    field.style.height = Math.min(134, field.scrollHeight) + "px";
+  }, [input]);
+  useLayoutEffect(fitDraft, [draft, rich, fitDraft]);
+  // Dragging the split or opening a collapsed pane can rewrap an unchanged draft.
+  useLayoutEffect(() => {
+    const field = input.current;
+    if (!field || typeof ResizeObserver === "undefined") return;
+    let width = field.clientWidth;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (width === field.clientWidth) return;
+      width = field.clientWidth;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fitDraft);
+    });
+    observer.observe(field);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [rich, input, fitDraft]);
   useLayoutEffect(() => {
     const pos = selection.current;
     if (!pos) return;

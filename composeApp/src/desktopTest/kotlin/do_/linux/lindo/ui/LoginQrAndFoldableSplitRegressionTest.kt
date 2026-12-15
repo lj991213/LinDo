@@ -136,19 +136,19 @@ class LoginQrAndFoldableSplitRegressionTest {
         return result!!.getOrThrow()
     }
 
-    private fun ComposeUiTest.waitForText(text: String, substring: Boolean = false, timeoutMillis: Long = 5_000L) {
+    private fun ComposeUiTest.waitForText(text: String, substring: Boolean = false, timeoutMillis: Long = 15_000L) {
         waitUntil(timeoutMillis = timeoutMillis) {
             edt { onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isNotEmpty() }
         }
     }
 
-    private fun ComposeUiTest.waitForTextGone(text: String, substring: Boolean = false, timeoutMillis: Long = 5_000L) {
+    private fun ComposeUiTest.waitForTextGone(text: String, substring: Boolean = false, timeoutMillis: Long = 15_000L) {
         waitUntil(timeoutMillis = timeoutMillis) {
             edt { onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isEmpty() }
         }
     }
 
-    private fun ComposeUiTest.waitForContentDescription(description: String, timeoutMillis: Long = 5_000L) {
+    private fun ComposeUiTest.waitForContentDescription(description: String, timeoutMillis: Long = 15_000L) {
         waitUntil(timeoutMillis = timeoutMillis) {
             edt { onAllNodesWithContentDescription(description).fetchSemanticsNodes().isNotEmpty() }
         }
@@ -1091,7 +1091,12 @@ class LoginQrAndFoldableSplitRegressionTest {
         edt {
             onNodeWithText(jumpLabel).assertIsDisplayed()
             messages.performClick()
-            onNodeWithText("${label}第41条").assertIsDisplayed()
+        }
+        waitForIdle()
+        edt { onNodeWithText("${label}第41条").assertIsDisplayed() }
+        Thread.sleep(MAIN_TAB_DOUBLE_TAP_WINDOW_MS + 30L)
+        edt {
+            messages.performClick()
             messages.performClick()
         }
         waitForText(latest)

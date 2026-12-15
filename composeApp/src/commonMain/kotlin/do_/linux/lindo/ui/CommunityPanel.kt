@@ -148,7 +148,40 @@ internal class CommunityPanelState(val owner: String) {
     val hasUnreadDirect: Boolean get() = channels.orEmpty().any { it.direct && remaining(it) > 0 }
     val arrivals = kotlinx.coroutines.flow.MutableSharedFlow<ChatArrival>(extraBufferCapacity = 32)
     var paused by mutableStateOf(false)
+    var busDelivered by mutableStateOf(false)
+    var nudgeCount by mutableIntStateOf(0)
+    private var wakeUnreadPoll: (() -> Unit)? = null
+
+    fun bindWake(fn: (() -> Unit)?) {
+        wakeUnreadPoll = fn
+    }
+
+    fun nudgePoll() {
+        nudgeCount++
+        wakeUnreadPoll?.invoke()
+    }
+
+    fun noteRoomLatest(channelId: Int, message: ChatMessage) {
+        val list = channels ?: return
+        val idx = list.indexOfFirst { it.id == channelId }
+        if (idx < 0) return
+        val cur = list[idx]
+        if ((cur.lastId ?: 0L) >= message.id) return
+        val previewText = (message.text.trim().ifEmpty { message.attachments.firstOrNull()?.name.orEmpty() })
+            .ifEmpty { cur.preview }
+            .take(160)
+            .replace('\n', ' ')
+            .trim()
+        val updated = cur.copy(
+            lastId = message.id,
+            preview = previewText,
+            date = message.date.ifBlank { cur.date }
+        )
+        channels = list.toMutableList().also { it[idx] = updated }
+    }
+
     fun receive(id: Int, seq: Long, message: ChatMessage?) {
+        busDelivered = true
         val previous = updates[id]
         if (previous != null && previous >= seq) return
         updates[id] = seq

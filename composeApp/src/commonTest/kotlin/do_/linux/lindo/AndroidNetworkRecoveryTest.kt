@@ -1247,4 +1247,109 @@ class AndroidNetworkRecoveryTest {
             CookieSentinel.clearAll()
         }
     }
+
+    @Test fun postChallengeCommittedNavigationFastTracksAndSalvagesManualCloseWithFreshClearance() {
+        CfClearanceAuthority.reset()
+        try {
+            val policy = AndroidVerificationEnginePolicy
+            val preVerify = setOf("cf_stale_263fb9")
+            CfClearanceAuthority.noteChallenged("cf_stale_263fb9")
+
+            // Page 1: initial challenge page (429 cf-mitigated=challenge). Must NEVER fast-track or salvage dismiss!
+            val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+            gate.onMainFrameHttpError("https://linux.do/t/3296532", statusCode = 429, challenged = true)
+            val e1 = gate.onPageStarted("https://linux.do/t/3296532")
+            gate.onMainFrameCommitted(e1)
+            assertFalse(gate.canFastTrackCommittedPostChallenge(e1, isChallengeDocument = false))
+            assertFalse(gate.canSalvagePostChallengeDismiss())
+
+            // Page 2: Turnstile passes and redirects to main frame (state=waiting before #data-preloaded finishes).
+            // Chromium CookieManager already received the brand-new unchallenged cf_clearance (`cf_fresh_b21855`).
+            val e2 = gate.onPageStarted("https://linux.do/t/3296532")
+            // Even 200ms after onPageStarted (before onPageCommitVisible), manual `×` close salvages the fresh clearance:
+            assertTrue(gate.canSalvagePostChallengeDismiss())
+            val hasFresh = policy.hasUsableClearance(
+                values = listOf("cf_stale_263fb9", "cf_fresh_b21855"),
+                excluding = preVerify,
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertTrue(hasFresh)
+            assertTrue(
+                policy.shouldSalvageManualDismissAsVerified(
+                    verifying = true,
+                    circuitBroken = false,
+                    noChallengePrompted = false,
+                    hasPageError = false,
+                    sameAccountSession = true,
+                    challengeObserved = true,
+                    reloadedAfterChallenge = false,
+                    host = "linux.do",
+                    epochEligible = gate.canSalvagePostChallengeDismiss(),
+                    freshClearanceRotated = hasFresh
+                )
+            )
+            // Without a fresh unchallenged cf_clearance (e.g. only pre-verify or challenged cookie), dismiss is NOT salvaged:
+            val onlyStale = policy.hasUsableClearance(
+                values = listOf("cf_stale_263fb9"),
+                excluding = preVerify,
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertFalse(onlyStale)
+            assertFalse(
+                policy.shouldSalvageManualDismissAsVerified(
+                    verifying = true,
+                    circuitBroken = false,
+                    noChallengePrompted = false,
+                    hasPageError = false,
+                    sameAccountSession = true,
+                    challengeObserved = true,
+                    reloadedAfterChallenge = false,
+                    host = "linux.do",
+                    epochEligible = gate.canSalvagePostChallengeDismiss(),
+                    freshClearanceRotated = onlyStale
+                )
+            )
+
+            // Once onPageCommitVisible(page=2) fires while Discourse DOM is still streaming (isForum = false),
+            // fast-track triggers immediately without waiting 8–10s for full Ember/HTML payload:
+            gate.onMainFrameCommitted(e2)
+            assertTrue(gate.canFastTrackCommittedPostChallenge(e2, isChallengeDocument = false))
+            assertTrue(
+                policy.canFastTrackPostChallengeClearance(
+                    host = "linux.do",
+                    challengeObserved = true,
+                    reloadedAfterChallenge = false,
+                    epochEligible = gate.canFastTrackCommittedPostChallenge(e2, isChallengeDocument = false),
+                    freshClearanceRotated = hasFresh
+                )
+            )
+
+            // Guardrails: if page=2 renders a JS challenge interstitial or hits a non-challenge 404 on a restricted
+            // topic (before root fallback), neither fast-track nor dismiss salvage is permitted on that failed epoch:
+            assertFalse(gate.canFastTrackCommittedPostChallenge(e2, isChallengeDocument = true))
+            val jsChallengeGate = AndroidVerificationEnginePolicy.VerificationEpochGate().apply {
+                onMainFrameHttpError("https://linux.do/", statusCode = 429, challenged = true)
+                onPageStarted("https://linux.do/")
+                val p2 = onPageStarted("https://linux.do/")
+                onMainFrameCommitted(p2)
+                onJsChallengeObserved(p2)
+            }
+            assertFalse(jsChallengeGate.canFastTrackCommittedPostChallenge(2L, isChallengeDocument = false))
+            assertFalse(jsChallengeGate.canSalvagePostChallengeDismiss())
+
+            val restrictedTopicGate = AndroidVerificationEnginePolicy.VerificationEpochGate().apply {
+                onMainFrameHttpError("https://linux.do/t/9999999", statusCode = 429, challenged = true)
+                val p1 = onPageStarted("https://linux.do/t/9999999")
+                onMainFrameCommitted(p1)
+                onMainFrameFinished(p1)
+                onMainFrameHttpError("https://linux.do/t/9999999", statusCode = 404, challenged = false)
+                val p2 = onPageStarted("https://linux.do/t/9999999")
+                onMainFrameCommitted(p2)
+            }
+            assertFalse(restrictedTopicGate.canFastTrackCommittedPostChallenge(2L, isChallengeDocument = false))
+            assertFalse(restrictedTopicGate.canSalvagePostChallengeDismiss())
+        } finally {
+            CfClearanceAuthority.reset()
+        }
+    }
 }

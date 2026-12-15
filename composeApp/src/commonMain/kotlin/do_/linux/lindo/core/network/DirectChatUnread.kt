@@ -225,11 +225,13 @@ internal fun directChatUnreadUpdates(
     fetch: suspend () -> DirectChatSnapshot?,
     bus: DiscourseMessageBusClient = discourseMessageBus,
     onMessage: (Int, Long, ChatMessage?) -> Unit = { _, _, _ -> },
-    initialSnapshot: DirectChatSnapshot? = null
+    initialSnapshot: DirectChatSnapshot? = null,
+    bindWake: ((() -> Unit)?) -> Unit = {}
 ) = flow {
     val changes = Channel<Unit>(Channel.CONFLATED)
     val alreadyUnread = AtomicBoolean(false)
     val subscriptions = mutableMapOf<String, () -> Unit>()
+    bindWake { changes.trySend(Unit) }
     fun applySnapshot(snapshot: DirectChatSnapshot) {
         (subscriptions.keys - snapshot.cursors.keys).forEach { subscriptions.remove(it)?.invoke() }
         snapshot.cursors.forEach { (channel, cursor) ->
@@ -271,6 +273,7 @@ internal fun directChatUnreadUpdates(
             withTimeoutOrNull(180_000L) { changes.receive() }
         }
     } finally {
+        bindWake(null)
         subscriptions.values.forEach { it() }
         changes.close()
     }

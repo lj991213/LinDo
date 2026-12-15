@@ -2,6 +2,7 @@ import { createElement, act } from "react";
 import { createRoot } from "react-dom/client";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
+import { TestChatWorkspace } from "./testChatWorkspace";
 import { CommunityPanel } from "../components/CommunityPanel";
 import { OpenTopicBar } from "../components/OpenTopicBar";
 import type { TopicSummary } from "../lib/types";
@@ -27,7 +28,7 @@ it.each([429, 200])("loads badge metadata in the background only after a valid p
   const root = createRoot(document.createElement("div"));
   try {
     await act(async () => root.render(createElement(CommunityPanel, {
-      username: "reader", route: { page: "profile" }, channels: [], onWeb: vi.fn(), onClose: vi.fn(),
+      username: "reader", route: { page: "profile" }, onWeb: vi.fn(), onClose: vi.fn(),
     })));
     const editor = document.querySelector("dialog input");
     if (status === 429) expect(editor).toBeNull();
@@ -50,19 +51,21 @@ it("does not request history, read receipts or verification for each incoming ch
     if (/verif|challenge/i.test(command)) calls.push(command);
     return {};
   });
-  const root = createRoot(document.createElement("div"));
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
   try {
     for (const seq of [1, 2, 3, 4]) {
-      await act(async () => root.render(createElement(CommunityPanel, {
-        username: "reader", route: { page: "chat", channel: 7 }, channels: [],
-        updates: { 7: seq }, onWeb: vi.fn(), onClose: vi.fn(),
+      await act(async () => root.render(createElement(TestChatWorkspace, {
+        username: "reader", initial: 7, channels: [],
+        updates: { 7: seq }, onWeb: vi.fn(),
       })));
     }
     expect(calls).toEqual(["GET /chat/api/channels/7/messages"]);
-    expect(document.querySelector("dialog")?.textContent).toContain("重新加载");
-    expect(document.querySelector("dialog button.primary:not(:disabled)")).toBeNull();
+    expect(host.querySelector(".chat-history")?.textContent).toContain("重新加载");
+    expect(host.querySelector(".chat-history button.primary:not(:disabled)")).toBeNull();
   } finally {
     await act(async () => root.unmount());
+    host.remove();
   }
 });
 
@@ -129,29 +132,24 @@ it.each(["chat", "profile"] as const)(
           : { user: { username: "me", name: "Me", user_option: { email_level: 1 } } };
       return { status: 200, body: JSON.stringify(body) };
     });
-    const root = createRoot(document.createElement("div"));
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
     try {
-      await act(async () =>
-        root.render(
-          createElement(CommunityPanel, {
-            username: "me",
-            route: page === "chat" ? { page, channel: 7 } : { page },
-            channels: [],
-            onWeb: vi.fn(),
-            onClose: vi.fn(),
-          }),
-        ),
-      );
-      const dialog = document.querySelector("dialog")!;
-      const field = dialog.querySelector(page === "chat" ? "textarea" : "input") as HTMLInputElement;
+      await act(async () => root.render(
+        page === "chat"
+          ? createElement(TestChatWorkspace, { username: "me", initial: 7, channels: [], onWeb: vi.fn() })
+          : createElement(CommunityPanel, { username: "me", route: { page }, onWeb: vi.fn(), onClose: vi.fn() })
+      ));
+      const panel = document.querySelector(page === "chat" ? ".chat-history" : "dialog")!;
+      const field = panel.querySelector(page === "chat" ? "textarea" : "input") as HTMLInputElement;
       expect(field).toBeTruthy();
-      if (page === "profile") expect(dialog.querySelector("textarea")?.disabled).toBe(true);
+      if (page === "profile") expect(panel.querySelector("textarea")?.disabled).toBe(true);
       const setValue = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!;
       await act(async () => {
         setValue.call(field, "修改内容");
         field.dispatchEvent(new Event("input", { bubbles: true }));
       });
-      const submit = dialog.querySelector("button.primary") as HTMLButtonElement;
+      const submit = panel.querySelector("button.primary") as HTMLButtonElement;
       expect(submit.disabled).toBe(false);
       await act(async () => submit.click());
       expect(field.value).toBe("修改内容");
@@ -162,6 +160,7 @@ it.each(["chat", "profile"] as const)(
       ]);
     } finally {
       await act(async () => root.unmount());
+      host.remove();
     }
   },
 );

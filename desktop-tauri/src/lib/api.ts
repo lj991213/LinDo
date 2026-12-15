@@ -3838,10 +3838,18 @@ export function normalizeNotificationsLoadMoreUrl(raw: unknown): string | null {
   return `https://linux.do/notifications.json?${query}`;
 }
 
-export async function fetchChatHistory(owner: string, channel: number, before?: number) {
+export async function fetchChatHistory(
+  owner: string,
+  channel: number,
+  before?: number,
+  opts?: { background?: boolean }
+) {
   const url = "https://linux.do/chat/api/channels/" + channel + "/messages?page_size=30&direction=past" +
     (before ? "&target_message_id=" + before : "");
-  return messageRows(await getJsonOrThrow(url, false, { Referer: "https://linux.do/chat/c/-/" + channel }, owner), channel);
+  return messageRows(
+    await getJsonOrThrow(url, Boolean(opts?.background), { Referer: "https://linux.do/chat/c/-/" + channel }, owner),
+    channel
+  );
 }
 
 export const LINDO_AUTHOR_USERNAME = "jedilus";

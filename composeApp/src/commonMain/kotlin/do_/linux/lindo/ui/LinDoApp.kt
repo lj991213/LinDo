@@ -2904,11 +2904,13 @@ internal fun LinDoApp(
                 LinuxDoRepository.refreshUnreadNotifications(background = background)
             }.getOrNull()
             if (refreshed != null) {
+                val prevUnread = liveUnreadNotificationCount
                 liveUnreadNotificationCount = refreshed
                 fullUserProfile = fullUserProfile?.copy(unreadNotifications = refreshed)
                 lastUnreadSyncedAtMs = System.currentTimeMillis()
                 unreadSyncFailureStreak = 0
                 unreadSyncBackoffUntilMs = 0L
+                if (refreshed > prevUnread) community.nudgePoll()
             } else if (background) {
                 val streak = (unreadSyncFailureStreak + 1).coerceAtMost(4)
                 unreadSyncFailureStreak = streak
@@ -2929,10 +2931,12 @@ internal fun LinDoApp(
         profileSyncJob = scope.launch {
             val profile = LinuxDoRepository.fetchCurrentUserProfile(background = background)
             if (profile != null && session == UserApiKeyAuthManager.sessionGeneration) {
+                val prevUnread = liveUnreadNotificationCount
                 fullUserProfile = profile
                 liveUnreadNotificationCount = profile.unreadNotifications
                 lastUnreadSyncedAtMs = System.currentTimeMillis()
                 lastProfileSyncedAtMs = System.currentTimeMillis()
+                if (profile.unreadNotifications > prevUnread) community.nudgePoll()
             }
             // 不在启动/资料同步时预拉取全站 /badges.json 或 /emojis.json（避免触发 Cloudflare 429 突发挑战），改为打开徽章页或表情面板时按需懒加载
         }
@@ -4101,7 +4105,8 @@ internal fun LinDoApp(
                 do_.linux.lindo.core.network.directChatUnreadUpdates(
                     fetch = { community.readChannels(chatUserId) },
                     onMessage = community::receive,
-                    initialSnapshot = community.cachedFreshSnapshot()
+                    initialSnapshot = community.cachedFreshSnapshot(),
+                    bindWake = community::bindWake
                 ).collect { /* Badges derive from the same channel snapshot and confirmed read position. */ }
             } finally {
                 community.retryList = null

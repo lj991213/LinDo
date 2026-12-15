@@ -7,35 +7,24 @@ import {
 } from "../lib/api";
 import {
   optionLabels,
-  type Channel,
   type CommunityRoute,
   type Options,
 } from "../lib/communityTools";
 import type { UserAccountPreferencesSnapshot } from "../lib/types";
 import "./CommunityPanel.css";
 import { MiniAppsPanel, WikiDirectory } from "./MiniAppsPanel";
-import { ChatWorkspace, type ChatListState } from "./ChatWorkspace";
 
 type Props = {
   route: CommunityRoute;
   username: string;
-  channels: Channel[];
-  chatList?: ChatListState;
-  updates?: Record<number, number>;
   onClose: () => void;
   onSaved?: (profile: UserAccountPreferencesSnapshot) => void;
   onWeb: (url: string) => void;
-  onVerify?: () => void;
-  verifyNeeded?: boolean;
-  lastVerifiedAtMs?: number | null;
 };
-const titles = { chat: "社区聊天", apps: "应用广场", wiki: "社区 Wiki", profile: "个人资料与站点偏好" };
+const titles = { apps: "应用广场", wiki: "社区 Wiki", profile: "个人资料与站点偏好" };
 const errorText = (e: unknown) => (e instanceof Error && e.message ? e.message : "操作未完成，请稍后重试");
 
 export function CommunityPanel(props: Props) {
-  if (props.route.page === "chat") {
-    return <ChatWorkspace key={props.username} {...props} initial={props.route.channel} />;
-  }
   if (props.route.page === "apps") {
     return <MiniAppsPanel key={props.username} username={props.username} onWeb={props.onWeb} onClose={props.onClose} />;
   }
@@ -53,7 +42,6 @@ function OtherPanel({ route, username, onClose, onSaved, onWeb }: Props) {
     return () => el.close?.();
   }, []);
   const web = {
-    chat: "https://linux.do/chat",
     apps: "https://linux.do/apps",
     wiki: "https://wiki.linux.do/",
     profile: "https://linux.do/my/preferences",

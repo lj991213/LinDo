@@ -786,6 +786,53 @@ internal object AndroidVerificationEnginePolicy {
         }
     }
 
+    /**
+     * Once a Cloudflare challenge was observed (or reloaded after challenge) and Turnstile has
+     * navigated to a committed `page >= 2` main frame on `https://linux.do` with no HTTP/network
+     * error and no challenge DOM, a freshly minted unchallenged `cf_clearance` (`!in preVerifyClearanceValues`)
+     * already in Chromium `CookieManager` allows immediate entry into the `1.25s` settle check —
+     * avoiding an unnecessary 8–10s `state=waiting` hang while Discourse downloads its full HTML DOM.
+     */
+    fun canFastTrackPostChallengeClearance(
+        host: String,
+        challengeObserved: Boolean,
+        reloadedAfterChallenge: Boolean,
+        epochEligible: Boolean,
+        freshClearanceRotated: Boolean
+    ): Boolean =
+        host.equals("linux.do", ignoreCase = true) &&
+            (challengeObserved || reloadedAfterChallenge) &&
+            epochEligible &&
+            freshClearanceRotated
+
+    /**
+     * When the user taps `×` or presses Back right after Turnstile disappears into `page >= 2`
+     * (`state=waiting` / settling) and Chromium `CookieManager` ALREADY holds a brand-new unchallenged
+     * `cf_clearance` (`!in preVerifyClearanceValues`), salvage the dismiss as a completed verification
+     * pass instead of discarding the fresh clearance as cancelled.
+     */
+    fun shouldSalvageManualDismissAsVerified(
+        verifying: Boolean,
+        circuitBroken: Boolean,
+        noChallengePrompted: Boolean,
+        hasPageError: Boolean,
+        sameAccountSession: Boolean,
+        challengeObserved: Boolean,
+        reloadedAfterChallenge: Boolean,
+        host: String,
+        epochEligible: Boolean,
+        freshClearanceRotated: Boolean
+    ): Boolean =
+        verifying &&
+            !circuitBroken &&
+            !noChallengePrompted &&
+            !hasPageError &&
+            sameAccountSession &&
+            (challengeObserved || reloadedAfterChallenge) &&
+            host.equals("linux.do", ignoreCase = true) &&
+            epochEligible &&
+            freshClearanceRotated
+
     fun shouldAllowModalNavigation(
         isForMainFrame: Boolean,
         scheme: String?,
@@ -1011,6 +1058,12 @@ internal object AndroidVerificationEnginePolicy {
             epoch > 0L && epoch == currentEpoch && committedEpoch == epoch && !isEpochFailed(epoch) && !isEpochChallenged(epoch)
 
         @Synchronized
+        fun onJsChallengeObserved(epoch: Long) {
+            if (epoch <= 0L || epoch != currentEpoch) return
+            challengedEpoch = epoch
+        }
+
+        @Synchronized
         fun canCompleteVerification(
             observedEpoch: Long,
             isForumDocument: Boolean,
@@ -1023,6 +1076,24 @@ internal object AndroidVerificationEnginePolicy {
                 !isEpochChallenged(observedEpoch) &&
                 isForumDocument &&
                 !isChallengeDocument
+
+        @Synchronized
+        fun canFastTrackCommittedPostChallenge(
+            observedEpoch: Long,
+            isChallengeDocument: Boolean
+        ): Boolean =
+            observedEpoch >= 2L &&
+                observedEpoch == currentEpoch &&
+                committedEpoch == observedEpoch &&
+                !isEpochFailed(observedEpoch) &&
+                !isEpochChallenged(observedEpoch) &&
+                !isChallengeDocument
+
+        @Synchronized
+        fun canSalvagePostChallengeDismiss(): Boolean =
+            currentEpoch >= 2L &&
+                !isEpochChallenged(currentEpoch) &&
+                (!isEpochFailed(currentEpoch) || isChallengeRoute404(currentEpoch))
     }
 
     const val AUTO_RESET_COOLDOWN_MS: Long = 10L * 60_000L
@@ -7451,14 +7522,24 @@ object LinuxDoRepository {
             }
         }
 
-    internal suspend fun fetchChatHistory(owner: String, channel: Int, before: Long?) = chatRequest(owner, channel) {
+    internal suspend fun fetchChatHistory(
+        owner: String,
+        channel: Int,
+        before: Long?,
+        background: Boolean = false
+    ) = chatRequest(owner, channel) {
         val url = "https://linux.do/chat/api/channels/$channel/messages?page_size=30&direction=past" +
             (before?.let { "&target_message_id=$it" } ?: "")
+        val headers = if (background) {
+            mapOf("Referer" to "https://linux.do/chat/c/-/$channel", "Discourse-Background" to "true")
+        } else {
+            mapOf("Referer" to "https://linux.do/chat/c/-/$channel")
+        }
         parseChatMessages(
             readApiObject(
                 executeHttp(
                     url,
-                    extraHeaders = mapOf("Referer" to "https://linux.do/chat/c/-/$channel"),
+                    extraHeaders = headers,
                     preserveFailure = true
                 )
             ),

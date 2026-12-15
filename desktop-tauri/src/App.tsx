@@ -6,6 +6,7 @@ import { BetaUpdateConfirmModal } from "./components/SecondaryScreens";
 import { chooseResumeFloor, createTopicPositions } from "./lib/topicResume";
 import { MascotIllustration } from "./components/MascotIllustration";
 import { normalizeThemeStyle, resolveUiVisualMode, UiVisualModeProvider } from "./lib/uiVisualMode";
+import { ChatPane, ChatWorkspace } from "./components/ChatWorkspace";
 import { CommunityPanel } from "./components/CommunityPanel";
 import { recordApp, type CommunityRoute } from "./lib/communityTools";
 import { useDirectChatUnread } from "./lib/chatUnread";
@@ -502,7 +503,30 @@ export const App: React.FC = () => {
   const [feedCollapsedState, setFeedCollapsed] = useState(false);
   const isWideLayout = windowWidth >= 860;
   const discoverReading = currentTab === "DISCOVER" && narrowShowingReader && (isWideLayout || !!activeSummary);
-  const feedCollapsed = feedCollapsedState && (currentTab !== "DISCOVER" || (isWideLayout && discoverReading));
+  const communityOwner = isAuthorized ? currentUser?.username ?? "" : "";
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatChannel, setChatChannel] = useState<number>();
+  const [chatCollapsed, setChatCollapsed] = useState(false);
+  const chatRefreshRef = useRef<HTMLButtonElement>(null);
+  const viewingChat = chatOpen && currentTab === "MESSAGES" && !!communityOwner && !switchingBusy && !pendingPmRecipient;
+  const narrowChat = viewingChat && !isWideLayout;
+  useEffect(() => {
+    setChatOpen(false);
+    setChatChannel(undefined);
+  }, [communityOwner, switchingBusy]);
+  useEffect(() => {
+    if (currentTab !== "MESSAGES" || pendingPmRecipient || narrowShowingReader) setChatOpen(false);
+  }, [currentTab, pendingPmRecipient, narrowShowingReader]);
+  const openChat = useCallback((channel?: number) => {
+    setPendingPmRecipient(null);
+    setCurrentTab("MESSAGES");
+    setNarrowShowingReader(false);
+    setFeedCollapsed(false);
+    setChatCollapsed(false);
+    if (channel != null) setChatChannel(channel);
+    setChatOpen(true);
+  }, []);
+  const feedCollapsed = narrowChat ? !!chatChannel : feedCollapsedState && (currentTab !== "DISCOVER" || (isWideLayout && discoverReading));
   const feedCollapsedRef = useRef(feedCollapsed);
   feedCollapsedRef.current = feedCollapsed;
   // Right reader pane is collapsed by default (no topic open) and tracked PER split tab so a topic
@@ -517,13 +541,16 @@ export const App: React.FC = () => {
   const homeReaderManuallyCollapsedRef = useRef(false);
   const msgReaderManuallyCollapsedRef = useRef(false);
   // The reader is shared with Home, but entering Discover starts with its full list.
-  const readerCollapsed = currentTab === "DISCOVER" ? !discoverReading || !isWideLayout
+  const readerCollapsed = viewingChat ? (narrowChat ? !chatChannel : chatCollapsed)
+    : currentTab === "DISCOVER" ? !discoverReading || !isWideLayout
     : currentTab === "MESSAGES" ? msgReaderCollapsed : homeReaderCollapsed;
   const readerCollapsedRef = useRef(readerCollapsed);
   readerCollapsedRef.current = readerCollapsed;
   const setReaderCollapsed = useCallback(
     (next: boolean) => {
-      if (currentTab === "DISCOVER") {
+      if (viewingChat) {
+        setChatCollapsed(next);
+      } else if (currentTab === "DISCOVER") {
         setNarrowShowingReader(!next);
       } else if (currentTab === "MESSAGES") {
         msgReaderManuallyCollapsedRef.current = next;
@@ -533,7 +560,7 @@ export const App: React.FC = () => {
         setHomeReaderCollapsed(next);
       }
     },
-    [currentTab]
+    [currentTab, viewingChat]
   );
   const [homeFeedScrollToTopNonce, setHomeFeedScrollToTopNonce] = useState(0);
   const lastHomeTabClickAtRef = useRef(0);
@@ -581,7 +608,6 @@ export const App: React.FC = () => {
     else resumeTimingsAfterVerify();
   }, [pauseTimings]);
   const homeReady = homeReadyAccount === (currentUser?.username ?? "");
-  const communityOwner = isAuthorized ? currentUser?.username ?? "" : "";
   const discoverSession = useMemo(createDiscoverSession, [communityOwner, isAuthorized]);
   const [panel, setPanel] = useState<{ owner: string; route: CommunityRoute } | null>(null);
   const community = !switchingBusy && panel?.owner === communityOwner ? panel.route : null;
@@ -589,7 +615,12 @@ export const App: React.FC = () => {
     setPanel(route ? { owner: communityOwner, route } : null);
   }, [communityOwner]);
   useEffect(() => { setPanel(null); }, [communityOwner, switchingBusy]);
-  const { unread: chatUnread, channels, updates: chatUpdates, chatList, upsertChannel } = useDirectChatUnread(isAuthorized && homeReady ? currentUser?.userId : undefined, currentUser?.username, pauseTimings || switchingBusy);
+  const { unread: chatUnread, channels, updates: chatUpdates, chatList, upsertChannel } = useDirectChatUnread(
+    isAuthorized && homeReady ? currentUser?.userId : undefined,
+    currentUser?.username,
+    pauseTimings || switchingBusy,
+    notifRefreshNonce
+  );
   const [cfAttentionDismissed, setCfAttentionDismissed] = useState(false);
   const [challengeLoopHint, setChallengeLoopHint] = useState<ChallengeLoopHintEvent | null>(null);
   const [lastVerifiedAtMs, setLastVerifiedAtMs] = useState<number | null>(null);
@@ -682,10 +713,10 @@ export const App: React.FC = () => {
 
   const readingForum = currentTab === "HOME" || discoverReading;
   const splitWorkspace = isWideLayout && (readingForum || currentTab === "MESSAGES");
-  const visibleTopic = isWideLayout
+  const visibleTopic = viewingChat ? null : isWideLayout
     ? (readingForum ? activeSummary : currentTab === "MESSAGES" ? msgSummary : null)
     : (narrowShowingReader ? activeSummary : null);
-  const viewingMessage = isWideLayout && currentTab === "MESSAGES";
+  const viewingMessage = isWideLayout && currentTab === "MESSAGES" && !viewingChat;
   const visibleDetail = viewingMessage ? msgDetail : activeDetail;
   const visibleOnlyOp = viewingMessage ? msgOnlyOp : onlyOpFilter;
   const visibleFilteredSummary = viewingMessage ? msgSummaryFilter : summaryFilter;
@@ -1449,6 +1480,7 @@ export const App: React.FC = () => {
       }
     ): Promise<{ addedReplies?: number; error?: string } | void> => {
       if (!opts?.inPlace) {
+        setChatOpen(false);
         msgReaderManuallyCollapsedRef.current = false;
         if (msgReaderCollapsedRef.current) {
           if (isWideLayout && currentTab === "MESSAGES") triggerPaneAnim("reader");
@@ -1807,14 +1839,14 @@ export const App: React.FC = () => {
         (c) => c.direct && c.peer && c.peer.toLowerCase() === clean.toLowerCase()
       );
       if (existing) {
-        setCommunity({ page: "chat", channel: existing.id });
+        openChat(existing.id);
         return;
       }
       const { id, rawChannel } = await openOrCreateDirectMessageChannel(clean);
       upsertChannel(rawChannel);
-      setCommunity({ page: "chat", channel: id });
+      openChat(id);
     },
-    [currentUser?.username, channels, setCommunity, upsertChannel]
+    [currentUser?.username, channels, openChat, upsertChannel]
   );
 
   const requestGuestLogin = useCallback(
@@ -2343,7 +2375,7 @@ export const App: React.FC = () => {
       if (blocked.feed === "blocked") blocked.feed = "ready";
       if (blocked.more === "blocked") blocked.more = "ready";
     }
-    if (isWideLayout && currentTab === "MESSAGES" && blocked.message && msgSummary && msgReaderError && !msgReaderLoading) {
+    if (!viewingChat && isWideLayout && currentTab === "MESSAGES" && blocked.message && msgSummary && msgReaderError && !msgReaderLoading) {
       await openMessageTopic(msgSummary, { floor: msgTargetFloor, inPlace: true, onlyOp: msgOnlyOp, summary: msgSummaryFilter, forceRefresh: true });
       return;
     }
@@ -3054,16 +3086,16 @@ export const App: React.FC = () => {
     [currentSort, pendingNewCount, applyPendingNewTopicsNow, loadFeed]
   );
 
-  const canToggleFeed = splitWorkspace &&
-    (feedCollapsed || Boolean(visibleTopic));
+  const hasDetail = viewingChat ? !!chatChannel : !!visibleTopic;
+  const canToggleFeed = splitWorkspace && (feedCollapsed || hasDetail);
   // A collapsed Discover reader is unmounted. Keep its reopen control reachable
   // without mounting or polling the hidden reader.
   const canToggleReader = splitWorkspace || (isWideLayout && currentTab === "DISCOVER");
   useEffect(() => {
-    if (feedCollapsed && splitWorkspace && !visibleTopic) {
+    if (feedCollapsed && splitWorkspace && !hasDetail) {
       setFeedCollapsed(false);
     }
-  }, [feedCollapsed, splitWorkspace, visibleTopic]);
+  }, [feedCollapsed, splitWorkspace, hasDetail]);
   const lastMouseSideToggleAtRef = useRef(0);
   const toggleFeedCollapse = useCallback(() => {
     if (!canToggleFeed) return;
@@ -3169,6 +3201,21 @@ export const App: React.FC = () => {
       const blockedByModal = hasBlockingOverlay || hasOpenNativeDialog();
       const editingText = isEditableNode(e.target) || isEditableNode(document.activeElement);
       if (
+        viewingChat &&
+        mod &&
+        !e.shiftKey &&
+        !e.altKey &&
+        matchesShortcutCode(e, ["[", "【"], ["BracketLeft"]) &&
+        inMainApp &&
+        !blockedByModal &&
+        !editingText
+      ) {
+        e.preventDefault();
+        setFeedCollapsed(false);
+        setChatChannel(undefined);
+        return;
+      }
+      if (
         mod &&
         !e.altKey &&
         !e.shiftKey &&
@@ -3257,6 +3304,11 @@ export const App: React.FC = () => {
         !blockedByModal
       ) {
         e.preventDefault();
+        if (viewingChat) {
+          if (!readerCollapsedRef.current) chatRefreshRef.current?.click();
+          if (chatList?.failed && !chatList.paused && !chatList.deferred) chatList.retry();
+          return;
+        }
         if (currentTab === "DISCOVER") setDiscoverManualRefreshNonce(n => n + 1);
         else if (currentTab === "MESSAGES") setMessagesManualRefreshNonce(n => n + 1);
         else loadFeed();
@@ -3328,6 +3380,8 @@ export const App: React.FC = () => {
     isWideLayout,
     readingForum,
     splitWorkspace,
+    viewingChat,
+    chatList,
     canToggleFeed,
     canToggleReader,
     preferences.mouseSideButtonToggleFeed,
@@ -3894,6 +3948,17 @@ export const App: React.FC = () => {
   const activeRightInlineReply = currentTab === "MESSAGES" ? msgTargetInlineReply : targetInlineReply;
   const activeRightOnlyOp = currentTab === "MESSAGES" ? msgOnlyOp : onlyOpFilter;
 
+  const openCommunityWeb = (url: string) => {
+    recordApp(communityOwner, url);
+    openInAppForumPanel(url, isDark, url !== "https://linux.do/apps" && isCompactForumPanelUrl(url) ? { compact: true } : undefined)
+      .catch(() => openUrl(url));
+  };
+  const chatTab = viewingChat ? {
+    list: <ChatPane part="list" />,
+    onWeb: () => openCommunityWeb(chatChannel ? `https://linux.do/chat/c/-/${chatChannel}` : "https://linux.do/chat"),
+    onLeave: () => setChatOpen(false),
+  } : undefined;
+
   const renderComposerInstance = (): React.ReactNode => {
     if (!composerReq) return null;
     const draftKey = composerReq.draftKeyOverride ?? (composerReq.action === "NEW_TOPIC"
@@ -4237,6 +4302,10 @@ export const App: React.FC = () => {
             onJumpToLatestMessage={() => setMessageJumpNonce((n) => n + 1)}
             onSelectTab={(tab) => {
               if (tab === currentTab) {
+                if (narrowChat && chatChannel) {
+                  setChatChannel(undefined);
+                  return;
+                }
                 if (!isWideLayout && narrowShowingReader) {
                   setNarrowShowingReader(false);
                   lastHomeTabClickAtRef.current = 0;
@@ -4309,10 +4378,20 @@ export const App: React.FC = () => {
           />
 
           {/* 右侧主内容分栏容器 */}
+          <ChatWorkspace
+            key={communityOwner} username={communityOwner} active={viewingChat}
+            channels={channels} updates={chatUpdates} chatList={chatList}
+            channel={chatChannel} onSelect={channel => { setChatChannel(channel); setChatCollapsed(false); }}
+            refreshRef={chatRefreshRef} narrow={narrowChat} listCollapsed={feedCollapsed} onToggleList={toggleFeedCollapse}
+            obscured={readerCollapsed || Boolean(composerReq || showGlobalSearch || lightboxState || showAuthModal || showQrLoginModal || showLogoutConfirm || showCloseAllTabsConfirm || showSiteBadgesModal || inspectedUsername || inspectedBadge || guestPrompt || betaModalInfo || community || feature) || verifyActive}
+            nudgeNonce={notifRefreshNonce}
+            onWeb={openCommunityWeb} onVerify={handleReactiveVerify}
+            verifyNeeded={cfAttentionNeeded} lastVerifiedAtMs={lastVerifiedAtMs}
+          >
           <div ref={splitContainerRef} className="relative flex flex-1 min-w-0 h-full">
             {currentTab === "PROFILE" ? (
               <ProfileSettingsView
-                onDiagnosticChat={channel => setCommunity({page: "chat", channel})}
+                onDiagnosticChat={openChat}
                 isAuthorized={isAuthorized}
                 isDark={isDark}
                 currentUser={currentUser}
@@ -4380,7 +4459,7 @@ export const App: React.FC = () => {
                 lastVerifiedAtMs={lastVerifiedAtMs}
                 onTriggerVerify={handleReactiveVerify}
               />
-            ) : isWideLayout || currentTab === "DISCOVER" ? (
+            ) : isWideLayout || currentTab === "DISCOVER" || viewingChat ? (
               (() => {
                 const railWidthPx = platform === "macos" ? 76 : 72;
                 const workspaceWidthPx = Math.max(320, windowWidth - railWidthPx);
@@ -4400,6 +4479,7 @@ export const App: React.FC = () => {
                 <div
                   ref={leftPaneRef}
                   data-pane="left"
+                  inert={viewingChat && feedCollapsed}
                   data-collapsed={feedCollapsed ? "true" : "false"}
                   data-centered={readerCollapsed ? "true" : "false"}
                   className={`lindo-split-pane relative h-full shrink-0 overflow-hidden ${
@@ -4484,7 +4564,7 @@ export const App: React.FC = () => {
                       isAuthorized={isAuthorized}
                       isDark={isDark}
                       currentUser={currentUser}
-                      selectedTopicId={msgSummary?.id ?? null}
+                      selectedTopicId={viewingChat ? null : msgSummary?.id ?? null}
                       unreadCount={unreadCount}
                       chatUnread={chatUnread}
                       pmRefreshNonce={pmRefreshNonce}
@@ -4513,14 +4593,15 @@ export const App: React.FC = () => {
                           MESSAGES_GUEST_LOGIN_PROMPT.subtitle
                         )
                       }
-                      onOpenChat={channel => setCommunity({ page: "chat", channel })}
+                      chat={chatTab}
+                      onOpenChat={openChat}
                       onTriggerVerify={handleReactiveVerify}
                       cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                       lastVerifiedAtMs={lastVerifiedAtMs}
                       readerCollapsed={readerCollapsed}
                       winCaptionInset={winCenteredTrackNeedsInset}
                       centeredFeedMaxWidthPx={centeredFeedMaxWidthPx}
-                      onToggleReaderCollapse={toggleReaderCollapse}
+                      onToggleReaderCollapse={isWideLayout ? toggleReaderCollapse : undefined}
                     />
                   ) : (
                     <HomeFeedPane
@@ -4646,10 +4727,11 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
-                {splitWorkspace && (
+                {(splitWorkspace || viewingChat) && (
                 /* 宽屏右栏：上方可滚动阅读器（收起左栏时丝滑居中，收起右栏时锁定宽度滑出零重排） */
                 <div
                   data-pane="right"
+                  inert={viewingChat && readerCollapsed}
                   data-collapsed={readerCollapsed ? "true" : "false"}
                   data-centered={feedCollapsed ? "true" : "false"}
                   className={`lindo-split-pane relative flex flex-1 min-w-0 h-full flex-col overflow-hidden ${
@@ -4677,6 +4759,7 @@ export const App: React.FC = () => {
                           }
                     }
                   >
+                    {viewingChat ? <ChatPane part="room" /> : <>
                     {renderOpenTopics(activeRightSummary?.id, true)}
                     <TopicReaderPane
                       winCaptionInset={winReaderNeedsInset}
@@ -4823,6 +4906,7 @@ export const App: React.FC = () => {
                       onDismissCfAttention={() => setCfAttentionDismissed(true)}
                       onFloorSeen={handleFloorSeen}
                     />
+                    </>}
                   </div>
                 </div>
                 )}
@@ -4864,7 +4948,7 @@ export const App: React.FC = () => {
                     MESSAGES_GUEST_LOGIN_PROMPT.subtitle
                   )
                 }
-                onOpenChat={channel => setCommunity({ page: "chat", channel })}
+                onOpenChat={openChat}
                 onTriggerVerify={handleReactiveVerify}
                 cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                 lastVerifiedAtMs={lastVerifiedAtMs}
@@ -5038,6 +5122,7 @@ export const App: React.FC = () => {
               );
               if (
                 preferences.floatingRefreshButton !== true ||
+                viewingChat ||
                 currentTab === "PROFILE" ||
                 hasFloatingRefreshBlocker
               ) {
@@ -5136,6 +5221,7 @@ export const App: React.FC = () => {
               );
             })()}
           </div>
+          </ChatWorkspace>
         </>
       )}
 
@@ -5197,15 +5283,10 @@ export const App: React.FC = () => {
       {/* 游客受限操作引导弹窗 */}
       {community && !switchingBusy && (
         <CommunityPanel key={communityOwner} route={community} username={communityOwner}
-          channels={channels} updates={chatUpdates} chatList={chatList} onClose={() => setCommunity(null)}
-          onVerify={handleReactiveVerify} verifyNeeded={cfAttentionNeeded} lastVerifiedAtMs={lastVerifiedAtMs}
+          onClose={() => setCommunity(null)}
           onSaved={profile => setCurrentUser(user => user?.username === communityOwner && user
             ? { ...user, displayName: profile.displayName, userTitle: profile.title } : user)}
-          onWeb={url => {
-            recordApp(communityOwner, url);
-            openInAppForumPanel(url, isDark, url !== "https://linux.do/apps" && isCompactForumPanelUrl(url) ? { compact: true } : undefined)
-              .catch(() => openUrl(url));
-          }} />
+          onWeb={openCommunityWeb} />
       )}
       {guestPrompt && (
         <GuestLoginGuideModal
@@ -5429,7 +5510,7 @@ export const App: React.FC = () => {
         {feature.id === "appearance" && <VisualStyleChoices value={preferences.themeStyle}
           onSelect={themeStyle => updatePreferences({...preferences, themeStyle})} />}
         {feature.id === "diagnostics" && <DiagnosticEntry authorized={isAuthorized} user={currentUser?.username}
-          onChat={channel => { setFeature(undefined); setCommunity({page: "chat", channel}); }}/>}
+          onChat={channel => { setFeature(undefined); openChat(channel); }}/>}
         {feature.id === "shortcuts" && (
           <ShortcutGuide
             platform={platform === "macos" ? "macOS" : platform === "windows" ? "Windows" : "Linux"}

@@ -707,4 +707,68 @@ class ChatDeliveryUiTest {
                 fixture.reset()
             }
         }
+
+    @Test
+    fun openChatRoomAutoSyncsNewMessagesWhenNotificationNudgeOrChannelLastIdAdvancesWithoutMessageBus() =
+        runImageComposeUiTest(width = 390, height = 728) {
+            val fixture = Issue9SafetyTest()
+            val auth = UserApiKeyAuthManager
+            val state = CommunityPanelState("alice")
+            val backgroundHeaders = CopyOnWriteArrayList<Boolean>()
+            var latestPayload = """{"messages":[$first]}"""
+            fixture.setup()
+            try {
+                auth.restorePersistedSession(AuthenticatedUserProfile(1, "alice", "Alice"), null, "_t=fixture")
+                state.channels = listOf(
+                    ChatChannel(
+                        id = 7,
+                        title = "Bob",
+                        direct = true,
+                        unread = 0,
+                        preview = "起始消息",
+                        lastId = 10L,
+                        peer = "bob"
+                    )
+                )
+                auth.webViewHttpExecutor = { _, method, _, headers ->
+                    if (method == "GET") {
+                        backgroundHeaders.add(headers["Discourse-Background"] == "true")
+                        200 to latestPayload
+                    } else {
+                        200 to """{"success":"OK"}"""
+                    }
+                }
+                state.open("https://linux.do/chat/c/-/7")
+                val palette = buildLinDoPalette(true, visualStyle = LinDoVisualStyle.STANDARD)
+                setContent {
+                    CompositionLocalProvider(
+                        LocalPalette provides palette,
+                        LocalLinDoAnimations provides false,
+                        LocalInspectionMode provides true,
+                        LocalAsyncImagePreviewHandler provides fixturePortraits
+                    ) {
+                        MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette)) {
+                            CommunityPanel(state) {}
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("起始消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(listOf(false), backgroundHeaders.toList())
+
+                val replyMsg = """{"id":19,"chat_channel_id":7,"message":"通知到达后的实时新消息","created_at":"2026-12-12T08:02:00Z","user":{"username":"bob"}}"""
+                latestPayload = """{"messages":[$first,$replyMsg]}"""
+                runOnIdle { state.nudgePoll() }
+
+                waitUntil(timeoutMillis = 6_000) {
+                    onAllNodesWithText("通知到达后的实时新消息", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(listOf(false, true), backgroundHeaders.toList())
+                assertEquals(19L, state.channels?.firstOrNull()?.lastId)
+                assertEquals("通知到达后的实时新消息", state.channels?.firstOrNull()?.preview)
+            } finally {
+                fixture.reset()
+            }
+        }
 }

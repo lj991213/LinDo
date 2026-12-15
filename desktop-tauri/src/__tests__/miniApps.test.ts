@@ -10,7 +10,7 @@ it("opens the catalog on demand, keeps favorites separate from usage, and isolat
   const close = vi.fn();
   const render = (username: string) => act(() => {
     root.render(createElement(CommunityPanel, {
-      username, channels: [], onClose: close, route: { page: "apps" }, onWeb: show,
+      username, onClose: close, route: { page: "apps" }, onWeb: show,
     }));
   });
   const click = (name: string) => {

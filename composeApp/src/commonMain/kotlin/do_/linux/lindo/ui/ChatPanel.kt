@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import do_.linux.lindo.core.connect.UserPresenceService
 import do_.linux.lindo.core.network.*
 import do_.linux.lindo.ui.components.LinDoIcons
 import java.time.Instant
@@ -42,6 +43,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -401,9 +403,56 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
     var task by mutableStateOf<ChatTask?>(null)
     var notice by mutableStateOf("")
     var seen by mutableStateOf(state.updates[id])
+    var unseenRemoteId by mutableLongStateOf(0L)
     var scrollToEnd by mutableIntStateOf(0)
     var lastFailure by mutableStateOf<ChatTask?>(null)
     var verifyRequired by mutableStateOf(false)
+    private var mutationGen = 0
+    private var bgSyncInFlight = false
+    var liveActiveUntilMs = System.currentTimeMillis() + 90_000L
+    var liveIdlePolls = 0
+    var liveRetryAtMs = 0L
+
+    suspend fun syncLatestSilently(atLatest: () -> Boolean) {
+        if (!ready || task != null || state.writing || uploading || bgSyncInFlight || state.paused ||
+            verifyRequired || NetworkPolicyEngine.verifyAttentionNeeded || NetworkPolicyEngine.verifyCoordinator.isActive() ||
+            LinuxDoRepository.shouldPauseForSiteVerification("https://linux.do/chat/api/channels/$id/messages")) return
+        val now = System.currentTimeMillis()
+        if (now < liveRetryAtMs || LinuxDoRepository.getTransientRateLimitRemainingMs() > 0L) return
+        val genBefore = mutationGen
+        bgSyncInFlight = true
+        try {
+            val page = LinuxDoRepository.fetchChatHistory(state.owner, id, before = null, background = true)
+            if (task != null || state.writing || mutationGen != genBefore) return
+            liveRetryAtMs = 0L
+            val current = messages
+            val curLatest = current.lastOrNull()?.id ?: 0L
+            val pageLatest = page.lastOrNull()?.id ?: 0L
+            if (pageLatest > curLatest) {
+                liveIdlePolls = 0
+                liveActiveUntilMs = System.currentTimeMillis() + 90_000L
+                page.lastOrNull()?.let { state.noteRoomLatest(id, it) }
+                if (atLatest()) {
+                    val first = page.firstOrNull()?.id
+                    val overlap = current.indexOfFirst { it.id == first }
+                    messages = if (current.isNotEmpty() && overlap >= 0) current.take(overlap) + page else page
+                    unseenRemoteId = 0L
+                    scrollToEnd++
+                } else {
+                    unseenRemoteId = maxOf(unseenRemoteId, pageLatest)
+                }
+            } else {
+                liveIdlePolls = (liveIdlePolls + 1).coerceAtMost(4)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val wait = if (isChatVerificationError(error)) 120_000L else 45_000L
+            liveRetryAtMs = System.currentTimeMillis() + wait
+        } finally {
+            bgSyncInFlight = false
+        }
+    }
 
     suspend fun run(action: ChatTask) {
         if (task != null || state.writing) return
@@ -419,6 +468,7 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
         val writing = action == ChatTask.SEND || action == ChatTask.READ
         val file = state.attachments[id]
         if (writing && (!ready || uploading || (action == ChatTask.SEND && (uploadError != null || pendingUpload != null || (text.isEmpty() && file == null))))) return
+        mutationGen++
         task = action
         if (writing) state.writing = true
         notice = ""
@@ -441,6 +491,10 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
                     state.replies.remove(id)
                     state.drafts.remove(id)
                     val localEcho = ChatMessage(sent, state.owner, text, Instant.now().toString(), quote = reply, attachments = listOfNotNull(file))
+                    state.noteRoomLatest(id, localEcho)
+                    liveIdlePolls = 0
+                    liveActiveUntilMs = System.currentTimeMillis() + 90_000L
+                    unseenRemoteId = 0L
                     val current = messages
                     if (current.none { it.id == sent }) {
                         messages = (current + localEcho).sortedBy { it.id }
@@ -454,9 +508,14 @@ internal class ChatTimeline(val state: CommunityPanelState, val id: Int) {
                     if (before == null) {
                         val first = batch.firstOrNull()?.id
                         val overlap = previous.indexOfFirst { it.id == first }
-                        messages = if (overlap >= 0) previous.take(overlap) + batch else batch
+                        val next = if (overlap >= 0) previous.take(overlap) + batch else batch
+                        messages = next
+                        next.lastOrNull()?.let { state.noteRoomLatest(id, it) }
                         if (overlap < 0) more = batch.size >= 30
                         seen = version
+                        unseenRemoteId = 0L
+                        liveIdlePolls = 0
+                        liveActiveUntilMs = System.currentTimeMillis() + 90_000L
                         scrollToEnd++
                     } else {
                         messages = batch + previous
@@ -497,7 +556,14 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
     val openVerify = { web(CHAT_VERIFY_URL) }
     var menu by remember { mutableStateOf(false) }
     val enabled = timeline.task == null
-    val incoming = timeline.ready && timeline.seen != state.updates[id]
+    val latestLoadedId = timeline.messages.lastOrNull()?.id ?: 0L
+    val roomLastId = channel?.lastId ?: 0L
+    val scrolled by remember(list) { derivedStateOf { !list.atLatestMessage } }
+    val incoming = timeline.ready && (
+        timeline.seen != state.updates[id] ||
+            timeline.unseenRemoteId > latestLoadedId ||
+            (scrolled && roomLastId > latestLoadedId)
+        )
     val verifyRestoreVersion = LocalSiteVerificationRestoreVersion.current
     var lastVerifyRestoreVersion by remember { mutableIntStateOf(verifyRestoreVersion) }
     fun perform(action: ChatTask) {
@@ -538,6 +604,8 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
                     val appendedNew = event.message.id > (timeline.messages.lastOrNull()?.id ?: 0L)
                     timeline.messages = merged
                     timeline.seen = event.seq
+                    timeline.unseenRemoteId = 0L
+                    merged.lastOrNull()?.let { state.noteRoomLatest(id, it) }
                     if (appendedNew) timeline.scrollToEnd++
                 }
                 // When merged == null (arrival outside loaded window / completeness uncertain),
@@ -548,6 +616,7 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
     LaunchedEffect(timeline.scrollToEnd) {
         if (timeline.scrollToEnd > 0) list.scrollToItem(0)
     }
+    LiveChatRoomSync(timeline, channel, list)
     VisibleReadReceipt(timeline, channel, list, incoming || menu || timeline.tool != null || timeline.uploading)
     LinDoPageTopBar(title, onBack = state::back, subtitle = channel?.let {
         if (!it.direct) "频道" else it.peer?.takeUnless { username -> username == title }?.let { username -> "@$username" } ?: "私聊"
@@ -596,7 +665,6 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
             timeline.messages.isEmpty() -> ChatEmpty("还没有消息", "发一条消息开始聊天")
             else -> ChatMessages(timeline, list, channel, web) { perform(ChatTask.EARLIER) }
         }
-        val scrolled by remember(list) { derivedStateOf { !list.atLatestMessage } }
         if (incoming || scrolled && timeline.ready && timeline.messages.isNotEmpty()) {
             TextButton(
                 onClick = {
@@ -620,6 +688,48 @@ private fun ColumnScope.ChatHistory(state: CommunityPanelState, id: Int, channel
         Text("正在等待站点连接，草稿会保留", color = p.inkSecondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
     }
     ChatComposer(timeline, openVerify) { perform(ChatTask.SEND) }
+}
+
+@Composable
+private fun LiveChatRoomSync(timeline: ChatTimeline, channel: ChatChannel?, list: LazyListState) {
+    val state = timeline.state
+    val id = timeline.id
+    val latestLoadedId = timeline.messages.lastOrNull()?.id ?: 0L
+    val roomLastId = channel?.lastId ?: 0L
+    val active = timeline.ready && !state.paused && state.page == CommunityPage.CHAT &&
+        state.channel == id && UserPresenceService.isForegroundState && PlatformSessionRecovery.networkAvailable
+    LaunchedEffect(active, roomLastId, latestLoadedId) {
+        if (!active || roomLastId <= latestLoadedId) return@LaunchedEffect
+        if (list.atLatestMessage) {
+            timeline.syncLatestSilently { list.atLatestMessage }
+        } else {
+            timeline.unseenRemoteId = maxOf(timeline.unseenRemoteId, roomLastId)
+        }
+    }
+    var lastNudge by remember { mutableIntStateOf(state.nudgeCount) }
+    LaunchedEffect(active, state.nudgeCount) {
+        if (state.nudgeCount == lastNudge) return@LaunchedEffect
+        lastNudge = state.nudgeCount
+        if (!active) return@LaunchedEffect
+        timeline.liveIdlePolls = 0
+        timeline.syncLatestSilently { list.atLatestMessage }
+    }
+    LaunchedEffect(timeline, active, state.busDelivered) {
+        if (!active || !discourseMessageBus.topicFallbackNeeded || state.busDelivered) return@LaunchedEffect
+        val steps = longArrayOf(15_000L, 20_000L, 30_000L, 45_000L, 60_000L)
+        while (isActive && !state.busDelivered && discourseMessageBus.topicFallbackNeeded) {
+            val now = System.currentTimeMillis()
+            val baseDelay = if (now < timeline.liveActiveUntilMs) {
+                15_000L
+            } else {
+                steps[timeline.liveIdlePolls.coerceIn(0, steps.lastIndex)]
+            }
+            val wait = maxOf(baseDelay, timeline.liveRetryAtMs - now, LinuxDoRepository.getTransientRateLimitRemainingMs())
+            delay(wait)
+            if (!isActive || state.busDelivered || state.paused || state.channel != id || state.page != CommunityPage.CHAT) break
+            timeline.syncLatestSilently { list.atLatestMessage }
+        }
+    }
 }
 
 @Composable

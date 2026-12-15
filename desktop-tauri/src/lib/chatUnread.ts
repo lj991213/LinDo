@@ -52,17 +52,28 @@ export function useChatReads(owner: string) {
 
 // Read receipts and new-message events invalidate the same server snapshot. Keeping
 // one scheduled read also coalesces bursts from several channels or devices.
-export function useDirectChatUnread(userId: number | undefined, username: string | undefined, paused: boolean) {
+export function useDirectChatUnread(
+  userId: number | undefined,
+  username: string | undefined,
+  paused: boolean,
+  nudgeNonce = 0
+) {
   const owner = userId && username ? `${userId}:${username}` : "";
   const receipts = useChatReads(owner);
   const [updates, setUpdates] = useState<Record<number,number>>({});
   const retry = useRef<(() => void) | null>(null);
+  const nudge = useRef<(() => void) | null>(null);
+  const busActiveRef = useRef(false);
   const active = useRef<{ owner: string; id: number; handler: LiveHandler } | null>(null);
   const listen = useCallback((id: number, handler: LiveHandler) => {
     const listener = { owner, id, handler };
     active.current = listener;
     return () => { if (active.current === listener) active.current = null; };
   }, [owner]);
+  const fallbackPollingNeeded = useCallback(
+    () => discourseMessageBus.topicFallbackNeeded && !busActiveRef.current,
+    []
+  );
   const [failure, setFailure] = useState("");
   const [deferredOwner, defer] = useState("");
   const [snapshot, setSnapshot] = useState({ owner: "", unread: false, channels: [] as Channel[] });
@@ -84,6 +95,29 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       channels: [parsed, ...(prev.owner === owner ? prev.channels.filter((c) => c.id !== parsed.id) : [])],
     }));
   }, [owner, userId]);
+  const noteRoomLatest = useCallback((channelId: number, last: Message) => {
+    if (!owner || !(channelId > 0) || !(last?.id > 0)) return;
+    setSnapshot((prev) => {
+      if (prev.owner !== owner) return prev;
+      const idx = prev.channels.findIndex((c) => c.id === channelId);
+      if (idx < 0) return prev;
+      const target = prev.channels[idx];
+      if ((target.lastId ?? 0) >= last.id) return prev;
+      const previewText = (last.text?.trim() || last.attachments?.[0]?.name || target.preview || "").slice(0, 160);
+      const updated: Channel = {
+        ...target,
+        lastId: last.id,
+        preview: previewText,
+        date: last.date || target.date,
+      };
+      const nextChannels = prev.channels.slice();
+      nextChannels[idx] = updated;
+      return { ...prev, channels: nextChannels };
+    });
+  }, [owner]);
+  useEffect(() => {
+    busActiveRef.current = false;
+  }, [owner]);
   useEffect(() => {
     if (!owner || !userId || paused) {
       if (!owner) {
@@ -135,6 +169,7 @@ export function useDirectChatUnread(userId: number | undefined, username: string
             const incoming = channel.endsWith("/new-messages");
             const chatId = incoming ? Number(channel.split("/")[2]) : 0;
             subscriptions.set(channel, discourseMessageBus.subscribe(channel, (data, seq) => {
+              busActiveRef.current = true;
               if (chatId && !disposed) {
                 const previous = sequences.get(chatId);
                 if (previous != null && seq <= previous) return;
@@ -176,6 +211,10 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       setFailure("");
       void read();
     };
+    nudge.current = () => {
+      if (disposed || document.hidden || Date.now() < protectedUntil) return;
+      schedule(250);
+    };
     // Only a failed transport read can be brought forward on reconnect.
     // One timer coalesces repeated online events. Keep server cooldowns intact.
     const online = () => {
@@ -192,6 +231,7 @@ export function useDirectChatUnread(userId: number | undefined, username: string
     return () => {
       disposed = true;
       retry.current = null;
+      nudge.current = null;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("focus", resume);
@@ -199,10 +239,17 @@ export function useDirectChatUnread(userId: number | undefined, username: string
       subscriptions.forEach(unsub => unsub());
     };
   }, [owner, userId, paused]);
+  const lastNudgeRef = useRef(nudgeNonce);
+  useEffect(() => {
+    if (nudgeNonce === lastNudgeRef.current) return;
+    lastNudgeRef.current = nudgeNonce;
+    if (!paused && owner) nudge.current?.();
+  }, [nudgeNonce, paused, owner]);
   const ready = !!owner && snapshot.owner === owner;
   const failed = !!owner && failure === owner;
   const chatList = {
     ready, failed, deferred: !!owner && deferredOwner === owner, paused: paused || !owner, listen, receipts,
+    fallbackPollingNeeded, noteRoomLatest,
     retry: () => { if (failed && !paused) retry.current?.(); },
   };
   const unread = ready && snapshot.channels.some(c => c.direct && remainingUnread(c, receipts.confirmed.get(c.id)) > 0);

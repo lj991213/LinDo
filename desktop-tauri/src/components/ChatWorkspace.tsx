@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { createPortal } from "react-dom";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { fetchChatHistory, markChatRead, sendChatMessage, SiteError } from "../lib/api";
+import { fetchChatHistory, handleTitlebarMouseDown, markChatRead, sendChatMessage, SiteError } from "../lib/api";
 import { extractSyncClipboardFiles, fileToPreparedUpload, handleComposerTextareaPaste, prepareDroppedPaths, type PreparedUploadFile } from "../lib/composerMedia";
 import { mergeChatArrival, remainingUnread, type Channel, type Message, type Quote } from "../lib/communityTools";
 import { useChatReads } from "../lib/chatUnread";
+import { discourseMessageBus } from "../lib/messageBus";
 import { AvatarWithFlair } from "./SecondaryScreens";
 import { useUiVisualMode } from "../lib/uiVisualMode";
 import { isImeComposingEvent } from "../lib/imeGuard";
@@ -18,14 +18,24 @@ export type ChatListState = {
   receipts?: Receipts;
   ready: boolean; failed: boolean; paused: boolean; deferred: boolean; retry: () => void;
   listen: (id: number, handler: (row: Message, seq: number, previous?: number) => void) => () => void;
+  fallbackPollingNeeded?: () => boolean;
+  noteRoomLatest?: (channelId: number, last: Message) => void;
 };
 type Props = {
   username: string;
-  initial?: number;
+  channel?: number;
+  onSelect: (id?: number) => void;
+  active: boolean;
+  narrow?: boolean;
+  listCollapsed?: boolean;
+  onToggleList?: () => void;
+  obscured?: boolean;
+  nudgeNonce?: number;
+  refreshRef?: React.RefObject<HTMLButtonElement | null>;
+  children: React.ReactNode;
   channels: Channel[];
   updates?: Record<number, number>;
   chatList?: ChatListState;
-  onClose: () => void;
   onWeb: (url: string) => void;
   onVerify?: () => void;
   verifyNeeded?: boolean;
@@ -71,11 +81,17 @@ function Empty({ title, hint, children }: { title: string; hint?: string; childr
   </div>;
 }
 
-export function ChatWorkspace({ username, initial, channels, chatList, updates, onWeb, onClose, onVerify, verifyNeeded, lastVerifiedAtMs = null }: Props) {
-  const [id, select] = useState(initial);
-  useEffect(() => {
-    if (initial !== undefined) select(initial);
-  }, [initial]);
+// Keep drafts with the account while the two panes use the same layout as private messages.
+const ChatPanes = createContext<{ list: React.ReactNode; room: React.ReactNode } | null>(null);
+
+export function ChatPane({ part }: { part: "list" | "room" }) {
+  return useContext(ChatPanes)?.[part] ?? null;
+}
+
+export function ChatWorkspace({
+  username, channel: id, onSelect, active, narrow, listCollapsed, onToggleList, obscured = false, nudgeNonce = 0,
+  children, refreshRef, channels, chatList, updates, onWeb, onVerify, verifyNeeded, lastVerifiedAtMs = null,
+}: Props) {
   const [filter, pick] = useState<typeof filters[number]>("全部");
   const [query, search] = useState("");
   const [files, setFiles] = useState<Record<number, ChatFile | undefined>>({});
@@ -84,37 +100,13 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
   const receipts = chatList?.receipts ?? localReceipts;
   const [replies, setReplies] = useState<Record<number, Quote | undefined>>({});
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState(false);
-  const prevUsernameRef = useRef(username);
-  useEffect(() => {
-    if (prevUsernameRef.current === username) return;
-    prevUsernameRef.current = username;
-    setFiles({});
-    setDrafts({});
-    setReplies({});
-    setBusy(false);
-    setConfirm(false);
-  }, [username]);
-  const dialog = useRef<HTMLDialogElement>(null);
   const directory = useRef<HTMLDivElement>(null);
   const mode = useUiVisualMode();
-  const current = channels.find(c => c.id === id);
+  const current = active && id ? channels.find(c => c.id === id) : undefined;
   const unread = (c: Channel) => remainingUnread(c, receipts.confirmed.get(c.id));
-  const rows = channels.filter(c => [c.title, c.peer].some(name => name?.toLowerCase().includes(query.trim().toLowerCase())) &&
+  const rows = !active ? [] : channels.filter(c => [c.title, c.peer].some(name => name?.toLowerCase().includes(query.trim().toLowerCase())) &&
     (filter === "全部" || (filter === "未读" ? unread(c) > 0 : c.direct === (filter === "私聊"))));
   const pending = !!chatList && !chatList.ready && !chatList.failed;
-  const close = () => {
-    if (busy) return;
-    if (Object.values(drafts).some(s => s.trim()) || Object.values(files).some(Boolean)) setConfirm(true);
-    else onClose();
-  };
-  useEffect(() => {
-    const el = dialog.current!;
-    if (el.showModal) el.showModal();
-    else el.open = true;
-    el.focus();
-    return () => el.close?.();
-  }, []);
   useLayoutEffect(() => {
     if (directory.current) directory.current.scrollTop = 0;
   }, [filter, query]);
@@ -122,91 +114,93 @@ export function ChatWorkspace({ username, initial, channels, chatList, updates, 
   useEffect(() => {
     if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAt.current) return;
     lastHandledVerifyAt.current = lastVerifiedAtMs;
-    if (chatList?.failed && !chatList.paused && !chatList.deferred) {
+    if (active && chatList?.failed && !chatList.paused && !chatList.deferred) {
       chatList.retry();
     }
-  }, [lastVerifiedAtMs, chatList]);
+  }, [lastVerifiedAtMs, chatList, active]);
 
-  return createPortal(
-    <dialog className={"lindo-chat" + (mode.lightweight ? " lite" : "") + (id ? " has-room" : "")}
-      aria-label="社区聊天" ref={dialog} tabIndex={-1}
-      onCancel={e => { e.preventDefault(); if (confirm) setConfirm(false); else if (id && !busy) select(undefined); else close(); }}
-      onKeyDown={e => e.stopPropagation()}>
-      <header className="chat-top">
-        {id && <button className="chat-back icon" disabled={busy} aria-label="返回会话列表" onClick={() => select(undefined)}><I.ArrowLeft/></button>}
-        <h2>社区聊天</h2>
-        <button onClick={() => onWeb(id ? base + "/c/-/" + id : base)}>网页版聊天<I.ExternalLink size={14}/></button>
-        <button className="icon" disabled={busy} aria-label="关闭聊天" onClick={close}><I.Close size={17}/></button>
-      </header>
-      {confirm && <div className="chat-note" role="alert">关闭后将丢弃未发送的草稿
-        <button onClick={() => setConfirm(false)}>继续编辑</button>
-        <button disabled={busy} onClick={onClose}>放弃并关闭</button>
-      </div>}
-      <div className="chat-layout">
-        <aside aria-label="会话列表">
-          <div className="chat-search">
-            <I.Search size={16}/>
-            <input aria-label="搜索会话" placeholder="搜索私聊或频道" value={query} onChange={e => search(e.target.value)}/>
-            {query && <button aria-label="清空搜索" onClick={() => search("")}><I.Close size={14}/></button>}
-          </div>
-          <div className="chat-filters">
-            {filters.map(f => <button key={f} aria-pressed={filter === f} onClick={() => pick(f)}>
-              <span className="lindo-tab-label" data-label={f}><span>{f}</span></span>
-            </button>)}
-          </div>
-          <div className="chat-channels" ref={directory}>
-            {pending && chatList?.paused ? <Empty title="正在等待站点连接" hint="连接恢复后会自动更新会话"/> :
-              pending ? <Skeleton label="正在加载会话"/> : chatList?.failed && !channels.length ?
-              <Empty title="暂时无法加载会话" hint={verifyNeeded ? "需要完成站点验证后重新加载" : chatList.deferred || chatList.paused ? "站点恢复后会自动更新" : "请检查网络连接"}>
-                {verifyNeeded && onVerify && <button onClick={onVerify}>去验证</button>}
-                {!chatList.paused && !chatList.deferred && <button onClick={chatList.retry}>重新加载</button>}
-              </Empty> : !channels.length ?
-              <Empty title="暂时没有会话" hint="可在网页版发起私聊或加入频道">
-                <button onClick={() => onWeb(base)}>打开网页版</button>
-              </Empty> : !rows.length ?
-              <Empty title={query.trim() ? "没有匹配的会话" : filter === "未读" ? "没有未读消息" : "还没有" + filter}/> :
-              <>
-                {chatList?.failed && <p className="chat-stale">会话暂未更新，显示上次的内容</p>}
-                {rows.map(c => {
-                  const draft = drafts[c.id]?.trim() || files[c.id]?.name;
-                  return <button key={c.id} className="chat-room" data-unread={unread(c) > 0} aria-current={c.id === id} disabled={busy}
-                    onClick={() => { if (c.id !== id) select(c.id); }}>
-                    <Mark title={c.peer || c.title} avatar={c.avatar} size={40} channel={!c.direct}/>
-                    <span className="chat-overview">
-                      <span><strong>{c.title}</strong><time>{localTime(c.date, "summary")}</time></span>
-                      <span><span className={draft ? "chat-draft" : ""}>
-                        {draft ? "草稿 · " + draft : unread(c) > 0 && unread(c) === c.threadUnread ? "子讨论有新消息 · 网页版查看" : c.preview || (c.muted ? "消息已静音" : c.direct ? "私聊" : "公开频道")}
-                      </span>{unread(c) > 0 && <b aria-label={unread(c) + " 条未读"}>{unread(c) > 99 ? "99+" : unread(c)}</b>}</span>
-                    </span>
-                  </button>;
-
-                })}
-              </>}
-          </div>
-        </aside>
-        {id ? <History key={`${username}:${id}`} id={id} username={username} room={current} version={updates?.[id]} chatList={chatList}
-          file={files[id]} attach={file => setFiles(prev => ({...prev, [id]: file}))}
-          draft={drafts[id] ?? ""} edit={v => setDrafts(old => ({ ...old, [id]: v }))}
-          receipts={receipts} obscured={confirm} reply={replies[id]} setReply={target => setReplies(old => ({ ...old, [id]: target }))}
-          setBusy={setBusy} onWeb={onWeb} onVerify={onVerify} verifyNeeded={verifyNeeded} lastVerifiedAtMs={lastVerifiedAtMs}/> :
-          <div className="chat-welcome"><Empty title="选择一个会话" hint="在左侧打开私聊或频道，查看聊天记录"/></div>}
+  const paneClass = "lindo-chat" + (mode.lightweight ? " lite" : "");
+  const list = active && (
+    <aside aria-label="社区聊天" className={paneClass + " chat-directory lindo-feed-centered-track"}>
+      <div className="chat-search">
+        <I.Search size={16}/>
+        <input aria-label="搜索会话" placeholder="搜索私聊或频道" value={query} onChange={e => search(e.target.value)}/>
+        {query && <button aria-label="清空搜索" onClick={() => search("")}><I.Close size={14}/></button>}
       </div>
-    </dialog>, document.body,
+      <div className="chat-filters">
+        {filters.map(f => <button key={f} aria-pressed={filter === f} onClick={() => pick(f)}>{f}</button>)}
+      </div>
+      <div className="chat-channels lindo-scroll" ref={directory}>
+        {pending && chatList?.paused ? <Empty title="正在等待站点连接" hint="连接恢复后会自动更新会话"/> :
+          pending ? <Skeleton label="正在加载会话"/> : chatList?.failed && !channels.length ?
+          <Empty title="暂时无法加载会话" hint={verifyNeeded ? "需要完成站点验证后重新加载" : chatList.deferred || chatList.paused ? "站点恢复后会自动更新" : "请检查网络连接"}>
+            {verifyNeeded && onVerify && <button onClick={onVerify}>去验证</button>}
+            {!chatList.paused && !chatList.deferred && <button onClick={chatList.retry}>重新加载</button>}
+          </Empty> : !channels.length ?
+          <Empty title="暂时没有会话" hint="可在网页版发起私聊或加入频道">
+            <button onClick={() => onWeb(base)}>打开网页版</button>
+          </Empty> : !rows.length ?
+          <Empty title={query.trim() ? "没有匹配的会话" : filter === "未读" ? "没有未读消息" : "还没有" + filter}/> :
+          <>
+            {chatList?.failed && <p className="chat-stale">会话暂未更新，显示上次的内容</p>}
+            {rows.map(c => {
+              const draft = drafts[c.id]?.trim() || files[c.id]?.name;
+              return <button key={c.id} className="chat-room" data-unread={unread(c) > 0} aria-current={c.id === id} disabled={busy}
+                onClick={() => onSelect(c.id)}>
+                <Mark title={c.peer || c.title} avatar={c.avatar} size={40} channel={!c.direct}/>
+                <span className="chat-overview">
+                  <span><strong>{c.title}</strong><time>{localTime(c.date, "summary")}</time></span>
+                  <span><span className={draft ? "chat-draft" : ""}>
+                    {draft ? "草稿 · " + draft : unread(c) > 0 && unread(c) === c.threadUnread ? "子讨论有新消息 · 网页版查看" : c.preview || (c.muted ? "消息已静音" : c.direct ? "私聊" : "公开频道")}
+                  </span>{unread(c) > 0 && <b aria-label={unread(c) + " 条未读"}>{unread(c) > 99 ? "99+" : unread(c)}</b>}</span>
+                </span>
+              </button>;
+            })}
+          </>}
+      </div>
+    </aside>
   );
+  const room = active && (
+    <div className={paneClass + " chat-detail"}>
+      {id ? <History key={id} id={id} username={username} room={current} version={updates?.[id]} chatList={chatList}
+        file={files[id]} attach={file => setFiles(prev => ({...prev, [id]: file}))}
+        draft={drafts[id] ?? ""} edit={v => setDrafts(old => ({ ...old, [id]: v }))}
+        receipts={receipts} obscured={obscured} reply={replies[id]} setReply={target => setReplies(old => ({ ...old, [id]: target }))}
+        navigation={narrow
+          ? <button className="icon" disabled={busy} aria-label="返回会话列表" onClick={() => onSelect()}><I.ArrowLeft/></button>
+          : <button className="icon" aria-label={listCollapsed ? "展开会话列表" : "收起会话列表"} onClick={onToggleList}>
+              {listCollapsed ? <I.PanelLeftOpen size={17}/> : <I.PanelLeftClose size={17}/>}
+            </button>}
+        refreshRef={refreshRef} nudgeNonce={nudgeNonce} busy={busy} setBusy={setBusy} onWeb={onWeb} onVerify={onVerify} verifyNeeded={verifyNeeded} lastVerifiedAtMs={lastVerifiedAtMs}/> :
+        <>
+          <div onMouseDown={handleTitlebarMouseDown} className="absolute inset-x-0 top-0 z-10 h-[48px]" />
+          <Empty title="选择一个会话" hint="在左侧打开私聊或频道，查看聊天记录"/>
+        </>}
+    </div>
+  );
+  return <ChatPanes.Provider value={{ list, room }}>{children}</ChatPanes.Provider>;
 }
 
 type Task = "initial" | "latest" | "earlier" | "send" | "read";
 type RoomProps = {
+  navigation: React.ReactNode;
+  busy: boolean;
+  nudgeNonce?: number;
+  refreshRef?: React.RefObject<HTMLButtonElement | null>;
   file?: ChatFile; attach: (file?: ChatFile) => void;
   id: number; username: string; room?: Channel; version?: number; chatList?: ChatListState; draft: string; edit: (v: string) => void;
   receipts: Receipts; obscured: boolean; reply?: Quote; setReply: (target?: Quote) => void; setBusy: (v: boolean) => void;
   onWeb: (url: string) => void; onVerify?: () => void; verifyNeeded?: boolean; lastVerifiedAtMs?: number | null;
 };
 
-function History({ id, username, file, attach, room, version, draft, edit, receipts, obscured, reply, setReply, setBusy, chatList, onWeb, onVerify, verifyNeeded, lastVerifiedAtMs = null }: RoomProps) {
+function History({ navigation, refreshRef, busy, nudgeNonce = 0, id, username, file, attach, room, version, draft, edit, receipts, obscured, reply, setReply, setBusy, chatList, onWeb, onVerify, verifyNeeded, lastVerifiedAtMs = null }: RoomProps) {
   const [panel, setPanel] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadFailed, setUploadFailed] = useState(false);
+  // The editor cancels its upload callbacks on unmount. Release the room switch lock too.
+  useEffect(() => {
+    if (uploading) return () => setBusy(false);
+  }, [uploading, setBusy]);
   const [rows, setRows] = useState<Message[]>();
   const [more, setMore] = useState(false);
   const [seen, setSeen] = useState(version);
@@ -255,7 +249,16 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   const anchor = useRef<number | undefined>(undefined);
   const rowsRef = useRef<Message[] | undefined>(rows);
   rowsRef.current = rows;
-  const incoming = rows && seen !== version;
+  const [unseenRemoteId, setUnseenRemoteId] = useState(0);
+  const bgSyncInFlight = useRef(false);
+  const mutationGen = useRef(0);
+  const liveSession = useRef({
+    lastSyncedAt: Date.now(),
+    retryAt: 0,
+    failures: 0,
+    activeUntil: Date.now() + 90_000,
+    idlePolls: 0,
+  });
   const cursor = useRef(seen);
   const listen = chatList?.listen;
   const ready = !!rows;
@@ -263,6 +266,8 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   const receipt = receipts.confirmed.get(id);
   const read = Math.max(receipt?.through ?? 0, room?.memberRead ?? 0);
   const latest = rows?.at(-1)?.id || 0;
+  const roomLastId = room?.lastId ?? 0;
+  const incoming = Boolean(rows && (seen !== version || unseenRemoteId > latest || (scrolled && roomLastId > latest)));
   const [focused, setFocused] = useState(!document.hidden);
   const [marking, setMarking] = useState(false);
   const [highlight, setHighlight] = useState<number>();
@@ -323,8 +328,140 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
       setSeen(seq);
       rowsRef.current = merged;
       setRows(merged);
+      setUnseenRemoteId(0);
+      const tail = merged.at(-1);
+      if (tail) chatList?.noteRoomLatest?.(id, tail);
     });
-  }, [ready, paused, id, listen]);
+  }, [ready, paused, id, listen, chatList]);
+  async function syncLatestSilently() {
+    if (
+      !mounted.current ||
+      !rowsRef.current ||
+      lock.current ||
+      historyBusy.current ||
+      bgSyncInFlight.current ||
+      uploading ||
+      paused ||
+      obscured ||
+      verifyNeeded ||
+      verifyRequired ||
+      (typeof document !== "undefined" && document.hidden)
+    ) {
+      return;
+    }
+    if (Date.now() < liveSession.current.retryAt) return;
+    const genBefore = mutationGen.current;
+    bgSyncInFlight.current = true;
+    try {
+      const page = await fetchChatHistory(username, id, undefined, { background: true });
+      if (!mounted.current || lock.current || historyBusy.current || mutationGen.current !== genBefore) return;
+      liveSession.current.lastSyncedAt = Date.now();
+      liveSession.current.failures = 0;
+      liveSession.current.retryAt = 0;
+      const current = rowsRef.current;
+      if (!current) return;
+      const curLatest = current.at(-1)?.id ?? 0;
+      const pageLatest = page.at(-1)?.id ?? 0;
+      if (pageLatest > curLatest) {
+        liveSession.current.idlePolls = 0;
+        liveSession.current.activeUntil = Date.now() + 90_000;
+        chatList?.noteRoomLatest?.(id, page[page.length - 1]);
+        const el = list.current;
+        const nearBottom = !el || el.scrollHeight - el.clientHeight - el.scrollTop <= 45;
+        if (nearBottom) {
+          const overlap = current.findIndex(m => m.id === page[0]?.id);
+          const next = current.length && overlap >= 0 ? [...current.slice(0, overlap), ...page] : page;
+          rowsRef.current = next;
+          setRows(next);
+          setUnseenRemoteId(0);
+        } else {
+          setUnseenRemoteId(prev => Math.max(prev, pageLatest));
+        }
+      } else {
+        liveSession.current.idlePolls = Math.min(4, liveSession.current.idlePolls + 1);
+      }
+    } catch (error) {
+      // Background sync fails silently: never show error banner or trigger foreground verification.
+      if (
+        error instanceof SiteError &&
+        (error.isVerification || error.isChallenge429 || error.isAuthRequired || [401, 403, 404].includes(error.status))
+      ) {
+        liveSession.current.retryAt = Date.now() + Math.max(error.retryAfterMs || 0, 120_000);
+      } else {
+        liveSession.current.failures = Math.min(4, liveSession.current.failures + 1);
+        const wait = Math.min(180_000, 30_000 * 2 ** (liveSession.current.failures - 1));
+        liveSession.current.retryAt = Date.now() + Math.max(wait, error instanceof SiteError ? error.retryAfterMs : 0);
+      }
+    } finally {
+      bgSyncInFlight.current = false;
+    }
+  }
+  // Reconcile immediately when the left channel directory observes a newer lastId for the open room.
+  useEffect(() => {
+    if (!ready || paused || obscured || roomLastId <= latest) return;
+    const el = list.current;
+    const nearBottom = !el || el.scrollHeight - el.clientHeight - el.scrollTop <= 45;
+    if (nearBottom) {
+      void syncLatestSilently();
+    } else {
+      setUnseenRemoteId(prev => Math.max(prev, roomLastId));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, paused, obscured, roomLastId, latest]);
+  // Reconcile immediately when global notification badge detects new incoming activity.
+  const lastNudgeRef = useRef(nudgeNonce);
+  useEffect(() => {
+    if (nudgeNonce === lastNudgeRef.current) return;
+    lastNudgeRef.current = nudgeNonce;
+    if (!ready || paused || obscured) return;
+    liveSession.current.idlePolls = 0;
+    void syncLatestSilently();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nudgeNonce, ready, paused, obscured]);
+  // Calm adaptive background live-polling for the active open room when MessageBus push is unavailable.
+  useEffect(() => {
+    if (!ready || paused || obscured || verifyNeeded || verifyRequired) return;
+    const needsFallback = () =>
+      chatList?.fallbackPollingNeeded ? chatList.fallbackPollingNeeded() : discourseMessageBus.topicFallbackNeeded;
+    if (!needsFallback()) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const nextDelay = () => {
+      if (Date.now() < liveSession.current.activeUntil) return 15_000;
+      const steps = [15_000, 20_000, 30_000, 45_000, 60_000];
+      return steps[Math.min(liveSession.current.idlePolls, steps.length - 1)];
+    };
+    const schedule = (ms = nextDelay()) => {
+      clearTimeout(timer);
+      if (disposed || !needsFallback()) return;
+      timer = setTimeout(async () => {
+        if (disposed || !needsFallback()) return;
+        if (typeof document === "undefined" || !document.hidden) {
+          await syncLatestSilently();
+        }
+        schedule();
+      }, Math.max(ms, liveSession.current.retryAt - Date.now()));
+    };
+    const onResume = () => {
+      if ((typeof document === "undefined" || !document.hidden) && needsFallback()) {
+        const elapsed = Date.now() - liveSession.current.lastSyncedAt;
+        if (elapsed >= 12_000) {
+          liveSession.current.idlePolls = 0;
+          schedule(1200);
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    schedule();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, ready, paused, obscured, verifyNeeded, verifyRequired, chatList]);
   const bottom = () => {
     if (list.current) list.current.scrollTop = list.current.scrollHeight;
     setScrolled(false);
@@ -341,15 +478,9 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     } else bottom();
     anchor.current = undefined;
   }, [rows]);
-  useLayoutEffect(() => {
-    if (input.current) {
-      input.current.style.height = "auto";
-      input.current.style.height = Math.min(134, input.current.scrollHeight) + "px";
-    }
-  }, [draft]);
   async function perform(action: Task) {
     const write = action === "send" || action === "read";
-    if (lock.current || uploading || (write && !rows)) return;
+    if (lock.current || uploading || (write && (busy || !rows))) return;
     if (action === "send" && uploadFailed) return;
     if (paused) {
       setTask(null);
@@ -359,6 +490,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
       return;
     }
     if (action === "send" && !draft.trim() && !file) return;
+    mutationGen.current += 1;
     lock.current = true;
     historyBusy.current = !write;
     if (write) setBusy(true);
@@ -377,17 +509,22 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
       } else if (action === "send") {
         const text = draft.trim();
         const messageId = await sendChatMessage(id, text, reply?.id, file?.id);
+        // A successful send owns this draft even if the user has since left the tab.
+        attach();
+        setReply();
+        edit("");
         if (!mounted.current) return;
         const localEcho: Message = { id: messageId, author: username, date: new Date().toISOString(), text, quote: reply, attachments: file ? [file] : [] };
+        chatList?.noteRoomLatest?.(id, localEcho);
+        liveSession.current.idlePolls = 0;
+        liveSession.current.activeUntil = Date.now() + 90_000;
         setRows(old => {
           const current = old || [];
           const next = current.some(r => r.id === messageId) ? current : [...current, localEcho].sort((a, b) => a.id - b.id);
           rowsRef.current = next;
           return next;
         });
-        attach();
-        setReply();
-        edit("");
+        setUnseenRemoteId(0);
         requestAnimationFrame(() => input.current?.focus());
       } else {
         const before = action === "earlier" ? rows?.[0]?.id : undefined;
@@ -406,6 +543,12 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
           const next = rows && overlap >= 0 ? [...rows.slice(0, overlap), ...page] : page;
           rowsRef.current = next;
           setRows(next);
+          setUnseenRemoteId(0);
+          const tail = next.at(-1);
+          if (tail) chatList?.noteRoomLatest?.(id, tail);
+          liveSession.current.lastSyncedAt = Date.now();
+          liveSession.current.idlePolls = 0;
+          liveSession.current.activeUntil = Date.now() + 90_000;
           cursor.current = version;
           setSeen(version);
         }
@@ -421,10 +564,8 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     } finally {
       lock.current = false;
       historyBusy.current = false;
-      if (mounted.current) {
-        if (write) setBusy(false);
-        setTask(null);
-      }
+      if (write) setBusy(false);
+      if (mounted.current) setTask(null);
     }
   }
   useEffect(() => {
@@ -434,6 +575,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   }, [id, username]);
 
   useEffect(() => {
+    if (obscured) return;
     let active = true;
     let unlisten: (() => void) | null = null;
     void (async () => {
@@ -467,7 +609,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
       active = false;
       unlisten?.();
     };
-  }, [id]);
+  }, [id, obscured]);
 
   const handleHistoryDragOver = (e: DragEvent<HTMLElement>) => {
     if (e.dataTransfer?.types?.includes("Files")) {
@@ -518,12 +660,13 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
   return <section className={"chat-history" + (isDragActive ? " drag-active" : "")} aria-label="聊天记录"
     onDragOver={handleHistoryDragOver} onDragLeave={handleHistoryDragLeave} onDrop={handleHistoryDrop} onPaste={handleHistoryPaste}>
     {isDragActive && <div className="chat-drop-overlay" aria-hidden="true"><span>松开即可作为附件上传</span></div>}
-    <header>
+    <header onMouseDown={handleTitlebarMouseDown}>
+      {navigation}
       <Mark title={room?.peer || room?.title || String(id)} avatar={room?.avatar} channel={room?.direct === false}/>
       <h3>{room?.title || "会话 " + id}</h3>
       {room && <small>{!room.direct ? "频道" : room.peer && room.peer !== room.title ? "@" + room.peer : "私聊"}</small>}
-      <button className="icon" aria-label="刷新聊天" title="刷新聊天" disabled={!!task} onClick={() => perform("latest")}><I.Refresh size={17}/></button>
-      <button className="icon" aria-label="标为已读" title="标为已读" disabled={!!task || paused || marking || latest <= read}
+      <button ref={refreshRef} className="icon chat-refresh" aria-label="刷新聊天" title="刷新聊天" disabled={!!task} onClick={() => perform("latest")}><I.Refresh size={17}/></button>
+      <button className="icon" aria-label="标为已读" title="标为已读" disabled={busy || !!task || paused || marking || latest <= read}
         onClick={() => perform("read")}><I.Check size={17}/></button>
     </header>
     {(task === "latest" || task === "read") && <div role="status" className="chat-updating">{task === "read" ? "正在标记已读…" : "正在更新…"}</div>}
@@ -545,7 +688,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
               list.current?.querySelector('[data-message="' + target + '"]')?.scrollIntoView({block:"nearest"});
               setHighlight(target);
             } : undefined} self={m.author.toLowerCase() === username.toLowerCase()} room={room} onReply={() => {
-            if (task !== "send") { setReply({id:m.id, author:m.author, text:m.text.slice(0,180) || m.attachments?.[0]?.name || "附件"}); input.current?.focus(); }
+            if (!busy) { setReply({id:m.id, author:m.author, text:m.text.slice(0,180) || m.attachments?.[0]?.name || "附件"}); input.current?.focus(); }
           }}/>)}
         </div>}
       {(scrolled || incoming) && <button className="chat-jump lindo-glass-pill" disabled={!!task} onClick={() => incoming ? perform("latest") : bottom()}>
@@ -565,10 +708,10 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
     {paused && rows && !note && !verifyNeeded && <div className="chat-note" role="status">正在等待站点连接，草稿会保留</div>}
     <footer>
       {reply && <div className="chat-reply"><QuoteBlock quote={reply}/>
-        <button className="icon" disabled={task === "send"} aria-label="取消回复" onClick={() => setReply()}><I.Close size={17}/></button>
+        <button className="icon" disabled={busy} aria-label="取消回复" onClick={() => setReply()}><I.Close size={17}/></button>
       </div>}
       <ChatEditor input={input} owner={username} id={id} channel={room?.title ?? ""} peer={reply?.author ?? room?.peer}
-        draft={draft} edit={edit} file={file} attach={attach} disabled={!!task} paused={paused}
+        draft={draft} edit={edit} file={file} attach={attach} disabled={!!task || (busy && !uploading)} paused={paused}
         panel={panel} setPanel={setPanel} uploading={uploading}
         setUploading={value => { setUploading(value); setBusy(value); }}
         onUploadErrorChange={setUploadFailed} onNotify={notify} uploadPreparedRef={uploadPreparedRef}
@@ -579,7 +722,7 @@ function History({ id, username, file, attach, room, version, draft, edit, recei
           if (!task && rows && !uploadFailed) void perform("send");
         }}/>
       <button className="primary lindo-reader-glass" aria-label={task === "send" ? "发送中" : "发送"} title="发送"
-        disabled={paused || !!task || !rows || uploading || uploadFailed || (!draft.trim() && !file)} onClick={() => perform("send")}>
+        disabled={paused || !!task || !rows || busy || uploadFailed || (!draft.trim() && !file)} onClick={() => perform("send")}>
         {task === "send" ? "…" : <I.Send size={19}/>}
       </button>
       <small>Enter 发送，Shift + Enter 换行，支持粘贴或拖拽图片与文件</small>
