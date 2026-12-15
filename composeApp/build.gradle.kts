@@ -131,8 +131,8 @@ android {
         manifestPlaceholders["appLabel"] = previewLabel
         minSdk = 24
         targetSdk = 36
-        versionCode = 189
-        versionName = "1.1.63-beta.1"
+        versionCode = 190
+        versionName = "1.1.63"
         overrideCode?.let { versionCode = it }
         overrideName?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -151,6 +151,12 @@ android {
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
             }
+            // Explicitly emit V1 (JAR META-INF/*.SF+.RSA) + V2 + V3 signatures so ColorOS / realme UI
+            // installers that reject V2-only APKs install cleanly while preserving in-place upgrade
+            // compatibility with existing installations using the same signing certificate.
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 

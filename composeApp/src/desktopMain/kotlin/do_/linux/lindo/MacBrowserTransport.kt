@@ -428,10 +428,21 @@ internal object MacBrowserTransport {
             val status = result["status"]?.jsonPrimitive?.intOrNull ?: return@withContext null
             val body = result["body"]?.jsonPrimitive?.content.orEmpty()
             val responseBody = if (result["challenge"]?.jsonPrimitive?.contentOrNull == "challenge") "$CF_MITIGATED_CHALLENGE_PREFIX$body" else body
-            if (status == 429 && !looksLikeCloudflareChallenge(responseBody)) {
-                LinuxDoRepository.noteRetryAfter(result["retryAfter"]?.jsonPrimitive?.contentOrNull)
-            }
             val isBackground = headers.entries.any { it.key.equals("Discourse-Background", true) && it.value == "true" }
+            val retryAfterHeader = result["retryAfter"]?.jsonPrimitive?.contentOrNull
+            if (status == 429 && !looksLikeCloudflareChallenge(responseBody)) {
+                if (isBackground) {
+                    LinuxDoRepository.recordBackgroundReadRateLimit(retryAfterHeader, body)
+                } else if (LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                        isRead = idempotentRead,
+                        isBackground = false,
+                        isChallengeMitigated = false,
+                        body = body
+                    )
+                ) {
+                    LinuxDoRepository.recordServerRateLimit(retryAfterHeader, body)
+                }
+            }
             if (active == null && !isBackground && looksLikeCloudflareChallenge(responseBody) &&
                 method.equals("GET", true) && MacVerificationPolicy.isRecoverableApiUrl(url)
             ) {
@@ -469,7 +480,11 @@ internal object MacBrowserTransport {
             val status = result.getValue("status").jsonPrimitive.int
             if (status == 429) {
                 if (result["challenge"]?.jsonPrimitive?.contentOrNull != "challenge") {
-                    LinuxDoRepository.noteRetryAfter(result["retryAfter"]?.jsonPrimitive?.contentOrNull)
+                    // Isolate subresource media 429s to background cooldown so image bursts never poison global foreground reads.
+                    LinuxDoRepository.recordBackgroundReadRateLimit(
+                        result["retryAfter"]?.jsonPrimitive?.contentOrNull,
+                        null
+                    )
                 }
                 return@runCatching null
             }
@@ -505,7 +520,19 @@ internal object MacBrowserTransport {
             val body = result.getValue("body").jsonPrimitive.content
             val responseBody = if (result["challenge"]?.jsonPrimitive?.contentOrNull == "challenge") "$CF_MITIGATED_CHALLENGE_PREFIX$body" else body
             if (status == 429 && !looksLikeCloudflareChallenge(responseBody)) {
-                LinuxDoRepository.noteRetryAfter(result["retryAfter"]?.jsonPrimitive?.contentOrNull)
+                // Action-scoped JSON upload 429s stay scoped to upload UI instead of locking out global reads.
+                if (LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                        isRead = false,
+                        isBackground = false,
+                        isChallengeMitigated = false,
+                        body = body
+                    )
+                ) {
+                    LinuxDoRepository.recordServerRateLimit(
+                        result["retryAfter"]?.jsonPrimitive?.contentOrNull,
+                        body
+                    )
+                }
             }
             status to responseBody
         } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }

@@ -220,6 +220,7 @@ pub fn notify_network_changed() {
     let meta = {
         let guard = gateway_lock().lock();
         guard.as_ref().map(|g| {
+            g.server.abort_active_tunnels();
             (
                 g.net_handle,
                 g.bypass_vpn,
@@ -230,9 +231,9 @@ pub fn notify_network_changed() {
         })
     };
     if let Some((handle, bypass, is_ech_direct, doh, upstream)) = meta {
-        if is_ech_direct {
-            doh.note_degraded_current_sticky_ip();
-        }
+        // A real network/route switch moves to a fresh path; clear prior-network degraded IPs
+        // (matching `update_network`) instead of blacklisting a previously healthy edge IP.
+        doh.clear_degraded_ips();
         net_bind::update_network(handle, bypass);
         upstream.clear_h2_pool();
         if is_ech_direct {
@@ -2076,7 +2077,7 @@ mod tests {
         }
         assert_eq!(doh.cached_sticky_ip_sync(), Some(ip1));
 
-        // Request 2 hits 3s H2_POOL_PROBE_TIMEOUT on ip1, rotates sticky_ip -> ip2, and succeeds.
+        // Request 2 hits 5s H2_POOL_GET_FAILOVER_TIMEOUT on ip1, rotates sticky_ip -> ip2, and succeeds.
         let t0 = std::time::Instant::now();
         cli_tls
             .write_all(b"GET /req2 HTTP/1.1\r\nHost: linux.do\r\nConnection: close\r\n\r\n")
@@ -2091,8 +2092,8 @@ mod tests {
             "expected pooled H2 probe timeout to failover onto ip2, got: {r2_text}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(4500),
-            "expected H2 pool probe timeout ~3s + reconnect well below 7.5s JS timeout, took {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(6500),
+            "expected H2 pool failover ~5s + reconnect well below 10s JS timeout, took {elapsed:?}"
         );
         assert_eq!(doh.cached_sticky_ip_sync(), Some(ip2));
 

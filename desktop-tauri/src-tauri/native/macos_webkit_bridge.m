@@ -718,6 +718,11 @@ static NSString *lindoSafariAppNameForUserAgent(void) {
     return cached;
 }
 
+static NSString *lindoFullSafariUserAgent(void) {
+    return [NSString stringWithFormat:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) %@",
+            lindoSafariAppNameForUserAgent()];
+}
+
 static void appendDerLength(NSMutableData *out, NSUInteger len) {
     if (len < 128) {
         uint8_t b = (uint8_t)len;
@@ -1429,9 +1434,12 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
     [self beginBridgeActivityForRequest:0];
     self.pendingHiddenRecoveryNeutralize = NO;
     self.cancelled = NO;
+    // Keep `loginModeState` strictly for genuine login/OTP flows so showing the interactive
+    // verification sheet (`showingForumConnection == YES`) never disables challenge response tracking!
     self.loginModeState = loginMode;
-    // Both /login and the browser's OTP confirmation need the WebView to receive clicks.
-    if (loginMode) self.maskVisibleState = NO;
+    BOOL useInteractiveSheet = loginMode || self.showingForumConnection;
+    // Both /login, OTP confirmation, and interactive forum verification need direct WebView input.
+    if (useInteractiveSheet) self.maskVisibleState = NO;
     self.maskDarkState = dark;
     [self ensurePanelCreated];
     _panel.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
@@ -1447,7 +1455,7 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         }
     }
 
-    [self layoutCardForMode:loginMode dark:dark owner:owner];
+    [self layoutCardForMode:useInteractiveSheet dark:dark owner:owner];
     [self applyMaskVisuals];
     [NSApp activateIgnoringOtherApps:YES];
 
@@ -2377,7 +2385,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             sendReply(callback, request, @{}, nil);
         } else if ([method isEqualToString:@"show"]) {
             gHost.showingForumConnection = [p[@"forumConnection"] boolValue];
-            [gHost show:[p[@"dark"] boolValue] loginMode:([p[@"login"] boolValue] || gHost.showingForumConnection)];
+            [gHost show:[p[@"dark"] boolValue] loginMode:[p[@"login"] boolValue]];
             sendReply(callback, request, @{}, nil);
         } else if ([method isEqualToString:@"hide"]) {
             [gHost hide];
@@ -2409,7 +2417,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 @"postChallengeNavs": @(gHost.postChallengeNavs),
                 @"maskVisible": @(gHost.maskVisibleState),
                 @"maskMessage": gHost.maskMessageState ?: @"",
-                @"bridgeUa": lindoSafariAppNameForUserAgent(),
+                @"bridgeUa": lindoFullSafariUserAgent(),
                 @"error": gHost.navigationError ?: @""
             }, nil);
         } else if ([method isEqualToString:@"setDockBadge"]) {

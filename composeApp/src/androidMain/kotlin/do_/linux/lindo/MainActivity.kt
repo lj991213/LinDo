@@ -1884,7 +1884,9 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 abortPendingHttpRequests("ech_route_changed") { true }
             }
-            dispatchNetworkRestoreRecycle()
+            // Coalesce briefly (800ms) with NetMonitor's 1.5s debounce so a single network/VPN flip
+            // does not trigger two separate recovery waves (t≈100ms + t≈2.5s).
+            dispatchNetworkRestoreRecycle(coalesceDelayMs = 800L)
         }
         initPersistentApiWebView()
 
@@ -3933,6 +3935,11 @@ class MainActivity : ComponentActivity() {
                     ) {
                         ForegroundChallenge429Action.Ignore -> Unit
                         is ForegroundChallenge429Action.Backoff -> {
+                            // If CF challenge-429 has escalated past the first transient burst, mark dispatched
+                            // cf_clearance values challenged so interactive verification knows to rotate cleanly.
+                            if (NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits() >= 2) {
+                                dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                            }
                             val read = AndroidForumRead.fromRequest(url, method, headers)
                             val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
                             val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
@@ -4099,7 +4106,9 @@ class MainActivity : ComponentActivity() {
     private suspend fun fetchBinaryViaWebViewBridge(
         url: String
     ): UserApiKeyAuthManager.BinaryHttpPayload? {
-        if (LinuxDoRepository.shouldPauseForSiteVerification(url)) {
+        if (LinuxDoRepository.shouldPauseForSiteVerification(url) ||
+            LinuxDoRepository.isRateLimitedNow()
+        ) {
             return null
         }
         if (pendingTransportRecycleOnNextUse && !isFinishing && !isDestroyed) {
@@ -5228,8 +5237,11 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun handleNetworkRestoreRecycle() {
         do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-        val routeFlipped = do_.linux.lindo.ech.EchGatewayManager.consumeRouteStackFlip()
+        val routeFlipped = do_.linux.lindo.ech.EchGatewayManager.consumeRouteStackFlip() || pendingVpnRouteFlipped
         pendingVpnRouteFlipped = false
+        // Flush stale OkHttp connection pools & DoH cache on real network/VPN flips.
+        LinuxDoRepository.evictHttpConnectionPools()
+        do_.linux.lindo.core.network.SmartDohDns.clearCache()
         if (routeFlipped) {
             discardHandoffVerifyWebView()
             pendingTransportRecycleOnNextUse = true
@@ -5240,11 +5252,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun dispatchNetworkRestoreRecycle() {
+    private fun dispatchNetworkRestoreRecycle(coalesceDelayMs: Long = 0L) {
         do_.linux.lindo.ech.EchGatewayManager.refreshStatusAsync()
         val now = System.currentTimeMillis()
         val elapsed = now - lastNetworkRestoreNotifyAtMs
-        if (elapsed >= 2_500L) {
+        if (coalesceDelayMs > 0L) {
+            trailingNetworkRestoreJob?.cancel()
+            trailingNetworkRestoreJob = activityScope.launch {
+                delay(coalesceDelayMs)
+                lastNetworkRestoreNotifyAtMs = System.currentTimeMillis()
+                handleNetworkRestoreRecycle()
+            }
+        } else if (elapsed >= 2_500L) {
             trailingNetworkRestoreJob?.cancel()
             trailingNetworkRestoreJob = null
             lastNetworkRestoreNotifyAtMs = now
@@ -6166,6 +6185,7 @@ internal fun AndroidWebLoginModal(
 
     fun triggerReload() {
         if (noChallengePrompted || settlingToComplete) return
+        val wasCircuitBroken = circuitBroken
         slow = false
         attempt++
         challengeResponses = 0
@@ -6174,8 +6194,12 @@ internal fun AndroidWebLoginModal(
         settlingToComplete = false
         fallbackToRootAttempted = false
         noChallengePrompted = false
-        reloadedAfterChallenge = verifying && verifyAccount == UserApiKeyAuthManager.sessionGeneration &&
-            (sawChallenge || reloadedAfterChallenge)
+        reloadedAfterChallenge = if (wasCircuitBroken) {
+            false
+        } else {
+            verifying && verifyAccount == UserApiKeyAuthManager.sessionGeneration &&
+                (sawChallenge || reloadedAfterChallenge)
+        }
         sawChallenge = false
         challengeFallbackAttempted = false
         rejectionTracker.onManualReload()
@@ -6330,10 +6354,17 @@ internal fun AndroidWebLoginModal(
     val toolbarTitle = if (verifying) "安全确认" else webPageToolbarLabel(initialUrl, currentUrl.ifBlank { startUrl }, pageTitle)
     val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
     fun switchToSystemNetworkAndReload() {
-        do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(
-            do_.linux.lindo.core.network.EchRoutingMode.SYSTEM_DEFAULT
-        )
-        triggerReload()
+        // Wait for EchGatewayManager to finish ProxyController.clearProxyOverride() asynchronously
+        // before reloading the WebView so the fresh navigation never hits the dying loopback port.
+        modalScope.launch {
+            do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(
+                do_.linux.lindo.core.network.EchRoutingMode.SYSTEM_DEFAULT
+            )
+            do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady(timeoutMs = 2_500L)
+            sawChallenge = false
+            reloadedAfterChallenge = false
+            triggerReload()
+        }
     }
     val effectiveErrorPrimaryLabel = when {
         noChallengePrompted -> "返回原页面"
@@ -7040,8 +7071,10 @@ internal fun AndroidWebLoginModal(
                 val verifyScript = "JSON.stringify(($forumDocument)(document, true, true, true))"
                 var forumReadyEpoch = -1L
                 var forumReadyAtMs = 0L
+                var consecutiveEvalTimeouts = 0
                 while (!completed && !dismissed && webViewRef === view) {
                     var observedEpoch = runCatching { probeEvents.receive() }.getOrNull() ?: break
+                    consecutiveEvalTimeouts = 0
                     while (!completed && !dismissed && webViewRef === view) {
                         if (observedEpoch != epochGate.currentEpoch()) break
                         if (circuitBroken || noChallengePrompted || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) break
@@ -7054,6 +7087,11 @@ internal fun AndroidWebLoginModal(
                         val raw = withTimeoutOrNull(1_500L) { result.await() }
                         if (completed || dismissed || webViewRef !== view) return@LaunchedEffect
                         if (observedEpoch != epochGate.currentEpoch()) break
+                        if (raw == null) {
+                            consecutiveEvalTimeouts++
+                        } else {
+                            consecutiveEvalTimeouts = 0
+                        }
                         val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
                         val isChallenge = obj?.optBoolean("challenge") == true
                         val isForum = obj?.optBoolean("forum") == true
@@ -7182,9 +7220,14 @@ internal fun AndroidWebLoginModal(
                                 }
                             }
                         }
-                        // Never poll while a challenge page is active or once the document finished loading.
-                        // Only re-check at 500ms while a non-challenged linux.do page is still streaming HTML markers.
-                        if (isChallenge || !isLoading || host != "linux.do" || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) {
+                        // Never poll while a challenge page is active, EXCEPT keep polling at 500ms when:
+                        // 1) the document is still streaming HTML markers (`isLoading`), OR
+                        // 2) a forum DOM is already mounted while waiting for `onPageFinished` / 2.5s settle
+                        //    fallback (`onProgressChanged(100)` may flip `isLoading=false` early!), OR
+                        // 3) `evaluateJavascript` briefly timed out during Ember boot (up to 6 retries).
+                        val waitingForDomSettle = isForum && !epochGate.isEpochFinished(observedEpoch)
+                        val retryEvalTimeout = raw == null && consecutiveEvalTimeouts <= 6
+                        if (isChallenge || (!isLoading && !waitingForDomSettle && !retryEvalTimeout) || host != "linux.do" || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) {
                             break
                         }
                         val nextEvent = withTimeoutOrNull(500L) { probeEvents.receive() }

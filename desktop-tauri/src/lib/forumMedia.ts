@@ -255,6 +255,30 @@ function putCachedForumMediaBlobUrl(url: string, blobUrl: string, byteSize = 0):
   }
 }
 
+let pendingShortUrlBatch = new Set<string>();
+let pendingShortUrlBatchPromise: Promise<Record<string, string>> | null = null;
+
+function resolveShortUrlBatched(shortKey: string): Promise<string | null> {
+  const immediate = getCachedUploadShortUrl(shortKey);
+  if (immediate) return Promise.resolve(immediate);
+  if (!registeredShortUrlResolver) return Promise.resolve(null);
+
+  pendingShortUrlBatch.add(shortKey);
+  if (!pendingShortUrlBatchPromise) {
+    const resolver = registeredShortUrlResolver;
+    pendingShortUrlBatchPromise = Promise.resolve().then(async () => {
+      const keys = Array.from(pendingShortUrlBatch).slice(0, 20);
+      for (const k of keys) pendingShortUrlBatch.delete(k);
+      pendingShortUrlBatchPromise = null;
+      if (keys.length === 0) return {} as Record<string, string>;
+      return resolver(keys).catch(() => ({} as Record<string, string>));
+    });
+  }
+  return pendingShortUrlBatchPromise.then(
+    (mapped) => mapped[shortKey] || getCachedUploadShortUrl(shortKey) || null
+  );
+}
+
 export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
   const cleanUrl = resolveForumAssetUrl(rawUrl);
   if (!cleanUrl) return Promise.resolve(null);
@@ -279,8 +303,7 @@ export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
       if (shortKey) {
         let resolvedShort = getCachedUploadShortUrl(shortKey);
         if (!resolvedShort && registeredShortUrlResolver) {
-          const lookedUp = await registeredShortUrlResolver([shortKey]).catch(() => ({} as Record<string, string>));
-          resolvedShort = lookedUp[shortKey] || getCachedUploadShortUrl(shortKey);
+          resolvedShort = await resolveShortUrlBatched(shortKey);
         }
         if (resolvedShort && !resolvedShort.includes("/uploads/short-url/")) {
           if (!needsSameOriginMediaBridge(resolvedShort)) {

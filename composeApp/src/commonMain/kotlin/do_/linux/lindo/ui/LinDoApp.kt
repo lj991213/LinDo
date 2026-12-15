@@ -6705,11 +6705,12 @@ internal fun LinDoApp(
                                     PlatformSessionRecovery.verifyPillVisible = false
                                     if (completingVerify) {
                                         lastSiteVerifiedAtMs = System.currentTimeMillis()
-                                        showSiteVerifySheet = false
-                                        if (verifyWaiters.isEmpty()) {
+                                        val hadVerifyWaiters = verifyWaiters.isNotEmpty()
+                                        if (!hadVerifyWaiters) {
                                             do_.linux.lindo.core.network.NetworkPolicyEngine.noteVerifyPassedForLoop()
                                         }
                                         if (PlatformSessionRecovery.checkForumConnection != null) {
+                                            showSiteVerifySheet = false
                                             PlatformSessionRecovery.forumConnection.clearIfNotChecking()
                                             verificationFeedbackNotice = null
                                             checkPassedConnection(explicitRetry = false)
@@ -6718,8 +6719,24 @@ internal fun LinDoApp(
                                             LinuxDoRepository.clearChallengeCooldown()
                                             LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
                                             verificationFeedbackNotice = "安全验证已刷新"
+                                            // Complete awaiting verifyInteractiveChallengeSession() waiters BEFORE unmounting
+                                            // the sheet so awaitEmbeddedVerificationModal() receives Passed instead of CancellationException.
                                             finishVerifyWaiters(VerificationDialogResult.Passed)
-                                            siteVerificationRestoreVersion++
+                                            showSiteVerifySheet = false
+                                            if (hadVerifyWaiters) {
+                                                // Wait for verifyInteractiveChallengeSession()'s NonCancellable cookie sync and
+                                                // VerifyCoordinator.finishFlight() before broadcasting restore version to readers.
+                                                scope.launch {
+                                                    kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                                                        while (do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive()) {
+                                                            delay(25L)
+                                                        }
+                                                    }
+                                                    siteVerificationRestoreVersion++
+                                                }
+                                            } else {
+                                                siteVerificationRestoreVersion++
+                                            }
                                         }
                                         return@success
                                     }
@@ -17648,12 +17665,20 @@ internal fun CommunityMessagesScreen(
     var lastHandledExternalRefresh by remember { mutableIntStateOf(externalRefreshNonce) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(externalRefreshNonce) {
-        if (externalRefreshNonce != lastHandledExternalRefresh) {
+    LaunchedEffect(externalRefreshNonce, isAuthorized, subTab) {
+        if (externalRefreshNonce != lastHandledExternalRefresh && isAuthorized && subTab != MessagesSubTab.CHAT) {
             lastHandledExternalRefresh = externalRefreshNonce
-            if (isAuthorized && subTab != MessagesSubTab.CHAT) {
-                reloadToken++
-            }
+            reloadToken++
+        }
+    }
+    var lastAutoReloadUnread by remember(lists) { mutableIntStateOf(-1) }
+    LaunchedEffect(isAuthorized, subTab, globalUnreadCount) {
+        if (!isAuthorized || subTab != MessagesSubTab.NOTIFICATIONS) return@LaunchedEffect
+        if (globalUnreadCount <= 0 || isLoading || loadError != null || !lists.notifications.loaded) return@LaunchedEffect
+        val visibleUnread = notifications.count { !it.read }
+        if (globalUnreadCount > visibleUnread && lastAutoReloadUnread != globalUnreadCount) {
+            lastAutoReloadUnread = globalUnreadCount
+            reloadToken++
         }
     }
     LaunchedEffect(isLoading, loadError) {
@@ -17731,12 +17756,12 @@ internal fun CommunityMessagesScreen(
         loadMoreNotifError = false
         loadMorePmError = false
         if (!isAuthorized) return@LaunchedEffect
-        val activeList = when (subTab) {
-            MessagesSubTab.NOTIFICATIONS -> lists.notifications
-            MessagesSubTab.PRIVATE_MESSAGES -> lists.inbox
+        val canResume = when (subTab) {
+            MessagesSubTab.NOTIFICATIONS -> lists.notifications.canResumeNotifications(globalUnreadCount)
+            MessagesSubTab.PRIVATE_MESSAGES -> lists.inbox.canResumeMessages()
             MessagesSubTab.CHAT -> return@LaunchedEffect
         }
-        if (!manualRecoveryRequested && reloadToken == 0 && activeList.canResumeMessages()) {
+        if (!manualRecoveryRequested && reloadToken == 0 && canResume) {
             loadError = null
             return@LaunchedEffect
         }
@@ -21859,15 +21884,18 @@ internal fun WorkbenchDrawerContent(
                     var linkTitle by remember { mutableStateOf("") }
                     var linkUrl by remember { mutableStateOf("") }
 
+                    var handledLinkSearchRetryNonce by remember { mutableIntStateOf(0) }
                     LaunchedEffect(topicSearchQuery, linkTab, linkSearchRetryNonce) {
                         if (linkTab != WorkbenchLinkTab.QUOTE_POST) return@LaunchedEffect
-                        if (linkSearchRetryNonce > 0) {
+                        val isExplicitRetry = linkSearchRetryNonce != handledLinkSearchRetryNonce
+                        handledLinkSearchRetryNonce = linkSearchRetryNonce
+                        if (isExplicitRetry) {
                             LinuxDoRepository.prepareForManualRecovery()
                         }
                         val q = topicSearchQuery.trim()
                         if (q.isBlank()) {
                             linkSearchError = null
-                            if (defaultLatestPool.isNotEmpty() && linkSearchRetryNonce == 0) {
+                            if (defaultLatestPool.isNotEmpty() && !isExplicitRetry) {
                                 topicCandidates = defaultLatestPool.take(15)
                                 return@LaunchedEffect
                             }
@@ -21900,7 +21928,7 @@ internal fun WorkbenchDrawerContent(
                                 isSearchingTopics = false
                             }
                         } else {
-                            if (linkSearchRetryNonce == 0) {
+                            if (!isExplicitRetry) {
                                 delay(280L)
                             }
                             isSearchingTopics = true
@@ -24364,7 +24392,8 @@ private fun UserNotificationsSheet(
     }
 
     LaunchedEffect(browse, reloadToken) {
-        if (browse.loaded && reloadToken == 0) return@LaunchedEffect
+        val missingUnread = globalUnreadCount > 0 && notifications.count { !it.read } < globalUnreadCount
+        if (browse.loaded && reloadToken == 0 && !missingUnread) return@LaunchedEffect
         loadMoreJob?.cancel()
         isLoadingMore = false
         loadMoreError = false

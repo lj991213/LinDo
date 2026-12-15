@@ -41,40 +41,61 @@ pub(crate) const DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"(function inspectDeskto
         /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim());
     if (interstitial) return { challenge: true, reason: 'interstitial' };
     const preload = doc.getElementById('data-preloaded');
+    const hasPreload = Boolean(preload || doc.querySelector('[data-discourse-setup]'));
     const guest = Boolean(preload && inspectIdentity && inspectIdentity(doc, false, false, true).guest);
-    const renderedForum = Boolean(doc.querySelector('.d-header') &&
-        doc.querySelector('#main-outlet .topic-list, #main-outlet #topic, #main-outlet .category-list, #main-outlet .categories-list'));
+    const renderedForum = Boolean(doc.querySelector('.d-header') && (
+        doc.querySelector('#main-outlet .topic-list, #main-outlet #topic, #main-outlet .category-list, #main-outlet .categories-list, #main-outlet .about-page, #main-outlet .navigation-container, #main-outlet .list-container') ||
+        (hasPreload && doc.querySelector('#main-outlet'))
+    ));
     const widgetSelector = '.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]';
     if (doc.querySelector(widgetSelector)) {
-        // The forum also includes an empty site-wide host. Only disregard it after the
-        // forum UI has rendered. Frames and controls still require manual interaction.
+        // The forum embeds a site-wide/background Turnstile widget or 0x0 iframe on normal HTTP 200 pages.
+        // Treat hidden, opacity-0, or zero/tiny-dimension Turnstile nodes as passive so a passed forum
+        // document never stalls in `widget` for 300s, while visible interactive widgets still prompt the user.
+        const view = doc.defaultView;
         const hidden = node => {
             if (node.closest('[hidden]')) return true;
-            const view = doc.defaultView;
             if (!view) return false;
-            const visibility = view.getComputedStyle(node).visibility;
-            if (visibility === 'hidden' || visibility === 'collapse') return true;
+            const style = view.getComputedStyle(node);
+            if (style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return true;
             for (let el = node; el; el = el.parentElement) {
-                if (view.getComputedStyle(el).display === 'none') return true;
+                const s = view.getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return true;
             }
             return false;
         };
-        const passive = node => {
-            if (hidden(node)) return true;
-            if (!node.matches('.cf-turnstile') || node.shadowRoot || node.getBoundingClientRect().height !== 0)
-                return false;
-            return Array.from(node.children).every(child => child.matches('input[type="hidden"]') || hidden(child));
+        const isVisiblySized = node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width > 2 && rect.height > 2;
         };
-        if (!renderedForum || !Array.from(doc.querySelectorAll(widgetSelector)).every(passive))
-            return { challenge: true, guest, reason: 'widget' };
-        return { forum: true, guest, reason: 'forum_with_idle_widget' };
+        const passive = node => {
+            if (hidden(node) || !isVisiblySized(node)) return true;
+            if (node.matches('.cf-turnstile')) {
+                if (!node.shadowRoot && Array.from(node.children).every(child => child.matches('input[type="hidden"]') || hidden(child))) {
+                    return true;
+                }
+                const rect = node.getBoundingClientRect();
+                if (rect.height === 0 || rect.width === 0) return true;
+            }
+            return false;
+        };
+        const nodes = Array.from(doc.querySelectorAll(widgetSelector));
+        const allPassive = nodes.every(passive);
+        if (renderedForum && allPassive) {
+            return { forum: true, guest, hasPreload, reason: 'forum_with_idle_widget' };
+        }
+        if (hasPreload && !renderedForum && allPassive) {
+            // Normal Discourse HTML is still hydrating `.d-header` / `#main-outlet`; wait instead of popping the modal early.
+            return { forum: false, guest, hasPreload, reason: 'awaiting_forum' };
+        }
+        return { challenge: true, guest, hasPreload, reason: 'widget' };
     }
     if (location.pathname === '/challenge') {
         const navigation = performance.getEntriesByType('navigation')[0];
         if (navigation?.responseStatus === 404 && new URL(navigation.name).pathname === '/challenge')
             return { origin404: true };
     }
-    return { forum: Boolean(preload || doc.querySelector('[data-discourse-setup]') || renderedForum), guest };
+    return { forum: Boolean(hasPreload || renderedForum), guest, hasPreload };
 })"#;
 const CF_CHALLENGE_PREFIX: &str = "<!--lindo-cf-challenge-->";
 const FORUM_CONNECTION_PENDING: &str = "论坛连接尚未恢复";
@@ -1338,7 +1359,7 @@ pub struct BridgeEngine {
     challenge_loop_detector: StdMutex<ChallengeLoopDetector>,
     last_loop_hint_visible: AtomicBool,
     media_cache: StdMutex<MediaCacheState>,
-    media_inflight: StdMutex<HashMap<String, Arc<Notify>>>,
+    media_inflight: StdMutex<HashMap<String, Arc<tokio::sync::watch::Sender<Option<Result<ForumMediaPayload, String>>>>>>,
     verify_event_notify: Notify,
 }
 
@@ -2362,7 +2383,7 @@ impl BridgeEngine {
         let eng_net = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let has_native_path_monitor = cfg!(target_os = "macos");
-            let mut last_sig = crate::ech_desktop::detect_net_env().signature();
+            let mut last_sig = crate::ech_desktop::detect_net_env().route_watch_signature();
             let mut last_probe_at = Instant::now();
             let mut pending_dns_reconcile = false;
             loop {
@@ -2382,7 +2403,7 @@ impl BridgeEngine {
                     }
                 }
                 last_probe_at = Instant::now();
-                let new_sig = crate::ech_desktop::detect_net_env().signature();
+                let new_sig = crate::ech_desktop::detect_net_env().route_watch_signature();
                 if new_sig != last_sig {
                     last_sig = new_sig.clone();
                     if let Some(app) = GLOBAL_APP_HANDLE.get().cloned() {
@@ -2397,7 +2418,6 @@ impl BridgeEngine {
                             .clone();
                         let mode = crate::ech_desktop::EchRoutingMode::from_pref(&mode_pref);
                         crate::ech_desktop::notify_network_route_changed();
-                        crate::ech_desktop::rotate_sticky_ip();
                         let _ = crate::ech_desktop::reconcile_with_mode(mode);
                     }
                 } else {
@@ -2526,7 +2546,6 @@ impl BridgeEngine {
             .clone();
         let mode = crate::ech_desktop::EchRoutingMode::from_pref(&mode_pref);
         crate::ech_desktop::notify_network_route_changed();
-        crate::ech_desktop::rotate_sticky_ip();
         let ech_snap = crate::ech_desktop::reconcile_with_mode(mode);
         crate::ech_desktop::notify_ui_ech_updated(app, &ech_snap);
         let route_flipped = prev_snap.active != ech_snap.active;
@@ -2568,7 +2587,6 @@ impl BridgeEngine {
             .clone();
         let mode = crate::ech_desktop::EchRoutingMode::from_pref(&mode_pref);
         crate::ech_desktop::notify_network_route_changed();
-        crate::ech_desktop::rotate_sticky_ip();
         let ech_snap = crate::ech_desktop::reconcile_with_mode(mode);
         crate::ech_desktop::notify_ui_ech_updated(app, &ech_snap);
         let exit_changed = prev_snap.active != ech_snap.active
@@ -4584,11 +4602,22 @@ impl BridgeEngine {
                 self.api_pacer.lock().unwrap().on_rate_limit(now);
             }
             if let Some(ms) = rate_limited_ms {
-                let is_action_only_write_429 =
-                    is_write && !is_challenge && body.trim_start().starts_with('{');
+                let is_json_429 = !is_challenge && body.trim_start().starts_with('{');
+                let lower_req_url = url.to_ascii_lowercase();
+                let is_search_endpoint = lower_req_url.contains("/search.json")
+                    || lower_req_url.contains("/search/query.json")
+                    || lower_req_url.contains("/u/search/users.json")
+                    || lower_req_url.contains("/tags/filter/search");
+                // Action-scoped Discourse JSON 429s (write actions or search rate limits) must not lock out
+                // unrelated foreground reads globally; only pace/cool background traffic.
+                let is_action_only_429 = is_json_429 && (is_write || is_search_endpoint);
                 let mut rt = self.inner.lock().unwrap();
-                if !is_timings_req && (is_background || !is_action_only_write_429) {
-                    rt.record_wait(now, ms, is_background, false);
+                if !is_timings_req {
+                    if is_background || !is_action_only_429 {
+                        rt.record_wait(now, ms, is_background, false);
+                    } else if is_search_endpoint {
+                        rt.record_wait(now, ms.min(15_000), true, false);
+                    }
                 }
             }
         }
@@ -5835,26 +5864,56 @@ impl BridgeEngine {
             return Ok(hit);
         }
 
-        // Single-flight deduplication across concurrent post / reaction / avatar renders
-        loop {
-            let existing_notify = {
-                let mut inflight = self.media_inflight.lock().unwrap();
-                if let Some(waiter) = inflight.get(clean_url) {
-                    Some(waiter.clone())
-                } else {
-                    inflight.insert(clean_url.to_string(), Arc::new(Notify::new()));
-                    None
-                }
-            };
-            if let Some(waiter) = existing_notify {
-                waiter.notified().await;
-                if let Some(hit) = self.media_cache.lock().unwrap().get(clean_url) {
-                    return Ok(hit);
-                }
-                continue;
-            }
-            break;
+        // Single-flight deduplication across concurrent post / reaction / avatar renders.
+        // Uses a watch channel + drop guard so cancelling the leader future never deadlocks waiters,
+        // and failures propagate cleanly to waiters instead of triggering a retry stampede.
+        struct MediaInflightGuard<'a> {
+            map: &'a StdMutex<HashMap<String, Arc<tokio::sync::watch::Sender<Option<Result<ForumMediaPayload, String>>>>>>,
+            key: String,
+            tx: Arc<tokio::sync::watch::Sender<Option<Result<ForumMediaPayload, String>>>>,
+            completed: bool,
         }
+        impl Drop for MediaInflightGuard<'_> {
+            fn drop(&mut self) {
+                self.map.lock().unwrap().remove(&self.key);
+                if !self.completed {
+                    let _ = self.tx.send(Some(Err("Media request cancelled".to_string())));
+                }
+            }
+        }
+
+        let (leader_tx, existing_rx) = {
+            let mut inflight = self.media_inflight.lock().unwrap();
+            if let Some(tx) = inflight.get(clean_url) {
+                (None, Some(tx.subscribe()))
+            } else {
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                let tx = Arc::new(tx);
+                inflight.insert(clean_url.to_string(), Arc::clone(&tx));
+                (Some(tx), None)
+            }
+        };
+
+        if let Some(mut rx) = existing_rx {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+                if rx.changed().await.is_err() {
+                    if let Some(hit) = self.media_cache.lock().unwrap().get(clean_url) {
+                        return Ok(hit);
+                    }
+                    return Err("Media request aborted".to_string());
+                }
+            }
+        }
+
+        let mut guard = MediaInflightGuard {
+            map: &self.media_inflight,
+            key: clean_url.to_string(),
+            tx: leader_tx.unwrap(),
+            completed: false,
+        };
 
         let result = self.fetch_media_uncached(clean_url).await;
         if let Ok(ref payload) = result {
@@ -5866,10 +5925,9 @@ impl BridgeEngine {
             }
         }
 
-        let notify = self.media_inflight.lock().unwrap().remove(clean_url);
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
+        let _ = guard.tx.send(Some(result.clone()));
+        guard.completed = true;
+        drop(guard);
         result
     }
 
@@ -5885,6 +5943,16 @@ impl BridgeEngine {
                     return Err("Media cooldown active".to_string());
                 }
             }
+            if let Some(until) = rt.rate_limit_until {
+                if now < until {
+                    return Err("Rate limit cooldown active".to_string());
+                }
+            }
+            if let Some(until) = rt.fg_challenge_until {
+                if now < until {
+                    return Err("Foreground challenge cooldown active".to_string());
+                }
+            }
             if let Some(until) = rt.bg_challenge_until {
                 if now < until {
                     return Err("Challenge cooldown active".to_string());
@@ -5897,7 +5965,7 @@ impl BridgeEngine {
             tokio::time::sleep(Duration::from_millis(80)).await;
             waited_ms += 80;
         }
-        // 3-lane image concurrency gate + smooth media pacer
+        // 3-lane image concurrency gate + smooth media pacer (emojis also pace uncached network fetches while still using force-cache)
         let lower_url = clean_url.to_ascii_lowercase();
         let is_emoji = lower_url.contains("/images/emoji/") || lower_url.contains("/svg-sprite/");
         let is_avatar = lower_url.contains("/user_avatar/") || lower_url.contains("/letter_avatar");
@@ -5909,22 +5977,24 @@ impl BridgeEngine {
             &self.media_sem
         };
         let _permit = sem.acquire().await.ok();
-        if !is_emoji {
-            let pace_wait = {
-                let floor = if self.active_fg_requests.load(Ordering::Relaxed) > 0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                self.media_pacer.lock().unwrap().reserve(Instant::now(), floor)
+        let pace_wait = {
+            let floor = if self.active_fg_requests.load(Ordering::Relaxed) > 0 {
+                1.0
+            } else {
+                0.0
             };
-            if !pace_wait.is_zero() {
-                tokio::time::sleep(pace_wait).await;
-            }
+            self.media_pacer.lock().unwrap().reserve(Instant::now(), floor)
+        };
+        if !pace_wait.is_zero() {
+            tokio::time::sleep(pace_wait).await;
         }
         {
             let rt = self.inner.lock().unwrap();
-            if rt.verifying || rt.bootstrap_challenged || rt.login_window_open {
+            let now = Instant::now();
+            if rt.verifying || rt.bootstrap_challenged || rt.login_window_open
+                || rt.rate_limit_until.is_some_and(|u| now < u)
+                || rt.fg_challenge_until.is_some_and(|u| now < u)
+            {
                 return Err("Site verification required".to_string());
             }
         }
@@ -5960,8 +6030,9 @@ impl BridgeEngine {
                 const cf = r.headers.get('cf-mitigated') || '';
                 const ct = r.headers.get('content-type') || 'image/png';
                 if (!r.ok || cf === 'challenge' || ct.toLowerCase().includes('text/html')) {{
+                    const ra = r.headers.get('retry-after') || '';
                     try {{ await r.body?.cancel(); }} catch (_) {{}}
-                    return {{ status: r.status || 502, contentType: ct, dataBase64: '', challenge: cf }};
+                    return {{ status: r.status || 502, contentType: ct, dataBase64: '', challenge: cf, retryAfter: ra }};
                 }}
                 const clRaw = r.headers.get('content-length');
                 const clNum = clRaw ? Number(clRaw) : 0;
@@ -6001,12 +6072,20 @@ impl BridgeEngine {
             .to_string();
         let cf_hdr = res.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
         if status == 429 || cf_hdr == "challenge" {
-            // Isolate image throttling to `media_cooldown_until` so subresource fetches never lock out foreground API calls!
+            // Isolate image throttling to `media_cooldown_until` so subresource fetches never lock out foreground API calls,
+            // while still honoring server Retry-After hints (clamped to [4s, 60s]).
             let now = Instant::now();
             self.media_pacer.lock().unwrap().on_rate_limit(now);
-            let cooldown = if cf_hdr == "challenge" { 8 } else { 4 };
-            self.inner.lock().unwrap().media_cooldown_until =
-                Some(now + Duration::from_secs(cooldown));
+            let default_secs = if cf_hdr == "challenge" { 8u64 } else { 4u64 };
+            let retry_after_secs = res
+                .get("retryAfter")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.clamp(4, 60));
+            let cooldown = retry_after_secs.unwrap_or(default_secs).max(default_secs);
+            let until = now + Duration::from_secs(cooldown);
+            let mut rt = self.inner.lock().unwrap();
+            rt.media_cooldown_until = Some(rt.media_cooldown_until.map_or(until, |old| old.max(until)));
         } else if (200..300).contains(&status) {
             self.media_pacer.lock().unwrap().on_success(Instant::now());
         }
@@ -6083,6 +6162,14 @@ impl BridgeEngine {
         let previous = if changes_account { Some(self.begin_account_change().await?) } else { None };
         let mut result = match self.run_verify_loop(app, window, is_dark).await {
             Ok(SiteWindowResult::OriginReachedWithoutChallenge) => {
+                // Neutralize the hidden Discourse SPA before parking so Windows/macOS renderers don't
+                // stay resident at 800MB+ running background MessageBus after an unchallenged load.
+                let _ = native_call(
+                    "evaluate",
+                    json!({ "script": format!("(() => {{ if (location.origin === 'https://linux.do') {{ {NEUTRALIZE_HIDDEN_BRIDGE_DOCUMENT_JS} }} return true; }})()") }),
+                    3,
+                )
+                .await;
                 let _ = native_call("hide", json!({}), 5).await;
                 {
                     let mut rt = self.inner.lock().unwrap();
@@ -6438,7 +6525,12 @@ impl BridgeEngine {
                 evidence["proxyOrVpn"] = json!(ech_snap.proxy_or_vpn_active);
                 if stalled {
                     warned = true;
-                    if ech_snap.active && !changed_route {
+                    // Never rotate sticky IP mid-widget while the user is interacting with a loaded Turnstile
+                    // widget (or on a settled HTTP 200 page); only rotate when the challenge interstitial itself stalls.
+                    if ech_snap.active
+                        && !changed_route
+                        && matches!(reason, "interstitial" | "main_frame_blocked" | "login_challenge")
+                    {
                         let _ = lindo_ech::rotate_sticky_ip();
                     }
                     let hint = Self::site_window_stall_guidance(changed_route, challenge_stage, &ech_snap);
@@ -6615,18 +6707,34 @@ impl BridgeEngine {
                 }
                 let _ = native_call("hide", json!({}), 5).await;
             } else {
-                let connection_result = Self::verification_result_with_status(&page, &status, closed);
-                saw_challenge |= page["challenge"] == true;
+                let mut connection_result = Self::verification_result_with_status(&page, &status, closed);
+                // Safety net for Windows/macOS HTTP 200 Discourse pages that embed a site-wide Turnstile element:
+                // once a real CF challenge was already observed in this round and the main frame subsequently
+                // settled on HTTP 200 (not challenged) with Discourse `#data-preloaded`, Cloudflare has passed the origin!
+                let settled_post_challenge_forum_200 = saw_challenge
+                    && !loading
+                    && status["mainFrameChallenge"] != true
+                    && status["mainFrameStatus"].as_u64() == Some(200)
+                    && page["hasPreload"] == true
+                    && page["reason"].as_str() == Some("widget");
+                if settled_post_challenge_forum_200 {
+                    connection_result = Some(true);
+                }
+                saw_challenge |= page["challenge"] == true && !settled_post_challenge_forum_200;
                 if !saw_challenge && (connection_result == Some(true) || page["origin404"] == true) {
                     return Ok(SiteWindowResult::OriginReachedWithoutChallenge);
                 }
-                let observation = match page["reason"].as_str() {
-                    Some("interstitial") => "interstitial",
-                    Some("widget") => "widget",
-                    Some("forum_with_idle_widget") => "forum_with_idle_widget",
-                    _ if connection_result == Some(true) => "forum",
-                    _ if page.is_null() => "previous_document",
-                    _ => "awaiting_forum",
+                let observation = if settled_post_challenge_forum_200 {
+                    "forum_with_idle_widget"
+                } else {
+                    match page["reason"].as_str() {
+                        Some("interstitial") => "interstitial",
+                        Some("widget") => "widget",
+                        Some("forum_with_idle_widget") => "forum_with_idle_widget",
+                        _ if connection_result == Some(true) => "forum",
+                        _ if page.is_null() => "previous_document",
+                        _ => "awaiting_forum",
+                    }
                 };
                 report_observation(observation, &status, &Value::Null);
                 if !closed && !shown && observation == "widget" {
@@ -6640,7 +6748,9 @@ impl BridgeEngine {
                     emit_diag(app, "INFO", "AUTH", "SiteWindow", "站点已返回论坛页面",
                         Some(&format!("panelShown={shown} elapsedMs={}", opened.elapsed().as_millis())));
                 }
-                if !guest_checked && page["guest"] == true {
+                // Only probe guest-session expiry AFTER verification reached a real forum document
+                // (never block the verification loop up to 40s while a Turnstile widget is still active).
+                if !guest_checked && connection_result == Some(true) && page["guest"] == true {
                     guest_checked = true;
                     // Never expire on a Turnstile-redirect guest document before ensuring `_t` is actually seeded
                     // and propagated in WKHTTPCookieStore (fixes false logout on cold-start / build switches).
@@ -6654,7 +6764,7 @@ impl BridgeEngine {
                         return Ok(SiteWindowResult::SessionExpired(guest));
                     }
                 }
-                challenge_active = page["challenge"] == true;
+                challenge_active = page["challenge"] == true && !settled_post_challenge_forum_200;
                 if challenge_active && !loading {
                     settled_subpath_non_forum_ticks = 0;
                     next_poll_delay = Self::verify_poll_interval_for_state(false, origin_committed, false, true);
@@ -9209,13 +9319,18 @@ mod tests {
             );
         }
 
-        // Probe script checks Discourse markers without blocking on document.readyState === 'loading'.
+        // Probe script checks Discourse markers without blocking on document.readyState === 'loading',
+        // and classifies hidden/opacity-0/tiny Turnstile frames as passive so HTTP 200 forum documents never stall 300s.
         assert!(!DESKTOP_VERIFY_PAGE_PROBE_JS.contains("readyState"));
         assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("https://linux.do"));
         assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("data-preloaded"));
         assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("data-discourse-setup"));
         assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains(".cf-turnstile"));
         assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("challenges.cloudflare.com"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("isVisiblySized"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("forum_with_idle_widget"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("awaiting_forum"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("hasPreload"));
     }
 
     #[test]

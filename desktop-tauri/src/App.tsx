@@ -57,6 +57,7 @@ import {
   getCachedCategories,
   getCachedTopicDetail,
   getEchStatus,
+  getShortCachedUnreadCount,
   hasViewerParticipatedInTopic,
   invalidateNotificationShortCache,
   isLotteryTopicTags,
@@ -307,6 +308,7 @@ export const App: React.FC = () => {
   const unreadCountRef = useRef(0);
   unreadCountRef.current = unreadCount;
   const [notifRefreshNonce, setNotifRefreshNonce] = useState(0);
+  const [messagesTabTapNonce, setMessagesTabTapNonce] = useState(0);
   const [discoverManualRefreshNonce, setDiscoverManualRefreshNonce] = useState(0);
   const [discoverRefreshState, setDiscoverRefreshState] = useState({ loading: false, failed: false });
   const [messageJumpNonce, setMessageJumpNonce] = useState(0);
@@ -2549,6 +2551,15 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const signalUnreadNotificationsRefresh = useCallback((prevUnread: number, nextUnread: number) => {
+    if (nextUnread <= 0) return;
+    const cachedUnread = getShortCachedUnreadCount();
+    if (nextUnread > prevUnread || (cachedUnread !== null && cachedUnread < nextUnread)) {
+      invalidateNotificationShortCache();
+      setNotifRefreshNonce((n) => n + 1);
+    }
+  }, []);
+
   // Sync initial session profile & unread count only after initial home feed succeeds (`homeReady`),
   // preventing cold-start request stampedes if the primary feed hits a Cloudflare challenge or network error.
   useEffect(() => {
@@ -2570,18 +2581,20 @@ export const App: React.FC = () => {
         if (cancelled) return;
         lastUnreadSyncAtRef.current = Date.now();
         if (profile) {
+          const prevUnread = unreadCountRef.current;
           initialSessionSyncedAccountRef.current = profile.username;
           setHomeReadyAccount(profile.username);
           setIsAuthorized(true);
           setCurrentUser(profile);
           setUnreadCount(unread);
+          signalUnreadNotificationsRefresh(prevUnread, unread);
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [bootstrapped, inMainApp, isAuthorized, homeReady, currentUser?.username]);
+  }, [bootstrapped, inMainApp, isAuthorized, homeReady, currentUser?.username, signalUnreadNotificationsRefresh]);
 
   // Load site category catalog calmly after main feed boots (`homeReady`, single-flight + 5-min TTL inside api.ts)
   useEffect(() => {
@@ -2775,10 +2788,7 @@ export const App: React.FC = () => {
         if (me.profile) {
           const prevUnread = unreadCountRef.current;
           setUnreadCount(me.unread);
-          if (me.unread > prevUnread) {
-            invalidateNotificationShortCache();
-            setNotifRefreshNonce((n) => n + 1);
-          }
+          signalUnreadNotificationsRefresh(prevUnread, me.unread);
         }
       } catch (err) {
         const failedAt = Date.now();
@@ -2795,7 +2805,7 @@ export const App: React.FC = () => {
         unreadSyncInFlightRef.current = false;
       }
     },
-    [inMainApp]
+    [inMainApp, signalUnreadNotificationsRefresh]
   );
 
   // Disciplined lightweight foreground unread-notification sync across ALL tabs (90s steady cadence, paused when hidden)
@@ -2845,9 +2855,7 @@ export const App: React.FC = () => {
           const prevUnread = unreadCountRef.current;
           setUnreadCount(nextUnread);
           setUnreadBadgeInRust(nextUnread).catch(() => {});
-          if (nextUnread > prevUnread) {
-            setNotifRefreshNonce((n) => n + 1);
-          }
+          signalUnreadNotificationsRefresh(prevUnread, nextUnread);
         } else {
           void syncUnreadNotificationsSilently({ force: true });
         }
@@ -2856,7 +2864,7 @@ export const App: React.FC = () => {
     return () => {
       unsubNotif();
     };
-  }, [inMainApp, isAuthorized, homeReady, currentUser?.userId, syncUnreadNotificationsSilently]);
+  }, [inMainApp, isAuthorized, homeReady, currentUser?.userId, syncUnreadNotificationsSilently, signalUnreadNotificationsRefresh]);
 
   // Leave the first seconds after resume to visible reads. A simultaneous
   // interval or HOME event goes through the same freshness and retry checks.
@@ -3950,11 +3958,15 @@ export const App: React.FC = () => {
                 if (!isWideLayout && narrowShowingReader) {
                   setNarrowShowingReader(false);
                   lastHomeTabClickAtRef.current = 0;
+                  if (tab === "MESSAGES") setMessagesTabTapNonce((n) => n + 1);
                   return;
                 }
                 if (feedCollapsed) {
                   triggerPaneAnim("feed");
                   setFeedCollapsed(false);
+                }
+                if (tab === "MESSAGES") {
+                  setMessagesTabTapNonce((n) => n + 1);
                 }
                 if (tab === "HOME") {
                   const now = Date.now();
@@ -4187,9 +4199,11 @@ export const App: React.FC = () => {
                       isDark={isDark}
                       currentUser={currentUser}
                       selectedTopicId={msgSummary?.id ?? null}
+                      unreadCount={unreadCount}
                       chatUnread={chatUnread}
                       pmRefreshNonce={pmRefreshNonce}
                       notifRefreshNonce={notifRefreshNonce}
+                      tabActivateNonce={messagesTabTapNonce}
                       jumpNonce={messageJumpNonce}
                       manualRefreshNonce={messagesManualRefreshNonce}
                       onRefreshStateChange={setMessagesRefreshState}
@@ -4524,9 +4538,11 @@ export const App: React.FC = () => {
                 isDark={isDark}
                 currentUser={currentUser}
                 selectedTopicId={null}
+                unreadCount={unreadCount}
                 chatUnread={chatUnread}
                 pmRefreshNonce={pmRefreshNonce}
                 notifRefreshNonce={notifRefreshNonce}
+                tabActivateNonce={messagesTabTapNonce}
                 jumpNonce={messageJumpNonce}
                 manualRefreshNonce={messagesManualRefreshNonce}
                 onRefreshStateChange={setMessagesRefreshState}

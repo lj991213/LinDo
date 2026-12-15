@@ -57,6 +57,12 @@ internal class NotificationList(initial: LinuxDoRepository.NotificationFeedPage)
     val next = mutableStateOf(initial.nextPageUrl)
     val more = mutableStateOf(initial.hasMore)
     val tab = mutableStateOf(NotificationSheetFilterTab.ALL)
+
+    fun canResumeNotifications(globalUnreadCount: Int): Boolean {
+        if (!canResumeMessages()) return false
+        if (globalUnreadCount <= 0) return true
+        return items.value.count { !it.read } >= globalUnreadCount
+    }
 }
 
 // The first tap must navigate immediately, including when entering from another tab.

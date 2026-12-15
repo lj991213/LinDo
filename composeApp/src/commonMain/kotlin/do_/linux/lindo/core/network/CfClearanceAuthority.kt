@@ -31,9 +31,10 @@ object CfClearanceAuthority {
     var incumbent: String? = null
         private set
 
-    @Volatile
-    var challenged: String? = null
-        private set
+    private val challengedValues = LinkedHashSet<String>()
+
+    val challenged: String?
+        @Synchronized get() = challengedValues.lastOrNull()
 
     @Volatile
     var updatedAtEpochMs: Long = 0L
@@ -53,13 +54,13 @@ object CfClearanceAuthority {
     fun isChallenged(value: String?): Boolean {
         val clean = value?.trim().orEmpty()
         if (clean.isEmpty()) return false
-        return clean == challenged
+        return clean in challengedValues
     }
 
     @Synchronized
     fun hasHealthyIncumbent(): Boolean {
         val inc = incumbent?.trim().orEmpty()
-        return inc.isNotEmpty() && inc != challenged
+        return inc.isNotEmpty() && inc !in challengedValues
     }
 
     @Synchronized
@@ -126,7 +127,14 @@ object CfClearanceAuthority {
                 lastVerifyRotatedValue = null
                 lastVerifyRotatedAtEpochMs = 0L
             }
-            challenged = target
+            // Keep a small bounded active-round set (max 4 variants, cleared completely on verified
+            // rotation or reset) so dual host-only / domain cf_clearance variants don't overwrite each other.
+            challengedValues.remove(target)
+            challengedValues.add(target)
+            while (challengedValues.size > 4) {
+                val oldest = challengedValues.firstOrNull() ?: break
+                challengedValues.remove(oldest)
+            }
         }
     }
 
@@ -194,11 +202,11 @@ object CfClearanceAuthority {
         if (verified && cleaned.isNotEmpty()) {
             val rotated = unchallenged.lastOrNull { it != incumbent }
                 ?: unchallenged.lastOrNull()
-                ?: cleaned.lastOrNull { it != challenged }
+                ?: cleaned.lastOrNull { it !in challengedValues }
             if (rotated != null) {
                 if (incumbent != rotated) totalRotations += 1
                 incumbent = rotated
-                challenged = null
+                challengedValues.clear()
                 updatedAtEpochMs = nowMs
                 return rotated
             }
@@ -241,7 +249,7 @@ object CfClearanceAuthority {
     @Synchronized
     fun reset() {
         incumbent = null
-        challenged = null
+        challengedValues.clear()
         updatedAtEpochMs = 0L
         totalRotations = 0
         lastVerifyRotatedValue = null

@@ -4,10 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import {
   fetchNotificationsPage,
+  invalidateNotificationShortCache,
   parseSessionUnreadCount,
   refreshCurrentUserSession,
   resetNotificationReadState,
 } from "../lib/api";
+import { MessagesView } from "../components/SecondaryScreens";
 import {
   App,
   DESKTOP_UNREAD_BACKOFF_BASE_MS,
@@ -379,5 +381,188 @@ describe("Foreground unread notification parsing and live badge sync", () => {
         await vi.advanceTimersByTimeAsync(1_500);
       });
     }
+  });
+
+  it("invalidateNotificationShortCache prevents stale in-flight /notifications.json from poisoning cache or coalescing new fetches", async () => {
+    mockWindows("main");
+    let fetchCount = 0;
+    let resolveFirst!: (val: any) => void;
+
+    mockIPC(async (cmd, args: any) => {
+      if (cmd !== "site_request") return {};
+      const url = new URL(args.url);
+      if (url.pathname === "/notifications.json") {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return await new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            notifications: [
+              {
+                id: 950,
+                notification_type: 43,
+                read: false,
+                created_at: "2026-12-15T06:20:00Z",
+                topic_id: 700,
+                post_number: 5,
+                data: { topic_title: "开源推广 Lindo", original_username: "Zorabi" },
+              },
+            ],
+          }),
+        };
+      }
+      return { status: 200, body: "{}" };
+    });
+
+    const stalePromise = fetchNotificationsPage(null, false);
+    // New unread arrives while stale request is still in flight
+    invalidateNotificationShortCache();
+
+    // New fetch must NOT coalesce onto the stale in-flight GET
+    const freshPage = await fetchNotificationsPage(null, true);
+    expect(fetchCount).toBe(2);
+    expect(freshPage.items[0].id).toBe(950);
+    expect(freshPage.items[0].read).toBe(false);
+
+    // Resolving the older in-flight GET afterward must NOT poison shortNotifCache with 0 unread
+    resolveFirst({ status: 200, body: JSON.stringify({ notifications: [] }) });
+    await stalePromise;
+
+    const cachedAfter = await fetchNotificationsPage(null, false);
+    expect(cachedAfter.items[0].id).toBe(950);
+    expect(cachedAfter.items[0].read).toBe(false);
+  });
+
+  it("MessagesView forces fresh load when unreadCount exceeds cache, self-heals while mounted, and recovers on tab re-click", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    mockWindows("main");
+
+    let serverHasNewBoost = false;
+    let failNextNotifFetch = false;
+    let notifFetchCount = 0;
+
+    mockIPC(async (cmd, args: any) => {
+      if (cmd !== "site_request") return {};
+      const url = new URL(args.url);
+      if (url.pathname === "/notifications.json") {
+        notifFetchCount += 1;
+        if (failNextNotifFetch) {
+          failNextNotifFetch = false;
+          return { status: 500, body: "{}" };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            notifications: serverHasNewBoost
+              ? [
+                  {
+                    id: 991,
+                    notification_type: 43,
+                    read: false,
+                    created_at: "2026-12-15T06:24:00Z",
+                    topic_id: 701,
+                    post_number: 12,
+                    data: { topic_title: "开源推广 Lindo", original_username: "Zorabi" },
+                  },
+                  {
+                    id: 990,
+                    notification_type: 2,
+                    read: true,
+                    created_at: "2026-12-15T06:10:00Z",
+                    topic_id: 701,
+                    post_number: 10,
+                    data: { topic_title: "开源推广 Lindo", original_username: "old" },
+                  },
+                ]
+              : [
+                  {
+                    id: 990,
+                    notification_type: 2,
+                    read: true,
+                    created_at: "2026-12-15T06:10:00Z",
+                    topic_id: 701,
+                    post_number: 10,
+                    data: { topic_title: "开源推广 Lindo", original_username: "old" },
+                  },
+                ],
+          }),
+        };
+      }
+      return { status: 200, body: "{}" };
+    });
+
+    // Warm shortNotifCache with 0 unread (simulates recent visit to Messages before new unread arrived)
+    await fetchNotificationsPage(null, true);
+    expect(notifFetchCount).toBe(1);
+
+    // Case 1: New boost arrives on server and badge says unreadCount=1 while shortNotifCache still has 0 unread
+    serverHasNewBoost = true;
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const baseProps = {
+      isAuthorized: true,
+      currentUser: {
+        userId: 42,
+        username: "jedilus",
+        displayName: "Jedilus",
+        avatarTemplate: "/u/jedilus/{size}.png",
+        trustLevel: 3,
+      },
+      onOpenNotificationTopic: vi.fn(),
+      onUnreadCleared: vi.fn(),
+      onOpenAuth: vi.fn(),
+      onOpenChat: vi.fn(),
+    };
+
+    await act(async () => {
+      root!.render(React.createElement(MessagesView, { ...baseProps, unreadCount: 1 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notifFetchCount).toBe(2);
+    expect(host.textContent).toContain("Zorabi");
+
+    // Case 2: Mount with 0 unread, then unreadCount transitions 0 -> 1 while mounted (e.g. boot sync without nonce);
+    // first silent self-heal fails transiently, then re-clicking Messages tab (tabActivateNonce++) recovers immediately!
+    await act(async () => {
+      root!.unmount();
+    });
+    resetNotificationReadState();
+    serverHasNewBoost = false;
+    notifFetchCount = 0;
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(React.createElement(MessagesView, { ...baseProps, unreadCount: 0, tabActivateNonce: 0 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notifFetchCount).toBe(1);
+    expect(host.textContent).not.toContain("Zorabi");
+
+    // Badge updates to 1 while silent self-heal hits transient 500
+    serverHasNewBoost = true;
+    failNextNotifFetch = true;
+    await act(async () => {
+      root!.render(React.createElement(MessagesView, { ...baseProps, unreadCount: 1, tabActivateNonce: 0 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notifFetchCount).toBe(2);
+    expect(host.textContent).not.toContain("Zorabi");
+
+    // User clicks Messages tab again -> tabActivateNonce increments -> recovers without needing manual refresh icon!
+    await act(async () => {
+      root!.render(React.createElement(MessagesView, { ...baseProps, unreadCount: 1, tabActivateNonce: 1 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notifFetchCount).toBe(3);
+    expect(host.textContent).toContain("Zorabi");
   });
 });

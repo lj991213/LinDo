@@ -32,6 +32,10 @@ pub type BoxReqBody = BoxBody<Bytes, hyper::Error>;
 pub type BoxRespBody = BoxBody<Bytes, hyper::Error>;
 
 pub const H2_POOL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pooled ECH GET header failover budget: long enough that healthy 3–4.9s Discourse responses
+/// (`/latest.json`, `/t/:id.json`) are never falsely aborted/duplicated, while genuinely blackholed
+/// pooled sockets still fail over to a backup Cloudflare Anycast IP well before the 10s JS timeout.
+pub const H2_POOL_GET_FAILOVER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPSTREAM_TCP_CONNECT_TIMEOUT: Duration = Duration::from_millis(3500);
 pub const UPSTREAM_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(4000);
 pub const HEDGED_TLS_BACKUP_DELAY: Duration = Duration::from_millis(1500);
@@ -221,7 +225,12 @@ impl UpstreamPool {
         )
     }
 
-    async fn rotate_sticky_on_failure(&self) {
+    async fn rotate_sticky_on_failure(&self, path: &str) {
+        // MessageBus long-polls (`/message-bus/`) intentionally hold open for 20-30s on ping.linux.do;
+        // never let a long-poll timeout poison `linux.do`'s healthy global sticky IP.
+        if path.to_ascii_lowercase().contains("/message-bus/") {
+            return;
+        }
         if self.test_override.is_none() {
             let _ = self.doh.rotate_current_sticky_ip().await;
         }
@@ -238,26 +247,47 @@ impl UpstreamPool {
             *req.method(),
             http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
         );
+        let req_path = req.uri().path().to_string();
+        let send_timeout = upstream_send_timeout_for_path(req.method(), &req_path);
 
         if is_bodyless {
             let (parts, _incoming) = req.into_parts();
+            let lower_path = req_path.to_ascii_lowercase();
+            let skip_short_failover =
+                lower_path.contains("/message-bus/") || lower_path.contains("/search");
+            let pooled_get_timeout = if skip_short_failover {
+                send_timeout
+            } else {
+                H2_POOL_GET_FAILOVER_TIMEOUT
+            };
             if let Some(mut sender) = self.take_ready_h2_sender(host) {
                 if !sender.is_closed() {
-                    let mut pooled_req = Request::from_parts(parts.clone(), empty_req_body());
-                    normalize_for_h2(host, &mut pooled_req);
-                    let probe_res = timeout(H2_POOL_PROBE_TIMEOUT, async {
-                        sender.ready().await?;
-                        sender.send_request(pooled_req).await
-                    })
-                    .await;
-                    match probe_res {
-                        Ok(Ok(resp)) => return Ok(resp.map(|b| b.boxed())),
+                    match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
+                        Ok(Ok(())) => {
+                            let mut pooled_req =
+                                Request::from_parts(parts.clone(), empty_req_body());
+                            normalize_for_h2(host, &mut pooled_req);
+                            match timeout(pooled_get_timeout, sender.send_request(pooled_req)).await
+                            {
+                                Ok(Ok(resp)) => return Ok(resp.map(|b| b.boxed())),
+                                Ok(Err(_)) => {
+                                    self.evict_h2_sender(host);
+                                }
+                                Err(_) => {
+                                    self.evict_h2_sender(host);
+                                    self.rotate_sticky_on_failure(&req_path).await;
+                                    if skip_short_failover {
+                                        return Err("pooled h2 send timeout".to_string());
+                                    }
+                                }
+                            }
+                        }
                         Ok(Err(_)) => {
                             self.evict_h2_sender(host);
                         }
                         Err(_) => {
                             self.evict_h2_sender(host);
-                            self.rotate_sticky_on_failure().await;
+                            self.rotate_sticky_on_failure(&req_path).await;
                         }
                     }
                 } else {
@@ -268,7 +298,6 @@ impl UpstreamPool {
         }
 
         let mut boxed_req = req.map(|b| b.boxed());
-        let send_timeout = upstream_send_timeout_for_path(boxed_req.method(), boxed_req.uri().path());
         if let Some(mut sender) = self.take_ready_h2_sender(host) {
             if !sender.is_closed() {
                 match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
@@ -282,7 +311,7 @@ impl UpstreamPool {
                             }
                             Err(_) => {
                                 self.evict_h2_sender(host);
-                                self.rotate_sticky_on_failure().await;
+                                self.rotate_sticky_on_failure(&req_path).await;
                                 Err("pooled h2 send timeout".to_string())
                             }
                         };
@@ -292,7 +321,7 @@ impl UpstreamPool {
                     }
                     Err(_) => {
                         self.evict_h2_sender(host);
-                        self.rotate_sticky_on_failure().await;
+                        self.rotate_sticky_on_failure(&req_path).await;
                     }
                 }
             } else {
@@ -334,20 +363,30 @@ impl UpstreamPool {
             *req.method(),
             http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
         );
+        let send_timeout = upstream_send_timeout_for_path(req.method(), req.uri().path());
 
         if is_bodyless {
             let (parts, _incoming) = req.into_parts();
             if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, &proxy_spec) {
                 if !sender.is_closed() {
-                    let mut pooled_req = Request::from_parts(parts.clone(), empty_req_body());
-                    normalize_for_h2(host, &mut pooled_req);
-                    let probe_res = timeout(H2_POOL_PROBE_TIMEOUT, async {
-                        sender.ready().await?;
-                        sender.send_request(pooled_req).await
-                    })
-                    .await;
-                    match probe_res {
-                        Ok(Ok(resp)) => return Ok(resp.map(|b| b.boxed())),
+                    match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
+                        Ok(Ok(())) => {
+                            let mut pooled_req =
+                                Request::from_parts(parts.clone(), empty_req_body());
+                            normalize_for_h2(host, &mut pooled_req);
+                            // On system-proxy/TUN routes there is no sticky_ip rotation; never abort and
+                            // duplicate a healthy >3s GET while waiting for response headers.
+                            match timeout(send_timeout, sender.send_request(pooled_req)).await {
+                                Ok(Ok(resp)) => return Ok(resp.map(|b| b.boxed())),
+                                Ok(Err(_)) => {
+                                    self.evict_h2_sender_mode(host, true, &proxy_spec);
+                                }
+                                Err(_) => {
+                                    self.evict_h2_sender_mode(host, true, &proxy_spec);
+                                    return Err("pooled system h2 send timeout".to_string());
+                                }
+                            }
+                        }
                         _ => self.evict_h2_sender_mode(host, true, &proxy_spec),
                     }
                 } else {
@@ -365,8 +404,6 @@ impl UpstreamPool {
         }
 
         let mut boxed_req = req.map(|b| b.boxed());
-        let send_timeout =
-            upstream_send_timeout_for_path(boxed_req.method(), boxed_req.uri().path());
         if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, &proxy_spec) {
             if !sender.is_closed() {
                 match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
@@ -467,129 +504,163 @@ impl UpstreamPool {
         host: &str,
         mut req: Request<BoxReqBody>,
     ) -> Result<Response<BoxRespBody>, String> {
-        let send_timeout = upstream_send_timeout_for_path(req.method(), req.uri().path());
+        enum EstablishedSender {
+            H2(http2::SendRequest<BoxReqBody>),
+            H1(EstablishedTls),
+        }
+
+        let req_path = req.uri().path().to_string();
+        let send_timeout = upstream_send_timeout_for_path(req.method(), &req_path);
+        let clean_host = crate::ca::normalize_host(host);
         let host_lock = self.host_connect_lock(host);
-        let conn = {
+
+        // Hold `host_lock` ONLY while establishing/coalescing the H2 session (TLS + H2 handshake + pool insert).
+        // Release it strictly BEFORE `sender.send_request(req).await` so concurrent callers multiplex over H2
+        // instead of serializing behind a slow 25s/95s upstream response.
+        let established = {
             let _guard = host_lock.lock().await;
+            let mut ready_h2: Option<http2::SendRequest<BoxReqBody>> = None;
             if let Some(mut sender) = self.take_ready_h2_sender(host) {
                 if !sender.is_closed() {
                     match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
                         Ok(Ok(())) => {
-                            normalize_for_h2(host, &mut req);
-                            return match timeout(send_timeout, sender.send_request(req)).await {
-                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                                Ok(Err(e)) => {
-                                    self.evict_h2_sender(host);
-                                    Err(format!("h2 coalesced send error: {e}"))
-                                }
-                                Err(_) => {
-                                    self.evict_h2_sender(host);
-                                    self.rotate_sticky_on_failure().await;
-                                    Err("h2 coalesced send timeout".to_string())
-                                }
-                            };
+                            ready_h2 = Some(sender);
                         }
                         Ok(Err(_)) => {
                             self.evict_h2_sender(host);
                         }
                         Err(_) => {
                             self.evict_h2_sender(host);
-                            self.rotate_sticky_on_failure().await;
+                            self.rotate_sticky_on_failure(&req_path).await;
                         }
                     }
                 } else {
                     self.evict_h2_sender(host);
                 }
             }
-            self.establish_tls_ech(host).await?
+
+            if let Some(sender) = ready_h2 {
+                EstablishedSender::H2(sender)
+            } else {
+                let conn = self.establish_tls_ech(host).await?;
+                let net_gen = conn.network_gen;
+                let alpn = conn
+                    .tls
+                    .ssl()
+                    .selected_alpn_protocol()
+                    .unwrap_or(b"http/1.1")
+                    .to_vec();
+                if alpn.as_slice() == b"h2" {
+                    let io = TokioIo::new(conn.tls);
+                    let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    {
+                        h2_builder
+                            .timer(TokioTimer::new())
+                            .max_frame_size(None)
+                            .initial_stream_window_size(2_097_152)
+                            .initial_connection_window_size(10_551_296)
+                            .max_concurrent_streams(100)
+                            .keep_alive_interval(Duration::from_secs(20))
+                            .keep_alive_timeout(Duration::from_secs(5))
+                            .keep_alive_while_idle(true);
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    {
+                        h2_builder
+                            .timer(TokioTimer::new())
+                            .max_frame_size(None)
+                            .initial_stream_window_size(6_291_456)
+                            .initial_connection_window_size(15_728_640)
+                            .header_table_size(65_536)
+                            .max_header_list_size(262_144)
+                            .keep_alive_interval(Duration::from_secs(20))
+                            .keep_alive_timeout(Duration::from_secs(5))
+                            .keep_alive_while_idle(true);
+                    }
+
+                    let (mut sender, driver) = match timeout(
+                        UPSTREAM_TLS_HANDSHAKE_TIMEOUT,
+                        h2_builder.handshake::<_, BoxReqBody>(io),
+                    )
+                    .await
+                    {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => return Err(format!("h2 handshake: {e}")),
+                        Err(_) => {
+                            self.rotate_sticky_on_failure(&req_path).await;
+                            return Err("h2 handshake timeout".to_string());
+                        }
+                    };
+                    tokio::spawn(async move {
+                        let _ = driver.await;
+                    });
+                    match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(format!("h2 sender ready: {e}")),
+                        Err(_) => {
+                            self.rotate_sticky_on_failure(&req_path).await;
+                            return Err("h2 sender ready timeout".to_string());
+                        }
+                    }
+                    self.store_h2_sender(&clean_host, net_gen, sender.clone());
+                    EstablishedSender::H2(sender)
+                } else {
+                    EstablishedSender::H1(conn)
+                }
+            }
         };
 
-        let net_gen = conn.network_gen;
-        let alpn = conn
-            .tls
-            .ssl()
-            .selected_alpn_protocol()
-            .unwrap_or(b"http/1.1")
-            .to_vec();
-
-        if alpn.as_slice() == b"h2" {
-            let io = TokioIo::new(conn.tls);
-            let mut h2_builder = http2::Builder::new(TokioExecutor::new());
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            {
-                h2_builder
-                    .timer(TokioTimer::new())
-                    .max_frame_size(None)
-                    .initial_stream_window_size(2_097_152)
-                    .initial_connection_window_size(10_551_296)
-                    .max_concurrent_streams(100)
-                    .keep_alive_interval(Duration::from_secs(25))
-                    .keep_alive_timeout(Duration::from_secs(10))
-                    .keep_alive_while_idle(true);
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                h2_builder
-                    .timer(TokioTimer::new())
-                    .max_frame_size(None)
-                    .initial_stream_window_size(6_291_456)
-                    .initial_connection_window_size(15_728_640)
-                    .header_table_size(65_536)
-                    .max_header_list_size(262_144)
-                    .keep_alive_interval(Duration::from_secs(25))
-                    .keep_alive_timeout(Duration::from_secs(10))
-                    .keep_alive_while_idle(true);
-            }
-
-            let (mut sender, driver) = h2_builder
-                .handshake::<_, BoxReqBody>(io)
-                .await
-                .map_err(|e| format!("h2 handshake: {e}"))?;
-
-            let clean_host = crate::ca::normalize_host(host);
-            tokio::spawn(async move {
-                let _ = driver.await;
-            });
-
-            sender
-                .ready()
-                .await
-                .map_err(|e| format!("h2 sender ready: {e}"))?;
-            self.store_h2_sender(&clean_host, net_gen, sender.clone());
-
-            normalize_for_h2(host, &mut req);
-            match timeout(send_timeout, sender.send_request(req)).await {
-                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                Ok(Err(e)) => {
-                    self.evict_h2_sender(&clean_host);
-                    Err(format!("h2 send: {e}"))
-                }
-                Err(_) => {
-                    self.evict_h2_sender(&clean_host);
-                    self.rotate_sticky_on_failure().await;
-                    Err("h2 send timeout".to_string())
+        match established {
+            EstablishedSender::H2(mut sender) => {
+                normalize_for_h2(host, &mut req);
+                match timeout(send_timeout, sender.send_request(req)).await {
+                    Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                    Ok(Err(e)) => {
+                        self.evict_h2_sender(&clean_host);
+                        Err(format!("h2 send: {e}"))
+                    }
+                    Err(_) => {
+                        self.evict_h2_sender(&clean_host);
+                        self.rotate_sticky_on_failure(&req_path).await;
+                        Err("h2 send timeout".to_string())
+                    }
                 }
             }
-        } else {
-            let io = TokioIo::new(conn.tls);
-            let (mut sender, driver) = http1::Builder::new()
-                .handshake::<_, BoxReqBody>(io)
+            EstablishedSender::H1(conn) => {
+                let io = TokioIo::new(conn.tls);
+                let (mut sender, driver) = match timeout(
+                    UPSTREAM_TLS_HANDSHAKE_TIMEOUT,
+                    http1::Builder::new().handshake::<_, BoxReqBody>(io),
+                )
                 .await
-                .map_err(|e| format!("http1 handshake: {e}"))?;
-            tokio::spawn(async move {
-                let _ = driver.await;
-            });
-            sender
-                .ready()
-                .await
-                .map_err(|e| format!("http1 ready: {e}"))?;
-            normalize_for_h1(host, &mut req);
-            match timeout(send_timeout, sender.send_request(req)).await {
-                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                Ok(Err(e)) => Err(format!("http1 send: {e}")),
-                Err(_) => {
-                    self.rotate_sticky_on_failure().await;
-                    Err("http1 send timeout".to_string())
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Err(format!("http1 handshake: {e}")),
+                    Err(_) => {
+                        self.rotate_sticky_on_failure(&req_path).await;
+                        return Err("http1 handshake timeout".to_string());
+                    }
+                };
+                tokio::spawn(async move {
+                    let _ = driver.await;
+                });
+                match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(format!("http1 ready: {e}")),
+                    Err(_) => {
+                        self.rotate_sticky_on_failure(&req_path).await;
+                        return Err("http1 ready timeout".to_string());
+                    }
+                }
+                normalize_for_h1(host, &mut req);
+                match timeout(send_timeout, sender.send_request(req)).await {
+                    Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                    Ok(Err(e)) => Err(format!("http1 send: {e}")),
+                    Err(_) => {
+                        self.rotate_sticky_on_failure(&req_path).await;
+                        Err("http1 send timeout".to_string())
+                    }
                 }
             }
         }
@@ -602,26 +673,23 @@ impl UpstreamPool {
         proxy_spec: &SystemProxySpec,
         listen_port: u16,
     ) -> Result<Response<BoxRespBody>, String> {
+        enum EstablishedSender {
+            H2(http2::SendRequest<BoxReqBody>),
+            H1(EstablishedTls),
+        }
+
         let send_timeout = upstream_send_timeout_for_path(req.method(), req.uri().path());
+        let clean_host = crate::ca::normalize_host(host);
         let host_lock = self.host_connect_lock(host);
-        let conn = {
+
+        let established = {
             let _guard = host_lock.lock().await;
+            let mut ready_h2: Option<http2::SendRequest<BoxReqBody>> = None;
             if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, proxy_spec) {
                 if !sender.is_closed() {
                     match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
                         Ok(Ok(())) => {
-                            normalize_for_h2(host, &mut req);
-                            return match timeout(send_timeout, sender.send_request(req)).await {
-                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                                Ok(Err(e)) => {
-                                    self.evict_h2_sender_mode(host, true, proxy_spec);
-                                    Err(format!("system h2 coalesced send error: {e}"))
-                                }
-                                Err(_) => {
-                                    self.evict_h2_sender_mode(host, true, proxy_spec);
-                                    Err("system h2 coalesced send timeout".to_string())
-                                }
-                            };
+                            ready_h2 = Some(sender);
                         }
                         _ => self.evict_h2_sender_mode(host, true, proxy_spec),
                     }
@@ -629,93 +697,122 @@ impl UpstreamPool {
                     self.evict_h2_sender_mode(host, true, proxy_spec);
                 }
             }
-            self.establish_tls_system(host, proxy_spec, listen_port)
-                .await?
+
+            if let Some(sender) = ready_h2 {
+                EstablishedSender::H2(sender)
+            } else {
+                let conn = self
+                    .establish_tls_system(host, proxy_spec, listen_port)
+                    .await?;
+                let net_gen = conn.network_gen;
+                let alpn = conn
+                    .tls
+                    .ssl()
+                    .selected_alpn_protocol()
+                    .unwrap_or(b"http/1.1")
+                    .to_vec();
+                if alpn.as_slice() == b"h2" {
+                    let io = TokioIo::new(conn.tls);
+                    let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    {
+                        h2_builder
+                            .timer(TokioTimer::new())
+                            .max_frame_size(None)
+                            .initial_stream_window_size(2_097_152)
+                            .initial_connection_window_size(10_551_296)
+                            .max_concurrent_streams(100)
+                            .keep_alive_interval(Duration::from_secs(20))
+                            .keep_alive_timeout(Duration::from_secs(5))
+                            .keep_alive_while_idle(true);
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    {
+                        h2_builder
+                            .timer(TokioTimer::new())
+                            .max_frame_size(None)
+                            .initial_stream_window_size(6_291_456)
+                            .initial_connection_window_size(15_728_640)
+                            .header_table_size(65_536)
+                            .max_header_list_size(262_144)
+                            .keep_alive_interval(Duration::from_secs(20))
+                            .keep_alive_timeout(Duration::from_secs(5))
+                            .keep_alive_while_idle(true);
+                    }
+
+                    let (mut sender, driver) = match timeout(
+                        UPSTREAM_TLS_HANDSHAKE_TIMEOUT,
+                        h2_builder.handshake::<_, BoxReqBody>(io),
+                    )
+                    .await
+                    {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => return Err(format!("system h2 handshake: {e}")),
+                        Err(_) => return Err("system h2 handshake timeout".to_string()),
+                    };
+                    tokio::spawn(async move {
+                        let _ = driver.await;
+                    });
+                    match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(format!("system h2 sender ready: {e}")),
+                        Err(_) => return Err("system h2 sender ready timeout".to_string()),
+                    }
+                    self.store_h2_sender_mode(
+                        &clean_host,
+                        net_gen,
+                        true,
+                        proxy_spec,
+                        sender.clone(),
+                    );
+                    EstablishedSender::H2(sender)
+                } else {
+                    EstablishedSender::H1(conn)
+                }
+            }
         };
 
-        let net_gen = conn.network_gen;
-        let alpn = conn
-            .tls
-            .ssl()
-            .selected_alpn_protocol()
-            .unwrap_or(b"http/1.1")
-            .to_vec();
-
-        if alpn.as_slice() == b"h2" {
-            let io = TokioIo::new(conn.tls);
-            let mut h2_builder = http2::Builder::new(TokioExecutor::new());
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            {
-                h2_builder
-                    .timer(TokioTimer::new())
-                    .max_frame_size(None)
-                    .initial_stream_window_size(2_097_152)
-                    .initial_connection_window_size(10_551_296)
-                    .max_concurrent_streams(100)
-                    .keep_alive_interval(Duration::from_secs(25))
-                    .keep_alive_timeout(Duration::from_secs(10))
-                    .keep_alive_while_idle(true);
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                h2_builder
-                    .timer(TokioTimer::new())
-                    .max_frame_size(None)
-                    .initial_stream_window_size(6_291_456)
-                    .initial_connection_window_size(15_728_640)
-                    .header_table_size(65_536)
-                    .max_header_list_size(262_144)
-                    .keep_alive_interval(Duration::from_secs(25))
-                    .keep_alive_timeout(Duration::from_secs(10))
-                    .keep_alive_while_idle(true);
-            }
-
-            let (mut sender, driver) = h2_builder
-                .handshake::<_, BoxReqBody>(io)
-                .await
-                .map_err(|e| format!("system h2 handshake: {e}"))?;
-
-            let clean_host = crate::ca::normalize_host(host);
-            tokio::spawn(async move {
-                let _ = driver.await;
-            });
-
-            sender
-                .ready()
-                .await
-                .map_err(|e| format!("system h2 sender ready: {e}"))?;
-            self.store_h2_sender_mode(&clean_host, net_gen, true, proxy_spec, sender.clone());
-
-            normalize_for_h2(host, &mut req);
-            match timeout(send_timeout, sender.send_request(req)).await {
-                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                Ok(Err(e)) => {
-                    self.evict_h2_sender_mode(&clean_host, true, proxy_spec);
-                    Err(format!("system h2 send: {e}"))
-                }
-                Err(_) => {
-                    self.evict_h2_sender_mode(&clean_host, true, proxy_spec);
-                    Err("system h2 send timeout".to_string())
+        match established {
+            EstablishedSender::H2(mut sender) => {
+                normalize_for_h2(host, &mut req);
+                match timeout(send_timeout, sender.send_request(req)).await {
+                    Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                    Ok(Err(e)) => {
+                        self.evict_h2_sender_mode(&clean_host, true, proxy_spec);
+                        Err(format!("system h2 send: {e}"))
+                    }
+                    Err(_) => {
+                        self.evict_h2_sender_mode(&clean_host, true, proxy_spec);
+                        Err("system h2 send timeout".to_string())
+                    }
                 }
             }
-        } else {
-            let io = TokioIo::new(conn.tls);
-            let (mut sender, driver) = http1::Builder::new()
-                .handshake::<_, BoxReqBody>(io)
+            EstablishedSender::H1(conn) => {
+                let io = TokioIo::new(conn.tls);
+                let (mut sender, driver) = match timeout(
+                    UPSTREAM_TLS_HANDSHAKE_TIMEOUT,
+                    http1::Builder::new().handshake::<_, BoxReqBody>(io),
+                )
                 .await
-                .map_err(|e| format!("system http1 handshake: {e}"))?;
-            tokio::spawn(async move {
-                let _ = driver.await;
-            });
-            sender
-                .ready()
-                .await
-                .map_err(|e| format!("system http1 ready: {e}"))?;
-            normalize_for_h1(host, &mut req);
-            match timeout(send_timeout, sender.send_request(req)).await {
-                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                Ok(Err(e)) => Err(format!("system http1 send: {e}")),
-                Err(_) => Err("system http1 send timeout".to_string()),
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Err(format!("system http1 handshake: {e}")),
+                    Err(_) => return Err("system http1 handshake timeout".to_string()),
+                };
+                tokio::spawn(async move {
+                    let _ = driver.await;
+                });
+                match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(format!("system http1 ready: {e}")),
+                    Err(_) => return Err("system http1 ready timeout".to_string()),
+                }
+                normalize_for_h1(host, &mut req);
+                match timeout(send_timeout, sender.send_request(req)).await {
+                    Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                    Ok(Err(e)) => Err(format!("system http1 send: {e}")),
+                    Err(_) => Err("system http1 send timeout".to_string()),
+                }
             }
         }
     }

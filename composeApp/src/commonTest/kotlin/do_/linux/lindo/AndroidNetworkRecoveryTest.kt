@@ -1104,4 +1104,70 @@ class AndroidNetworkRecoveryTest {
             )
         )
     }
+
+    @Test fun multiVariantChallengedClearanceSetDoesNotOverwriteAndClearsOnRotation() {
+        CfClearanceAuthority.reset()
+        try {
+            CfClearanceAuthority.noteChallenged("stale_host_cf")
+            CfClearanceAuthority.noteChallenged("stale_domain_cf")
+            assertTrue(CfClearanceAuthority.isChallenged("stale_host_cf"))
+            assertTrue(CfClearanceAuthority.isChallenged("stale_domain_cf"))
+            assertNull(CfClearanceAuthority.selectWinner(listOf("stale_host_cf", "stale_domain_cf")))
+
+            val rotated = CfClearanceAuthority.selectWinner(
+                listOf("stale_host_cf", "stale_domain_cf", "fresh_rotated_cf"),
+                verified = true
+            )
+            assertEquals("fresh_rotated_cf", rotated)
+            assertFalse(CfClearanceAuthority.isChallenged("stale_host_cf"))
+            assertFalse(CfClearanceAuthority.isChallenged("stale_domain_cf"))
+            assertNull(CfClearanceAuthority.challenged)
+        } finally {
+            CfClearanceAuthority.reset()
+        }
+    }
+
+    @Test fun headerlessNonChallenge429ArmsShortLocalCooldownWithoutServerCountdownBanner() = runBlocking {
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        try {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            LinuxDoRepository.clearTransientRateLimit()
+            LinuxDoRepository.recordServerRateLimit(null, null)
+            assertTrue(LinuxDoRepository.isRateLimitedNow(), "headerless 429 must arm a short local cooldown")
+            assertFalse(
+                LinuxDoRepository.hasActiveServerRateLimitWait(),
+                "headerless 429 must not fabricate a long server countdown banner"
+            )
+        } finally {
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+        }
+    }
+
+    @Test fun linkPickerSearchDoesNotCascadeToFullSearchAfter429() = runBlocking {
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val requestedUrls = mutableListOf<String>()
+        try {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                requestedUrls += url
+                429 to """{"errors":["slow down"],"error_type":"rate_limit"}"""
+            }
+            val err = assertFailsWith<ApiReadException> {
+                LinuxDoRepository.searchTopicsForLinkPicker("lindo429guard")
+            }
+            assertEquals(ApiFailureKind.RateLimited, err.kind)
+            assertEquals(
+                1,
+                requestedUrls.size,
+                "429 on /search/query.json must not cascade into /search.json: $requestedUrls"
+            )
+        } finally {
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            LinuxDoRepository.clearTransientRateLimit()
+        }
+    }
 }

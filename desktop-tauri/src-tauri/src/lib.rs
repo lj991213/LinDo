@@ -1388,11 +1388,49 @@ fn parse_github_release_for_desktop_channel(
     }
 }
 
+fn apply_desktop_system_proxy(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(target_os = "macos")]
+    if !["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        // Match WebKit per destination (including macOS per-host proxy exceptions and PAC).
+        builder = builder.proxy(
+            reqwest::Proxy::custom(macos_attachment_proxy).no_proxy(reqwest::NoProxy::from_env()),
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    if !["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        // Mirror the detected Windows/Linux system HTTP/SOCKS proxy so downloads and updates
+        // never bypass Clash/v2rayN and leak `cf_clearance` over a mismatched direct exit IP.
+        let env = ech_desktop::detect_net_env();
+        if let Some(addr) = env.http_proxy {
+            if let Ok(proxy) = reqwest::Proxy::all(format!("http://{addr}")) {
+                builder = builder.proxy(proxy);
+            }
+        } else if let Some(ref up) = env.upstream_proxy {
+            let scheme = match up.scheme {
+                lindo_ech::proxy::UpstreamProxyScheme::Http => "http",
+                lindo_ech::proxy::UpstreamProxyScheme::Socks5 => "socks5h",
+            };
+            let url = format!("{scheme}://{}:{}", up.host, up.port);
+            if let Ok(proxy) = reqwest::Proxy::all(url) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+    builder
+}
+
 fn build_update_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent(concat!("Lindo-Desktop/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    apply_desktop_system_proxy(builder)
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
 }
@@ -3585,16 +3623,8 @@ fn build_attachment_http_client(user_agent: &str, use_ech_proxy: bool) -> Result
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(180));
 
-    #[cfg(target_os = "macos")]
-    if !use_ech_proxy
-        && !["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some())
-    {
-        // reqwest is built without system-proxy. Match WebKit per destination,
-        // even when the CDN and forum have different proxy exceptions.
-        builder = builder
-            .proxy(reqwest::Proxy::custom(macos_attachment_proxy).no_proxy(reqwest::NoProxy::from_env()));
+    if !use_ech_proxy {
+        builder = apply_desktop_system_proxy(builder);
     }
     if use_ech_proxy {
         let port = lindo_ech::current_gateway_port();

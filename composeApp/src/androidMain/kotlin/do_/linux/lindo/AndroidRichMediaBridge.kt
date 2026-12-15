@@ -749,6 +749,19 @@ internal object AndroidVideoPreviewCache {
 
     private fun extractAndPersist(context: Context, url: String): VideoPreviewMetadata? {
         if (isProbableNonVideoPreviewUrl(url)) return null
+        if (LinuxDoRepository.isRateLimitedNow() || LinuxDoRepository.shouldPauseForSiteVerification(url)) {
+            return null
+        }
+        // Strict single-stack isolation: never let automatic scroll-time video preview extraction
+        // send non-Chromium OkHttp/Stagefright TLS requests directly to first-party https://linux.do
+        // (which carry `_t` without `cf_clearance` and trigger CF 403/429 waves while browsing).
+        val parsedInitial = url.toHttpUrlOrNull()
+        if (UserApiKeyAuthManager.requireBrowserTransportOnly &&
+            parsedInitial != null &&
+            isFirstPartyLinuxDoOrigin(parsedInitial)
+        ) {
+            return null
+        }
         val probe = resolveSafeMediaPlaybackUrlWithProbe(url)
         if (!shouldExtractVideoPreviewFromProbe(probe)) return null
         val resolvedUrl = probe.url

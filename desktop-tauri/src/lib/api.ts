@@ -123,7 +123,7 @@ const inflightGetRequests = new Map<string, Promise<SiteHttpResponse>>();
 export function markManualRetryIntent(): void {
   forceNextRetryUntilMs = Date.now() + 2000;
   shortFeedCache.clear();
-  shortNotifCache = null;
+  invalidateNotificationShortCache();
 }
 
 /** A server deadline only changes what the user can do. Timers never send requests. */
@@ -491,7 +491,7 @@ export async function siteVerify(
   if (ok) {
     if (login) { cardReads.clear(); inflightGetRequests.clear(); recoveryEpoch++; }
     shortFeedCache.clear();
-    shortNotifCache = null;
+    invalidateNotificationShortCache();
   }
   diagLog(
     ok ? "INFO" : "WARN",
@@ -870,6 +870,10 @@ export async function clearLocalCachesInRust(): Promise<ClearLocalCachesResult> 
   followFeedCursors.clear();
   cachedSiteCustomEmojis = null;
   recentLinkTopicsCache = null;
+  directoryUserSearchCache.clear();
+  mentionUserSearchCache.clear();
+  categoryAllowedTagCache.clear();
+  linkPickerSearchCache.clear();
   const clearedBlobEntries = clearForumMediaBlobCache();
 
   try {
@@ -1771,7 +1775,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
     const cachedUnread = overlayedCache.filter((item) => !item.read).length;
     if (rawUnread > cachedUnread) {
       // 服务端回报了新增未读通知：立即使短缓存失效，既不压低新角标，也保证点进「消息」直接看到新通知
-      shortNotifCache = null;
+      invalidateNotificationShortCache();
       unread = rawUnread;
     } else if (Date.now() - shortNotifCache.ts <= SHORT_LIST_CACHE_TTL_MS) {
       unread = resolveAuthoritativeUnreadCount(overlayedCache, rawUnread, 60);
@@ -2419,6 +2423,7 @@ let lastTopicTrackVisitAtMs = 0;
 const SHORT_LIST_CACHE_TTL_MS = 12000;
 const shortFeedCache = new Map<string, { ts: number; data: { topics: TopicSummary[]; hasMore: boolean } }>();
 let shortNotifCache: { ts: number; items: NotificationItem[]; nextPageUrl: string | null } | null = null;
+let notifCacheEpoch = 0;
 
 const MAX_TRACKED_NOTIF_IDS = 1000;
 const MAX_PENDING_MARK_READ_IDS = 500;
@@ -2458,7 +2463,7 @@ function ensureNotificationOwner(username?: string | null): void {
     locallyReadNotifIds.clear();
     pendingMarkReadNotifIds.clear();
     confirmedTopicReadFloors.clear();
-    shortNotifCache = null;
+    invalidateNotificationShortCache();
   }
   notificationOwner = clean;
 }
@@ -2471,11 +2476,17 @@ export function resetNotificationReadState(): void {
   locallyReadNotifIds.clear();
   pendingMarkReadNotifIds.clear();
   confirmedTopicReadFloors.clear();
-  shortNotifCache = null;
+  invalidateNotificationShortCache();
 }
 
 export function invalidateNotificationShortCache(): void {
+  notifCacheEpoch += 1;
   shortNotifCache = null;
+  for (const key of inflightGetRequests.keys()) {
+    if (key.endsWith(":https://linux.do/notifications.json?limit=60&silent=true")) {
+      inflightGetRequests.delete(key);
+    }
+  }
 }
 
 export function resolveAuthoritativeUnreadCount(
@@ -2584,7 +2595,7 @@ export function clearTopicDetailCache(): void {
   cardReads.clear();
   topicDetailMemoryCache.clear();
   shortFeedCache.clear();
-  shortNotifCache = null;
+  invalidateNotificationShortCache();
 }
 
 export function getCachedTopicDetail(topicId: number): TopicDetailModel | null {
@@ -3879,6 +3890,7 @@ export async function fetchNotificationsPage(
     }
     requestUrl = normalized;
   }
+  const requestEpoch = notifCacheEpoch;
   const data = await getJsonOrThrow(requestUrl);
   const list: any[] = Array.isArray(data?.notifications) ? data.notifications : [];
   const rawNextUrl = normalizeNotificationsLoadMoreUrl(data?.load_more_notifications);
@@ -4025,11 +4037,13 @@ export async function fetchNotificationsPage(
   const overlayed = overlayNotificationsWithLocalState(parsed);
 
   if (isFirstPage) {
-    shortNotifCache = { ts: Date.now(), items: overlayed, nextPageUrl: resolvedNextUrl };
-    const pageUnread = overlayed.filter((x) => !x.read).length;
-    if (overlayed.length < 60 || pageUnread < overlayed.length) {
-      const resolved = resolveAuthoritativeUnreadCount(overlayed, pageUnread, 60);
-      setUnreadBadgeInRust(resolved).catch(() => {});
+    if (requestEpoch === notifCacheEpoch) {
+      shortNotifCache = { ts: Date.now(), items: overlayed, nextPageUrl: resolvedNextUrl };
+      const pageUnread = overlayed.filter((x) => !x.read).length;
+      if (overlayed.length < 60 || pageUnread < overlayed.length) {
+        const resolved = resolveAuthoritativeUnreadCount(overlayed, pageUnread, 60);
+        setUnreadBadgeInRust(resolved).catch(() => {});
+      }
     }
     if (pendingMarkReadNotifIds.size > 0) {
       void drainPendingMarkReads();
@@ -4360,27 +4374,78 @@ export function mergeSearchUserHits(
   return merged.slice(0, Math.max(1, limit));
 }
 
+const directoryUserSearchCache = new Map<string, { expiresAt: number; items: CommunitySearchUserHit[] }>();
+const directoryUserSearchInFlight = new Map<string, Promise<CommunitySearchUserHit[]>>();
+const mentionUserSearchCache = new Map<string, { expiresAt: number; items: MentionUserCandidate[] }>();
+const mentionUserSearchInFlight = new Map<string, Promise<MentionUserCandidate[]>>();
+const categoryAllowedTagCache = new Map<string, { expiresAt: number; result: TagChoiceResult }>();
+const categoryAllowedTagInFlight = new Map<string, Promise<TagChoiceResult>>();
+const linkPickerSearchCache = new Map<string, { expiresAt: number; items: CommunitySearchHit[] }>();
+const linkPickerSearchInFlight = new Map<string, Promise<CommunitySearchHit[]>>();
+
+function putBoundedCache<T>(map: Map<string, T>, key: string, value: T, maxSize = 64): void {
+  map.delete(key);
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 export async function searchDirectoryUsers(
   term: string,
-  limit = 15
+  limit = 15,
+  background = true,
+  useCache = true
 ): Promise<CommunitySearchUserHit[]> {
   const clean = term.trim().replace(/^[@＠]/, "").trim();
   if (!clean) return [];
   const safeLimit = Math.max(1, Math.min(30, limit));
-  const data = await getJsonOrThrow(
-    `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=false&limit=${safeLimit}`
-  );
-  const rawUsers: CommunitySearchUserHit[] = Array.isArray(data?.users)
-    ? data.users
-        .filter((u: any) => Boolean(u?.username))
-        .map((u: any) => ({
-          username: String(u.username),
-          name: u.name ? String(u.name) : undefined,
-          avatarTemplate: String(u.avatar_template || ""),
-          trustLevel: u.trust_level != null ? Number(u.trust_level) : undefined,
-        }))
-    : [];
-  return mergeSearchUserHits(rawUsers, [], clean, safeLimit);
+  const cacheKey = `${clean.toLowerCase()}|${safeLimit}`;
+  if (useCache) {
+    const now = Date.now();
+    const cached = directoryUserSearchCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.items;
+    }
+  }
+  const inflight = directoryUserSearchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<CommunitySearchUserHit[]> => {
+    try {
+      const data = await getJsonOrThrow(
+        `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=false&limit=${safeLimit}`,
+        background
+      );
+      const rawUsers: CommunitySearchUserHit[] = Array.isArray(data?.users)
+        ? data.users
+            .filter((u: any) => Boolean(u?.username))
+            .map((u: any) => ({
+              username: String(u.username),
+              name: u.name ? String(u.name) : undefined,
+              avatarTemplate: String(u.avatar_template || ""),
+              trustLevel: u.trust_level != null ? Number(u.trust_level) : undefined,
+            }))
+        : [];
+      const merged = mergeSearchUserHits(rawUsers, [], clean, safeLimit);
+      if (useCache) {
+        putBoundedCache(directoryUserSearchCache, cacheKey, { expiresAt: Date.now() + 30_000, items: merged });
+      }
+      return merged;
+    } catch (err) {
+      if (background && err instanceof SiteError && (err.isVerification || err.status === 429)) {
+        return [];
+      }
+      throw err;
+    } finally {
+      directoryUserSearchInFlight.delete(cacheKey);
+    }
+  })();
+
+  directoryUserSearchInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function searchCommunity(
@@ -4402,7 +4467,7 @@ export async function searchCommunity(
     `https://linux.do/search.json?q=${encodeURIComponent(fullQ)}&page=${safePage}`
   );
   const userPromise = inlineUserTerm
-    ? searchDirectoryUsers(inlineUserTerm, 6).catch(() => [] as CommunitySearchUserHit[])
+    ? searchDirectoryUsers(inlineUserTerm, 6, true, false).catch(() => [] as CommunitySearchUserHit[])
     : Promise.resolve([] as CommunitySearchUserHit[]);
   const [data, directoryUsers] = await Promise.all([searchPromise, userPromise]);
   const parsed = parseSearchRoot(data);
@@ -4468,17 +4533,50 @@ export async function fetchRecentTopicsForLinkPicker(limit = 15): Promise<Commun
 export async function searchTopicsForLinkPicker(query: string): Promise<CommunitySearchHit[]> {
   const cleanQ = query.trim();
   if (!cleanQ) return [];
-  try {
-    const quick = await getJsonOrThrow(
-      `https://linux.do/search/query.json?term=${encodeURIComponent(cleanQ)}&include_blurbs=true`
-    );
-    const parsed = parseSearchRoot(quick);
-    if (parsed.posts.length > 0) return parsed.posts.slice(0, 12);
-  } catch (err) {
-    if (err instanceof SiteError && (err.isVerification || err.status === 429)) throw err;
+  const cacheKey = cleanQ.toLowerCase();
+  const now = Date.now();
+  const cached = linkPickerSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.items;
   }
-  const full = await searchCommunity(cleanQ, 1);
-  return full.posts.slice(0, 12);
+  const inflight = linkPickerSearchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<CommunitySearchHit[]> => {
+    try {
+      try {
+        const quick = await getJsonOrThrow(
+          `https://linux.do/search/query.json?term=${encodeURIComponent(cleanQ)}&include_blurbs=true`,
+          true
+        );
+        const parsed = parseSearchRoot(quick);
+        if (parsed.posts.length > 0) {
+          const items = parsed.posts.slice(0, 12);
+          putBoundedCache(linkPickerSearchCache, cacheKey, { expiresAt: Date.now() + 30_000, items });
+          return items;
+        }
+      } catch (err) {
+        if (err instanceof SiteError && (err.isVerification || err.status === 429)) return [];
+      }
+      try {
+        const fallback = await getJsonOrThrow(
+          `https://linux.do/search.json?q=${encodeURIComponent(cleanQ)}&page=1`,
+          true
+        );
+        const items = parseSearchRoot(fallback).posts.slice(0, 12);
+        putBoundedCache(linkPickerSearchCache, cacheKey, { expiresAt: Date.now() + 30_000, items });
+        return items;
+      } catch (err) {
+        if (err instanceof SiteError && (err.isVerification || err.status === 429)) return [];
+        throw err;
+      }
+    } finally {
+      linkPickerSearchInFlight.delete(cacheKey);
+    }
+  })();
+
+  linkPickerSearchInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function searchUsersForMention(
@@ -4487,21 +4585,46 @@ export async function searchUsersForMention(
 ): Promise<MentionUserCandidate[]> {
   const clean = term.trim().replace(/^[@＠]/, "");
   const topicParam = topicId && topicId > 0 ? `&topic_id=${topicId}` : "";
+  const cacheKey = `${clean.toLowerCase()}|${topicId ?? 0}`;
+  const now = Date.now();
+  const cached = mentionUserSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.items;
+  }
+  const inflight = mentionUserSearchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
   const url = `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=true&include_mentionable_groups=true&limit=8${topicParam}`;
-  const data = await getJsonOrThrow(url);
-  const users: MentionUserCandidate[] = (data?.users ?? []).map((u: any) => ({
-    username: String(u.username || ""),
-    name: u.name ? String(u.name) : undefined,
-    avatarTemplate: String(u.avatar_template || ""),
-    isGroup: false,
-  }));
-  const groups: MentionUserCandidate[] = (data?.groups ?? []).map((g: any) => ({
-    username: String(g.name || ""),
-    name: g.full_name ? String(g.full_name) : "群组",
-    avatarTemplate: "",
-    isGroup: true,
-  }));
-  return [...users, ...groups].filter((x) => Boolean(x.username));
+  const task = (async (): Promise<MentionUserCandidate[]> => {
+    try {
+      const data = await getJsonOrThrow(url, true);
+      const users: MentionUserCandidate[] = (data?.users ?? []).map((u: any) => ({
+        username: String(u.username || ""),
+        name: u.name ? String(u.name) : undefined,
+        avatarTemplate: String(u.avatar_template || ""),
+        isGroup: false,
+      }));
+      const groups: MentionUserCandidate[] = (data?.groups ?? []).map((g: any) => ({
+        username: String(g.name || ""),
+        name: g.full_name ? String(g.full_name) : "群组",
+        avatarTemplate: "",
+        isGroup: true,
+      }));
+      const items = [...users, ...groups].filter((x) => Boolean(x.username));
+      putBoundedCache(mentionUserSearchCache, cacheKey, { expiresAt: Date.now() + 45_000, items });
+      return items;
+    } catch (err) {
+      if (err instanceof SiteError && (err.isVerification || err.status === 429)) {
+        return [];
+      }
+      throw err;
+    } finally {
+      mentionUserSearchInFlight.delete(cacheKey);
+    }
+  })();
+
+  mentionUserSearchInFlight.set(cacheKey, task);
+  return task;
 }
 
 /* ==================== 7. 创作台版块可选标签查询 (1:1 对齐 fetchCategoryAllowedTags) ==================== */
@@ -4540,45 +4663,70 @@ export async function fetchCategoryAllowedTags(
     }
   }
 
-  // CRITICAL: Do NOT pass `limit=24`! Discourse raises 400 InvalidParameters if `limit > SiteSetting.max_tag_search_results`.
-  let data: any;
-  try {
-    data = await getJsonOrThrow(url);
-  } catch (err) {
-    if (err instanceof SiteError && (err.isVerification || err.status === 429 || err.isAuthRequired)) {
-      throw err;
+  const cacheKey = `${categoryId}|${cleanQ.toLowerCase()}|${cleanSelected.map((s) => s.toLowerCase()).sort().join(",")}|${resolvedIds.join(",")}`;
+  const now = Date.now();
+  const cached = categoryAllowedTagCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.result;
+  }
+  const inflight = categoryAllowedTagInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<TagChoiceResult> => {
+    try {
+      // CRITICAL: Do NOT pass `limit=24`! Discourse raises 400 InvalidParameters if `limit > SiteSetting.max_tag_search_results`.
+      let data: any;
+      try {
+        data = await getJsonOrThrow(url, true);
+      } catch (err) {
+        if (err instanceof SiteError && (err.isVerification || err.status === 429 || err.isAuthRequired)) {
+          return {
+            options: [],
+            requiredGroup: null,
+            forbiddenMessage: null,
+            canCreateTag: siteCanCreateTag,
+          };
+        }
+        data = await getJsonOrThrow(`${url}&limit=5`, true);
+      }
+
+      const seen = new Set<string>();
+      const options: TagChoiceOption[] = [];
+      for (const r of data?.results ?? []) {
+        if (!r || typeof r !== "object") continue;
+        const name = String(
+          r.name || r.text || (typeof r.id === "string" ? r.id : "") || ""
+        ).trim();
+        if (!name || seen.has(name.toLowerCase())) continue;
+        seen.add(name.toLowerCase());
+        options.push({
+          name,
+          id: typeof r.id === "number" ? r.id : null,
+          count: Number(r.count || 0),
+          disabled: Boolean(r.disabled),
+          reason: r.title ? String(r.title) : null,
+        });
+      }
+
+      const result: TagChoiceResult = {
+        options: options.slice(0, 100),
+        requiredGroup: data?.required_tag_group?.name ? String(data.required_tag_group.name) : null,
+        forbiddenMessage: data?.forbidden_message
+          ? String(data.forbidden_message)
+          : data?.forbidden
+            ? "该版块限制使用此标签"
+            : null,
+        canCreateTag: siteCanCreateTag,
+      };
+      putBoundedCache(categoryAllowedTagCache, cacheKey, { expiresAt: Date.now() + 30_000, result });
+      return result;
+    } finally {
+      categoryAllowedTagInFlight.delete(cacheKey);
     }
-    data = await getJsonOrThrow(`${url}&limit=5`);
-  }
+  })();
 
-  const seen = new Set<string>();
-  const options: TagChoiceOption[] = [];
-  for (const r of data?.results ?? []) {
-    if (!r || typeof r !== "object") continue;
-    const name = String(
-      r.name || r.text || (typeof r.id === "string" ? r.id : "") || ""
-    ).trim();
-    if (!name || seen.has(name.toLowerCase())) continue;
-    seen.add(name.toLowerCase());
-    options.push({
-      name,
-      id: typeof r.id === "number" ? r.id : null,
-      count: Number(r.count || 0),
-      disabled: Boolean(r.disabled),
-      reason: r.title ? String(r.title) : null,
-    });
-  }
-
-  return {
-    options: options.slice(0, 100),
-    requiredGroup: data?.required_tag_group?.name ? String(data.required_tag_group.name) : null,
-    forbiddenMessage: data?.forbidden_message
-      ? String(data.forbidden_message)
-      : data?.forbidden
-        ? "该版块限制使用此标签"
-        : null,
-    canCreateTag: siteCanCreateTag,
-  };
+  categoryAllowedTagInFlight.set(cacheKey, task);
+  return task;
 }
 
 export interface BrowseTagSuggestion {
@@ -5392,7 +5540,7 @@ export async function fetchSiteCustomEmojis(forceRefresh = false): Promise<Custo
 
   const run = (async (): Promise<CustomEmojiItem[]> => {
     try {
-      const data = await getJsonOrThrow("https://linux.do/emojis.json");
+      const data = await getJsonOrThrow("https://linux.do/emojis.json", true);
       const out: CustomEmojiItem[] = [];
       const seen = new Set<string>();
 

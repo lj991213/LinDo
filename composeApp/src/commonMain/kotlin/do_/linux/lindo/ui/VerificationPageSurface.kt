@@ -221,8 +221,10 @@ internal fun VerificationPageSurface(
                 .widthIn(max = VERIFICATION_CARD_MAX_WIDTH_DP.dp)
                 .fillMaxWidth()
                 .height(cardHeight)
+                // Use 0.01f instead of 0f so Android HWUI does not cull AwContents.onDraw
+                // and stall Cloudflare Turnstile's WebGL/Canvas PoW during the first 1,200ms.
                 .then(if (expandPending == null) Modifier.testTag(VerificationModalTestTags.CARD)
-                      else Modifier.alpha(0f).clearAndSetSemantics {})
+                      else Modifier.alpha(0.01f).clearAndSetSemantics {})
                 .then(
                     if (cornerRadius > 0.dp) {
                         Modifier.shadow(

@@ -1,9 +1,11 @@
 package do_.linux.lindo
 
 import do_.linux.lindo.core.model.UserNotificationItem
+import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NotificationReadCoordinator
 import do_.linux.lindo.ui.MainTab
 import do_.linux.lindo.ui.MessageTabTaps
+import do_.linux.lindo.ui.NotificationList
 import do_.linux.lindo.ui.UNREAD_BACKOFF_BASE_MS
 import do_.linux.lindo.ui.UNREAD_BACKOFF_MAX_MS
 import do_.linux.lindo.ui.UNREAD_FOREGROUND_POLL_INTERVAL_MS
@@ -91,5 +93,35 @@ class NotificationUnreadLiveSyncTest {
         assertTrue(merged[1].read, "Locally acknowledged notification #20 must stay read")
         assertTrue(merged[2].read)
         assertTrue(merged[3].read, "Older paginated notification #10 must be preserved")
+    }
+
+    @Test
+    fun notificationListDoesNotResumeStaleZeroUnreadCacheWhenGlobalBadgeHasUnread() {
+        val list = NotificationList(
+            LinuxDoRepository.NotificationFeedPage(
+                items = listOf(notif(10, read = true)),
+                nextPageUrl = null
+            )
+        )
+        list.loaded = true
+
+        assertTrue(
+            list.canResumeNotifications(globalUnreadCount = 0),
+            "Should reuse fresh cache when global unread badge is 0"
+        )
+        assertFalse(
+            list.canResumeNotifications(globalUnreadCount = 1),
+            "Must bypass 90s resume cache when global unread badge reports 1 unread missing from loaded items"
+        )
+
+        list.items.value = listOf(notif(11, read = false), notif(10, read = true))
+        assertTrue(
+            list.canResumeNotifications(globalUnreadCount = 1),
+            "Should reuse cache once visible unread count covers globalUnreadCount"
+        )
+        assertFalse(
+            list.canResumeNotifications(globalUnreadCount = 2),
+            "Must refresh again if a second unread arrives beyond currently visible unread items"
+        )
     }
 }

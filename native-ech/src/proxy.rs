@@ -698,6 +698,7 @@ pub struct GatewayServer {
     pub ca: Arc<CaAuthority>,
     pub doh: Arc<DohResolver>,
     route_mode: Arc<RwLock<GatewayRouteMode>>,
+    route_epoch: Arc<tokio::sync::watch::Sender<u64>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -722,11 +723,14 @@ impl GatewayServer {
             .map_err(|e| format!("TcpListener::from_std: {e}"))?;
         let (tx, mut rx) = oneshot::channel::<()>();
         let route_mode = Arc::new(RwLock::new(GatewayRouteMode::EchDirect));
+        let (route_epoch_tx, _route_epoch_rx) = tokio::sync::watch::channel(0u64);
+        let route_epoch = Arc::new(route_epoch_tx);
 
         let ca_clone = Arc::clone(&ca);
         let doh_clone = Arc::clone(&doh);
         let upstream_clone = Arc::clone(&upstream);
         let mode_clone = Arc::clone(&route_mode);
+        let epoch_clone = Arc::clone(&route_epoch);
 
         rt.spawn(async move {
             loop {
@@ -743,6 +747,7 @@ impl GatewayServer {
                         let doh_req = Arc::clone(&doh_clone);
                         let up_req = Arc::clone(&upstream_clone);
                         let mode_req = Arc::clone(&mode_clone);
+                        let route_rx = epoch_clone.subscribe();
                         tokio::spawn(async move {
                             let _ = handle_proxy_client(
                                 client_stream,
@@ -750,6 +755,7 @@ impl GatewayServer {
                                 doh_req,
                                 up_req,
                                 mode_req,
+                                route_rx,
                                 listen_port,
                             )
                             .await;
@@ -764,6 +770,7 @@ impl GatewayServer {
             ca,
             doh,
             route_mode,
+            route_epoch,
             shutdown_tx: Some(tx),
         })
     }
@@ -777,7 +784,15 @@ impl GatewayServer {
     }
 
     pub fn set_route_mode(&self, mode: GatewayRouteMode) {
-        *self.route_mode.write() = mode;
+        let mut guard = self.route_mode.write();
+        if *guard != mode {
+            *guard = mode;
+            self.route_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+    }
+
+    pub fn abort_active_tunnels(&self) {
+        self.route_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     pub fn route_mode(&self) -> GatewayRouteMode {
@@ -892,6 +907,7 @@ async fn handle_proxy_client(
     doh: Arc<DohResolver>,
     upstream: Arc<UpstreamPool>,
     route_mode: Arc<RwLock<GatewayRouteMode>>,
+    mut route_rx: tokio::sync::watch::Receiver<u64>,
     listen_port: u16,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
@@ -1064,9 +1080,27 @@ async fn handle_proxy_client(
         });
 
         let io = TokioIo::new(tls);
-        let _ = auto::Builder::new(TokioExecutor::new())
-            .serve_connection(io, service)
-            .await;
+        let builder = auto::Builder::new(TokioExecutor::new());
+        let conn = builder.serve_connection(io, service);
+        tokio::pin!(conn);
+        // MITM `service_fn` re-reads `route_mode` per request (so persistent local H2 sessions on
+        // Linux `SystemTlsBridge <-> EchDirect` switch upstream routes seamlessly). Only close the
+        // local MITM connection when switching away from local TLS MITM into `SystemPassThrough*`.
+        loop {
+            tokio::select! {
+                _ = &mut conn => break,
+                changed = route_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    if !route_mode.read().uses_local_tls_mitm() {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = timeout(Duration::from_millis(500), &mut conn).await;
+                        break;
+                    }
+                }
+            }
+        }
         Ok(())
     } else {
         // Transparent tunnel pass-through: either Turnstile/third-party host or SystemPassThrough mode.
@@ -1118,7 +1152,15 @@ async fn handle_proxy_client(
         #[cfg(any(windows, test))]
         forum_tunnel::update(attempt, "established");
         challenge_tunnel::update(challenge_attempt, "established");
-        let _result = tokio::io::copy_bidirectional(&mut client_stream, &mut remote_stream).await;
+        let copy_outcome = tokio::select! {
+            res = tokio::io::copy_bidirectional(&mut client_stream, &mut remote_stream) => Some(res),
+            _ = route_rx.changed() => None,
+        };
+        let Some(_result) = copy_outcome else {
+            let _ = client_stream.shutdown().await;
+            let _ = remote_stream.shutdown().await;
+            return Ok(());
+        };
         let final_stage = match _result {
             Ok((0, _)) => "unused",
             Ok((_, 0)) => "closed_before_reply",
@@ -1235,15 +1277,54 @@ async fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream, String> 
     let resolved = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("passthrough dns failed for {host}:{port}: {e}"))?;
+    // Happy Eyeballs: prefer IPv4 candidates first and stagger concurrent attempts by 250ms
+    // so broken IPv6 routes on Windows/Linux never add 5–10s serial timeouts.
+    let mut v4_addrs: Vec<SocketAddr> = Vec::new();
+    let mut v6_addrs: Vec<SocketAddr> = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv4() {
+            if !v4_addrs.contains(&addr) {
+                v4_addrs.push(addr);
+            }
+        } else if !v6_addrs.contains(&addr) {
+            v6_addrs.push(addr);
+        }
+    }
+    let mut ordered: Vec<SocketAddr> = Vec::with_capacity(4);
+    for addr in v4_addrs.into_iter().chain(v6_addrs.into_iter()) {
+        if ordered.len() >= 4 {
+            break;
+        }
+        ordered.push(addr);
+    }
+    if ordered.is_empty() {
+        return Err(format!("passthrough dns yielded no addresses for {host}:{port}"));
+    }
+    let mut set = tokio::task::JoinSet::new();
     let mut last_err = format!("passthrough connect failed for {host}:{port}");
-    for addr in resolved.take(4) {
-        match timeout(Duration::from_millis(5000), TcpStream::connect(addr)).await {
+    for (idx, addr) in ordered.into_iter().enumerate() {
+        set.spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * idx as u64)).await;
+            }
+            match timeout(Duration::from_millis(4000), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    Ok(stream)
+                }
+                Ok(Err(e)) => Err(format!("passthrough connect {addr}: {e}")),
+                Err(_) => Err(format!("passthrough connect timeout {addr}")),
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        match res {
             Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
+                set.abort_all();
                 return Ok(stream);
             }
-            Ok(Err(e)) => last_err = format!("passthrough connect {addr}: {e}"),
-            Err(_) => last_err = format!("passthrough connect timeout {addr}"),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => {}
         }
     }
     Err(last_err)
@@ -1951,14 +2032,29 @@ async fn connect_tunnel_target(
     // or VPN-polluted routes, causing physical-interface blackholes and cross-NIC IP split).
     if addrs.is_empty() && !bypass {
         if let Ok(resolved) = tokio::net::lookup_host((host, port)).await {
+            let mut v4_fallback: Vec<SocketAddr> = Vec::new();
+            let mut v6_fallback: Vec<SocketAddr> = Vec::new();
             for a in resolved {
-                let usable = match a.ip() {
-                    IpAddr::V4(v4) => v4.is_loopback() || crate::doh::is_valid_public_ipv4(v4),
-                    IpAddr::V6(v6) => !v6.is_unspecified(),
-                };
-                if usable && !addrs.contains(&a) {
-                    addrs.push(a);
+                match a.ip() {
+                    IpAddr::V4(v4) if v4.is_loopback() || crate::doh::is_valid_public_ipv4(v4) => {
+                        if !v4_fallback.contains(&a) {
+                            v4_fallback.push(a);
+                        }
+                    }
+                    IpAddr::V6(v6) if !v6.is_unspecified() => {
+                        if !v6_fallback.contains(&a) {
+                            v6_fallback.push(a);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            // Prefer IPv4 when available so Turnstile tunnels match ECH's IPv4 egress IP
+            // instead of splitting across IPv6/IPv4 Dual-Stack Cloudflare sessions.
+            if !v4_fallback.is_empty() {
+                addrs.extend(v4_fallback);
+            } else {
+                addrs.extend(v6_fallback);
             }
         }
     }
@@ -2381,5 +2477,70 @@ mod tests {
             doh.cached_host_ips_for_test("challenges.cloudflare.com"),
             Some(vec![good_ip, bad_ip])
         );
+
+        // Single-IP host_cache entry must be evicted on failure so the next attempt re-resolves
+        // instead of pinning a degraded edge for up to 600s.
+        doh.seed_host_cache_for_test("challenges.cloudflare.com", vec![bad_ip]);
+        doh.rotate_host_cache_ip("challenges.cloudflare.com", bad_ip);
+        assert_eq!(
+            doh.cached_host_ips_for_test("challenges.cloudflare.com"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn live_route_mode_switch_terminates_active_transparent_tunnel() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (ca_pem, ca_key) = crate::ca::generate_root_ca_pem().unwrap();
+        let ca = crate::ca::CaAuthority::from_pem(&ca_pem, &ca_key).unwrap();
+        let doh = DohResolver::new().unwrap();
+        let upstream = crate::tls_upstream::UpstreamPool::new(Arc::clone(&doh)).unwrap();
+        let mut server = GatewayServer::start(ca, doh, upstream).await.unwrap();
+
+        // Mock upstream proxy that accepts CONNECT and keeps the tunnel open indefinitely.
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream_listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let mut sink = [0u8; 64];
+                loop {
+                    match sock.read(&mut sink).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+
+        server.set_route_mode(GatewayRouteMode::SystemPassThrough {
+            http_proxy: Some(upstream_addr),
+        });
+        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_port);
+        let mut cli = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        cli.write_all(b"CONNECT linux.do:443 HTTP/1.1\r\nHost: linux.do:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hdr = [0u8; 64];
+        let n = cli.read(&mut hdr).await.unwrap();
+        assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200 Connection Established"));
+
+        // Switching route mode live must tear down the active old-route tunnel immediately.
+        server.set_route_mode(GatewayRouteMode::EchDirect);
+        let mut eof_buf = [0u8; 16];
+        let eof_res = timeout(Duration::from_secs(2), cli.read(&mut eof_buf)).await;
+        assert!(
+            matches!(eof_res, Ok(Ok(0)) | Ok(Err(_))),
+            "expected live route switch to close active old-route tunnel, got: {eof_res:?}"
+        );
+
+        server.stop();
+        upstream_task.abort();
     }
 }

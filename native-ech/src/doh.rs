@@ -123,6 +123,7 @@ impl BootstrapFailure {
 pub struct DohResolver {
     tls_connector: Arc<SslConnector>,
     bootstrap_flight: tokio::sync::Mutex<Option<BootstrapFailure>>,
+    host_flights: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     ech_cache: Mutex<Option<EchBootstrap>>,
     host_cache: Mutex<HashMap<String, HostCacheEntry>>,
     last_sticky_ip: Mutex<Option<(u64, Ipv4Addr)>>,
@@ -148,12 +149,25 @@ impl DohResolver {
         Ok(Arc::new(Self {
             tls_connector: Arc::new(builder.build()),
             bootstrap_flight: tokio::sync::Mutex::new(None),
+            host_flights: Mutex::new(HashMap::new()),
             ech_cache: Mutex::new(None),
             host_cache: Mutex::new(HashMap::new()),
             last_sticky_ip: Mutex::new(None),
             avoid_sticky_ip: Mutex::new(None),
             degraded_ips: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn host_flight_lock(&self, clean_host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.host_flights.lock();
+        if guard.len() > 32 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(clean_host.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Returns cached `(ech_config_list, sticky_ip)` or resolves `cloudflare-ech.com`
@@ -470,19 +484,30 @@ impl DohResolver {
 
     /// Rotates a failed IPv4 address to the back of `host_cache` so subsequent transparent tunnel
     /// connections (e.g., `challenges.cloudflare.com`) immediately try a healthy candidate first.
+    /// If only that single failed IP was cached, evict the entry so the next retry re-resolves cleanly
+    /// instead of pinning a degraded edge for up to 600s.
     pub fn rotate_host_cache_ip(&self, host: &str, failed_ip: Ipv4Addr) {
         let clean = crate::ca::normalize_host(host);
         let mut guard = self.host_cache.lock();
-        if let Some(entry) = guard.get_mut(&clean) {
+        let evict_single = if let Some(entry) = guard.get_mut(&clean) {
             if entry.ips.len() > 1 && entry.ips.first() == Some(&failed_ip) {
                 let first = entry.ips.remove(0);
                 entry.ips.push(first);
+                false
+            } else {
+                entry.ips.len() == 1 && entry.ips.first() == Some(&failed_ip)
             }
+        } else {
+            false
+        };
+        if evict_single {
+            guard.remove(&clean);
         }
     }
 
-    /// Clean DoH `A` + `HTTPS ipv4hint` resolution with concurrent fast-TCP candidate ordering
-    /// for transparent pass-through hosts (such as `challenges.cloudflare.com`, never MITM'd).
+    /// Clean DoH `A` + `HTTPS ipv4hint` resolution with per-host single-flight coalescing and
+    /// concurrent fast-TLS/TCP candidate ordering for transparent pass-through hosts
+    /// (such as `challenges.cloudflare.com`, never MITM'd).
     pub async fn resolve_clean_a(&self, host: &str) -> Result<Vec<Ipv4Addr>, String> {
         let clean = crate::ca::normalize_host(host);
         if clean.is_empty() {
@@ -497,6 +522,25 @@ impl DohResolver {
             return Ok(vec![ip]);
         }
         let cur_gen = net_bind::network_gen();
+        {
+            let guard = self.host_cache.lock();
+            if let Some(entry) = guard.get(&clean) {
+                if entry.network_gen == cur_gen
+                    && Instant::now() < entry.expires_at
+                    && !entry.ips.is_empty()
+                {
+                    return Ok(entry.ips.clone());
+                }
+            }
+        }
+
+        // Single-flight coalescing prevents Turnstile opening 2–6 simultaneous CONNECT tunnels
+        // from stampeding duplicate DoH lookups and duplicate TLS probes for the same host.
+        let flight_lock = self.host_flight_lock(&clean);
+        let _flight_guard = flight_lock.lock().await;
+        if net_bind::network_gen() != cur_gen {
+            return Err("network changed while waiting for address resolution".into());
+        }
         {
             let guard = self.host_cache.lock();
             if let Some(entry) = guard.get(&clean) {
@@ -550,25 +594,42 @@ impl DohResolver {
             }
         }
 
-        // Supplement from alternate DoH providers if a Cloudflare zone yielded fewer than 2 IPs
-        // or all candidates fall inside a single /16 (e.g. two 104.16.x.x nodes from one domestic DoH).
-        if cf_zone && (candidates.len() < 2 || all_share_same_prefix16(&candidates)) {
+        // Supplement concurrently (capped at 2s total) ONLY when fewer than 2 candidates exist.
+        // Authoritative Cloudflare zones like `challenges.cloudflare.com` legitimately return
+        // 2 IPs in `104.16.x.x`; triggering supplemental queries on `all_share_same_prefix16`
+        // previously stalled Turnstile for 5–11s waiting on blocked foreign DoH upstreams.
+        if cf_zone && candidates.len() < 2 {
             let query = build_dns_query(&clean, QTYPE_A);
-            for upstream in DOH_UPSTREAMS.iter().skip(2) {
-                if let Ok(extra) = self
-                    .query_single_upstream(*upstream, &query, &clean, QTYPE_A)
-                    .await
-                {
-                    for ip in extra.ipv4 {
-                        if accept_ip(ip) && !candidates.contains(&ip) {
-                            candidates.push(ip);
+            let mut extra_set = JoinSet::new();
+            for &upstream in DOH_UPSTREAMS.iter().skip(2) {
+                let connector = Arc::clone(&self.tls_connector);
+                let q = query.clone();
+                extra_set.spawn(async move {
+                    query_single_upstream_with_connector(&connector, upstream, &q).await
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match timeout(remaining, extra_set.join_next()).await {
+                    Ok(Some(Ok(Ok(extra)))) => {
+                        for ip in extra.ipv4 {
+                            if accept_ip(ip) && !candidates.contains(&ip) {
+                                candidates.push(ip);
+                            }
+                        }
+                        if candidates.len() >= 2 {
+                            break;
                         }
                     }
-                    if candidates.len() >= 3 && !all_share_same_prefix16(&candidates) {
-                        break;
-                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
                 }
             }
+            extra_set.abort_all();
         }
 
         if candidates.is_empty() {
@@ -710,16 +771,6 @@ impl DohResolver {
             }
         }
         Err(last_err)
-    }
-
-    async fn query_single_upstream(
-        &self,
-        upstream: DohUpstream,
-        dns_wire: &[u8],
-        _domain: &str,
-        _qtype: u16,
-    ) -> Result<ParsedDnsResponse, String> {
-        query_single_upstream_with_connector(&self.tls_connector, upstream, dns_wire).await
     }
 }
 
@@ -948,9 +999,11 @@ pub async fn order_socket_addrs_by_verified_tls(
                 winners.push(addr);
             }
             if grace_deadline.is_none() {
-                grace_deadline = Some(Instant::now() + Duration::from_millis(250));
+                // Allow a short 400ms grace window so a second verified Cloudflare Anycast IP can
+                // also finish and stay in `host_cache` for instant failover if the primary degrades.
+                grace_deadline = Some(Instant::now() + Duration::from_millis(400));
             }
-            if winners.len() >= 3 {
+            if winners.len() >= 2 && (winners.len() >= 3 || winners.len() >= probe_limit) {
                 break;
             }
         }
@@ -1099,6 +1152,7 @@ fn same_cf_prefix16(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     ao[0] == bo[0] && ao[1] == bo[1]
 }
 
+#[cfg(test)]
 fn all_share_same_prefix16(candidates: &[Ipv4Addr]) -> bool {
     let Some(&first) = candidates.first() else {
         return false;

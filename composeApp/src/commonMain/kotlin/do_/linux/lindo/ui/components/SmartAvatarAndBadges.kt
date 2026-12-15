@@ -205,7 +205,11 @@ fun SmartAvatar(
         LaunchedEffect(failedAttempt, staticLoaded) {
             if (retryOnFailure && !staticLoaded && failedAttempt in 0..2) {
                 delay(900L * (failedAttempt + 1))
-                if (!staticLoaded) {
+                // Never fire automatic avatar retry waves while global 429 or CF verification is active.
+                if (!staticLoaded &&
+                    !LinuxDoRepository.isRateLimitedNow() &&
+                    !LinuxDoRepository.shouldPauseForSiteVerification(staticUrl)
+                ) {
                     retryAttempt = failedAttempt + 1
                 }
             }

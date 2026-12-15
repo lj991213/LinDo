@@ -3971,7 +3971,10 @@ object LinuxDoRepository {
 
     internal fun recordBackgroundReadRateLimit(retryAfter: String?, body: String?) {
         val now = System.currentTimeMillis()
-        val wait = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now) ?: return
+        // Even if a non-challenge 429 omits Retry-After / wait_seconds, arm a short 4s background
+        // backoff so queued background reads do not immediately stampede into another 429.
+        val wait = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now)
+            ?: 4_000L
         backgroundReadWaitUntilMs.updateAndGet { maxOf(it, now + wait) }
     }
 
@@ -4068,7 +4071,13 @@ object LinuxDoRepository {
     @Synchronized
     internal fun recordServerRateLimit(retryAfter: String?, body: String? = null) {
         val now = System.currentTimeMillis()
-        val waitMs = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now) ?: return
+        val waitMs = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now)
+        if (waitMs == null) {
+            // Bare non-challenge 429 without Retry-After/wait_seconds: arm a short local cooldown
+            // to stop 0ms retry storms without fabricating a long server countdown banner.
+            noteRateLimitHit(4_000L)
+            return
+        }
         if (waitMs <= 0L) return
         val deadline = now + waitMs
         serverWaitDeadline.update { maxOf(it, deadline) }
@@ -8227,7 +8236,10 @@ object LinuxDoRepository {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (apiErr: ApiReadException) {
-            if (apiErr.kind == ApiFailureKind.Verification || apiErr.kind == ApiFailureKind.Authentication) {
+            if (apiErr.kind == ApiFailureKind.Verification ||
+                apiErr.kind == ApiFailureKind.Authentication ||
+                apiErr.kind == ApiFailureKind.RateLimited
+            ) {
                 throw apiErr
             }
             quickError = apiErr
