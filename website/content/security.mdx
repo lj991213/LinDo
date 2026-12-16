@@ -23,6 +23,15 @@ LinDo 是 [LINUX DO](https://linux.do) 的第三方客户端。项目没有自�
 - 诊断日志对 Cookie 与令牌等敏感字段做脱敏处理。
 - 帖子外链显示目标域名确认，可识别部分伪装域名。应用内的站点页面可以随登录服务跳转。输入凭据前，请确认当前页面属于 LINUX DO 或你选择的登录服务。
 
+## 导出和分享诊断日志 [#diagnostics]
+
+在「我的」中，Android 打开「诊断与崩溃日志」，桌面端打开「诊断日志与导出」。选择覆盖问题发生时间的范围，再选择导出。
+
+- **仅保存到本机**时，取消勾选「导出并发给 @jedilus」。
+- **发送给作者**时，保留勾选并确认发送。应用会通过社区聊天发送日志附件。
+
+导出时会对凭据等字段做脱敏处理。公开反馈前仍请检查文件，避免贴出个人信息、登录码或完整日志。
+
 ## 校验安装包
 
 Android、macOS、Windows 和 Linux 正式包由公开的 [GitHub Actions 工作流](https://github.com/lucaslus/LinDo/blob/main/.github/workflows/release.yml) 构建。每个 [GitHub Release](https://github.com/lucaslus/LinDo/releases/latest) 附带 `SHA256SUMS.txt`。在本机计算下载文件的 SHA-256 后，可与清单中的同名条目核对。

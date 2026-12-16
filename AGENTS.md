@@ -35,7 +35,19 @@ Always report exact fresh counts (JUnit XML / vitest / cargo) from the commands 
 - Only one agent edits a given file at a time; split work by directory (`composeApp/`, `desktop-tauri/src/`, `desktop-tauri/src-tauri/`).
 - **Branch naming:** always use conventional prefixes such as `feature/...`, `fix/...`, `release/...`, `hotfix/...`, or `perf/...`; **never** name branches `codex/...` or after an AI tool.
 
-## 3. DL preview portal (SSH host `dmit-lucaslus:/var/www/dl/`)
+## 3. Git branching, PR integration & release workflow
+
+- **`main` is the single source of truth for formal releases:** `main` must always track the latest published formal release (plus merged `website/` or documentation updates). Never leave a published formal release stranded on a side branch.
+- **Branch naming:** strictly use conventional prefixes — `feature/...`, `fix/...`, `hotfix/...`, `perf/...`, `docs/...`, or `release/vX.Y.Z-beta.N` (or `release/vX.Y.Z`). **Never** name branches `codex/...` or after any AI tool.
+- **Topic & hotfix branches:** create `feature/...`, `fix/...`, `perf/...`, and `hotfix/...` branches from up-to-date `main` (or from the active `release/vX.Y.Z-beta.*` branch during an ongoing beta cycle).
+- **Pre-release / Beta flow (`vX.Y.Z-beta.N`, `vX.Y.Z-rc.N`):** iterate and tag pre-releases on `release/vX.Y.Z-beta.N` (branched from `main` or the prior beta tag in the same cycle) after passing `scripts/pre-release-check.sh`, keeping beta snapshots off `main` until stabilized.
+- **Formal release flow (`vX.Y.Z`, no `-beta` / `-rc` suffix) — merge to `main` FIRST, then tag on `main`:**
+  1. Align all lockstep version manifests to `X.Y.Z` (and Android `versionCode`) and pass `scripts/pre-release-check.sh`.
+  2. **Merge into `main` first** (`git checkout main && git pull --ff-only && git merge --no-ff <release-or-fix-branch>`) and push `main` (`git push origin main`).
+  3. **Cut the formal `vX.Y.Z` tag directly on `main`'s `HEAD`** (`git tag -a vX.Y.Z -m "..."`) and push the tag (`git push origin vX.Y.Z`). **Never** cut a formal `vX.Y.Z` tag on a side branch.
+- **External GitHub Pull Requests:** never copy-paste contributor diffs and manually close a PR. Preserve contributor authorship and GitHub `Merged` status — either merge via GitHub (pushing conflict-resolution updates to the contributor's branch when `maintainerCanModify` is enabled, or retargeting the PR base to an active `release/...` branch) or use `git merge --no-ff <pr-head-sha>` so GitHub automatically marks the PR `Merged` when it lands on `main`.
+
+## 4. DL preview portal (SSH host `dmit-lucaslus:/var/www/dl/`)
 
 - **NEVER overwrite or edit `/var/www/dl/index.html`, `sw.js` or `manifest.webmanifest`.**
 - Upload `Lindo-*` packages with `chmod 644`; verify size and SHA-256 locally before and remotely after upload.
@@ -43,7 +55,7 @@ Always report exact fresh counts (JUnit XML / vitest / cargo) from the commands 
 - Run `/usr/local/sbin/dmit-dl-scan`, then verify with `curl`: portal HTTP 200 with `index.html` hash unchanged, `catalog.json` lists the new files with exact sizes and digests, and `curl -sSI` on every new download URL returns 200 with the exact `content-length`.
 - Remove a broken package from the portal as soon as it is known bad.
 
-## 4. Hard-won architecture and UI guardrails
+## 5. Hard-won architecture and UI guardrails
 
 - **Desktop (React/Tauri):** never leave a permanent `transform` or `contain: layout|paint` on idle split-pane wrappers (`.lindo-split-pane-inner`, `ComposerModal` roots). They become the containing block for `position: fixed` descendants and squash or clip modals, popovers and the selection-quote pill. Portal fixed overlays to `document.body`.
 - Never put `.lindo-reader-glass` (a 38 px pill-button utility) on multi-row popovers or containers; give them their own card surface with `height: auto`.

@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { getRecentReleases } from "@/lib/release";
+import { mergeReleaseNotes } from "@/lib/release-notes";
 import { CHANGELOG } from "@/lib/changelog";
 import { SITE } from "@/lib/site";
 import { SiteNav } from "@/components/home/shell";
@@ -7,7 +9,8 @@ import { SiteFooter } from "@/components/home/sections";
 
 export const metadata: Metadata = { title: "更新日志" };
 
-export default function ChangelogPage() {
+export default async function ChangelogPage() {
+  const releases = mergeReleaseNotes(CHANGELOG, await getRecentReleases());
   return (
     <div className="site changelog-hero-bg">
       <SiteNav />
@@ -35,7 +38,7 @@ export default function ChangelogPage() {
         </p>
 
         <ol className="mt-10 flex flex-col gap-3.5">
-          {CHANGELOG.map((r) => (
+          {releases.map((r) => (
             <li
               key={r.date + (r.version ?? "")}
               className="matte-card grid gap-x-8 gap-y-3 rounded-[16px] p-6 sm:grid-cols-[164px_1fr]"
