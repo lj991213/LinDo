@@ -445,7 +445,21 @@ it("routes chat file attachment downloads through Save dialog without auto-open 
     expect(document.querySelector(".chat-note")).toBeNull();
     expect(onWeb).not.toHaveBeenCalled();
 
-    // 3. Challenge triggers onVerify and does NOT fall back to browser
+    // A CDN challenge after redirection must not open an unrelated forum verification.
+    downloadOutcome = {
+      ok: false,
+      status: 200,
+      errorKind: "cdn_challenge",
+      errorMessage: "附件服务器要求单独验证，请在浏览器中打开原链接下载",
+      bytes: 0,
+      opened: false,
+    };
+    await act(async () => { fileBtn.click(); });
+    expect(document.querySelector(".chat-note")?.textContent).toContain("附件服务器要求单独验证");
+    expect(onVerify).not.toHaveBeenCalled();
+    expect(onWeb).not.toHaveBeenCalled();
+
+    // A forum challenge still triggers onVerify without browser fallback.
     downloadOutcome = {
       ok: false,
       status: 403,
@@ -457,6 +471,11 @@ it("routes chat file attachment downloads through Save dialog without auto-open 
     await act(async () => { fileBtn.click(); });
     expect(onVerify).toHaveBeenCalledTimes(1);
     expect(onWeb).not.toHaveBeenCalled();
+
+    // Immediate repeated challenge on the same attachment must break the verification popup loop.
+    await act(async () => { fileBtn.click(); });
+    expect(onVerify).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".chat-note")?.textContent).toContain("站点验证刚刚通过");
   } finally {
     await act(async () => root.unmount());
   }

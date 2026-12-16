@@ -5059,25 +5059,18 @@ impl BridgeEngine {
             }
         }
 
-        // A response from Discourse's identity endpoint can offer re-login without
-        // changing the saved session. Destructive expiry still needs the forum page.
-        // Guard `needed == true` behind `browser_session_token` presence so a cold-start
-        // WKHTTPCookieStore XPC propagation race never flashes a false re-login banner
-        // before `confirm_passive_expiry` seeds `_t` and verifies!
+        // A response from Discourse's identity endpoint can clear a stale re-login hint
+        // immediately on authenticated 200, while `needed == true` is deferred to
+        // `confirm_passive_expiry` -> `observe_guest_session` so an unconfirmed single 404
+        // (or an interrupted pre-verify check) never leaves a false re-login banner stuck.
         if !in_verification && is_logged_in && method_upper == "GET" && url == "https://linux.do/session/current.json" {
             if let Some((username, _)) = self.passive_identity(session_gen, request_navigation) {
-                if let Some(needed) = Self::session_login_hint(&eval_res, &username) {
-                    if !needed {
-                        let key = self.session_recovery_key(session_gen, request_navigation);
-                        let mut rt = self.inner.lock().unwrap();
-                        if rt.writes_paused(key, Instant::now()) { rt.uncertain_session = None; }
-                        drop(rt);
-                        let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": false }));
-                    } else if Self::should_emit_relogin_hint_for_session_denial(
-                        Self::browser_session_token().await.flatten().as_deref(),
-                    ) {
-                        let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": true }));
-                    }
+                if Self::session_login_hint(&eval_res, &username) == Some(false) {
+                    let key = self.session_recovery_key(session_gen, request_navigation);
+                    let mut rt = self.inner.lock().unwrap();
+                    if rt.writes_paused(key, Instant::now()) { rt.uncertain_session = None; }
+                    drop(rt);
+                    let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": false }));
                 }
             }
         }
@@ -8377,7 +8370,22 @@ impl BridgeEngine {
     /// Collects the current read-only attachment cookies (`_t`, `cf_clearance`, `__cf_bm`, `_cfuvid` —
     /// strictly excluding ephemeral `_rt` and mutable `_forum_session` so Rust `reqwest` media downloads
     /// never replay single-use refresh tokens or desync browser session rotation) and exact WebView `User-Agent`.
-    pub async fn attachment_session_snapshot(&self) -> Result<AttachmentSessionSnapshot, String> {
+    pub async fn attachment_session_snapshot(
+        &self,
+        target: &url::Url,
+    ) -> Result<AttachmentSessionSnapshot, String> {
+        // CDN links need neither a forum navigation nor a cookie-store read. A pending
+        // forum challenge must not turn a direct file download into a verification loop.
+        if !crate::platform_bridge::is_verification_origin(target) {
+            let user_agent = self.inner.lock().unwrap().bridge_ua.clone();
+            return Ok(AttachmentSessionSnapshot {
+                cookie_header: String::new(),
+                user_agent,
+                is_logged_in: self.state.lock().unwrap().current_user.is_some(),
+                bootstrap_challenged: false,
+                origin_ready: false,
+            });
+        }
         self.ensure_ready(false).await?;
         let cookies_val = native_call("cookies", json!({}), 10).await.ok();
 
@@ -9165,6 +9173,23 @@ mod tests {
         }
     }
     use super::*;
+
+    #[tokio::test]
+    async fn cdn_attachment_does_not_bootstrap_or_inherit_the_forum_challenge() {
+        let engine = BridgeEngine::new(PersistedState {
+            raw_cookies: "_t=fixture".into(),
+            last_bridge_ua: "test-browser".into(),
+            ..Default::default()
+        });
+        engine.inner.lock().unwrap().bootstrap_challenged = true;
+        let url = url::Url::parse("https://linuxdo-uploads.s3.ldstatic.com/original/4X/report.txt").unwrap();
+        let snapshot = engine.attachment_session_snapshot(&url).await.unwrap();
+        assert_eq!(snapshot.user_agent, "test-browser");
+        assert!(snapshot.cookie_header.is_empty());
+        assert!(!snapshot.bootstrap_challenged && !snapshot.origin_ready);
+        let rt = engine.inner.lock().unwrap();
+        assert!(rt.bootstrap_challenged && !rt.initialized);
+    }
 
     #[test]
     fn attachment_lookup_matches_key_and_only_accepts_trusted_uploads() {

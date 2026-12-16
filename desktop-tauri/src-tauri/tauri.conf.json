@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lindo",
-  "version": "1.1.65-beta.3",
+  "version": "1.1.65-beta.4",
   "identifier": "do.linux.lindo",
   "build": {
     "frontendDist": "../dist",

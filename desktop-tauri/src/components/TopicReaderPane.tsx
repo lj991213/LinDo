@@ -891,15 +891,22 @@ const MemoizedPostSignature = React.memo<{
   ({ rawSignature, playAnimated, currentTopicId, onCookedClick }) => {
     const sigRef = useRef<HTMLDivElement | null>(null);
     const [inViewport, setInViewport] = useState(true);
-    const sanitized = useMemo(() => {
+    const markup = useMemo(() => {
       const normalized = normalizeUserSignatureHtml(rawSignature);
-      if (!normalized) return "";
-      return prepareCookedHtml(normalized, { currentTopicId }).trim();
+      const html = normalized && prepareCookedHtml(normalized, { currentTopicId }).trim();
+      return html ? { __html: html } : null;
     }, [rawSignature, currentTopicId]);
+
+    // Changing playback/visibility must not recreate the image or retry a dead host.
+    useEffect(() => {
+      const el = sigRef.current;
+      if (!el || !markup) return;
+      return observeCookedForumImages(el);
+    }, [markup]);
 
     useEffect(() => {
       const el = sigRef.current;
-      if (!el || !sanitized || typeof IntersectionObserver === "undefined") return;
+      if (!el || !markup || typeof IntersectionObserver === "undefined") return;
       const io = new IntersectionObserver(
         (entries) => {
           const entry = entries[0];
@@ -911,12 +918,11 @@ const MemoizedPostSignature = React.memo<{
       );
       io.observe(el);
       return () => io.disconnect();
-    }, [sanitized]);
+    }, [markup]);
 
     useEffect(() => {
       const el = sigRef.current;
-      if (!el || !sanitized) return;
-      const cleanupImgs = observeCookedForumImages(el);
+      if (!el || !markup) return;
       const syncSvgPlayback = () => {
         const docVisible = typeof document === "undefined" || !document.hidden;
         const shouldRun = playAnimated && inViewport && docVisible;
@@ -940,11 +946,10 @@ const MemoizedPostSignature = React.memo<{
       document.addEventListener("visibilitychange", syncSvgPlayback);
       return () => {
         document.removeEventListener("visibilitychange", syncSvgPlayback);
-        cleanupImgs();
       };
-    }, [sanitized, playAnimated, inViewport]);
+    }, [markup, playAnimated, inViewport]);
 
-    if (!sanitized) return null;
+    if (!markup) return null;
     const effectivePlay = playAnimated && inViewport;
     return (
       <div
@@ -953,7 +958,7 @@ const MemoizedPostSignature = React.memo<{
         data-sig-offscreen={inViewport ? undefined : "1"}
         onClick={onCookedClick}
         className={`lindo-post-signature${effectivePlay ? "" : " lindo-post-signature--static"}`}
-        dangerouslySetInnerHTML={{ __html: sanitized }}
+        dangerouslySetInnerHTML={markup}
       />
     );
   },

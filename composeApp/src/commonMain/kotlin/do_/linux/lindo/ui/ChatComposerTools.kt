@@ -296,9 +296,23 @@ private fun ChatImageAttachment(file: ChatAttachment, shape: RoundedCornerShape,
                 Icon(LinDoIcons.Paperclip, null, Modifier.size(20.dp), p.inkTertiary)
             }
             if (!failed) {
+                val context = coil3.compose.LocalPlatformContext.current
+                val previewRequest = remember(context, file.previewUrl, retryTick) {
+                    coil3.request.ImageRequest.Builder(context)
+                        .data(do_.linux.lindo.core.site.LinuxDoSiteRules.withImageRetryParam(file.previewUrl, retryTick))
+                        .apply {
+                            if (retryTick > 0) {
+                                memoryCacheKey(file.previewUrl)
+                                diskCacheKey(file.previewUrl)
+                                memoryCachePolicy(coil3.request.CachePolicy.WRITE_ONLY)
+                                diskCachePolicy(coil3.request.CachePolicy.WRITE_ONLY)
+                            }
+                        }
+                        .build()
+                }
                 key(retryTick) {
                     AsyncImage(
-                        model = file.previewUrl,
+                        model = previewRequest,
                         contentDescription = "预览图片",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.widthIn(min = 128.dp, max = 216.dp).heightIn(min = 96.dp, max = 188.dp),

@@ -2277,7 +2277,7 @@ class MainActivity : ComponentActivity() {
                     if (cookies.isNotEmpty() && verifySessionGen == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
                         CookieSentinel.syncFromAuthoritativeBrowserCookieString(
                             cookies,
-                            verified = verifying,
+                            verified = true,
                             allowAuthCookies = !verifying || UserApiKeyAuthManager.isAuthorized()
                         )
                     }
@@ -6740,7 +6740,7 @@ internal fun AndroidWebLoginModal(
         if (!hasCookieNamed(rawCookies, "_t")) return
         completed = true
         cookieManager.flush()
-        CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies)
+        CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies, verified = true)
         val sessionReadyMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
         val loginTTag = LinDoDiagnosticLogger.secretTag("t", getCookieValue(rawCookies, "_t"))
         val loginRtTag = LinDoDiagnosticLogger.secretTag("rt", getCookieValue(rawCookies, "_rt"))

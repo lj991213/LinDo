@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "lindo-desktop"
-version = "1.1.65-beta.3"
+version = "1.1.65-beta.4"
 dependencies = [
  "base64 0.22.1",
  "cc",

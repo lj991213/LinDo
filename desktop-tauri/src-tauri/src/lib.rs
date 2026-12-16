@@ -3887,9 +3887,15 @@ fn inspect_attachment_payload(
     let head_lower = head_str.to_ascii_lowercase();
     let ct_lower = content_type.to_ascii_lowercase();
     let expected_ext = extract_lowercase_path_ext(expected_filename);
+    let html_mime = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml");
+    let html_document = starts_like_html_document(body_prefix);
 
+    // Diagnostic attachments can quote entire challenge pages. Only inspect page markers
+    // in an error response or an actual HTML document, even for files named *.txt.
     if cf_mitigated.trim().eq_ignore_ascii_case("challenge")
-        || BridgeEngine::looks_like_challenge(&head_str)
+        || head_lower.trim_start().starts_with("error code: 1034")
+        || ((html_mime || html_document || !(200..300).contains(&status))
+            && BridgeEngine::looks_like_challenge(&head_str))
     {
         return Err((
             "challenge".to_string(),
@@ -3944,7 +3950,7 @@ fn inspect_attachment_payload(
         ));
     }
 
-    if ct_lower.contains("text/html") || ct_lower.contains("application/xhtml") {
+    if html_mime {
         if !is_logged_in || looks_like_auth_required_html(&head_str) {
             return Err((
                 "auth_required".to_string(),
@@ -3976,7 +3982,7 @@ fn inspect_attachment_payload(
         ));
     }
 
-    if starts_like_html_document(body_prefix) {
+    if html_document {
         if !is_logged_in || looks_like_auth_required_html(&head_str) {
             return Err((
                 "auth_required".to_string(),
@@ -4280,6 +4286,22 @@ async fn download_attachment_via_http(
         &derived_name,
         snapshot.is_logged_in,
     ) {
+        // Only an unbroken forum-origin chain can be recovered by the forum WebView.
+        // The CDN has its own access controls, including after a short URL redirects.
+        if !send_session && kind == "challenge" {
+            return Ok(SiteAttachmentDownloadResult::err(
+                status,
+                "cdn_challenge",
+                "附件服务器要求单独验证，请在浏览器中打开原链接下载",
+            ));
+        }
+        if !send_session && kind == "auth_required" {
+            return Ok(SiteAttachmentDownloadResult::err(
+                status,
+                "error",
+                "附件服务器拒绝访问，请检查附件链接或访问权限",
+            ));
+        }
         return Ok(SiteAttachmentDownloadResult::err(status, kind, msg));
     }
 
@@ -4363,7 +4385,7 @@ async fn download_and_open_site_attachment(
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_save_dialog_filename(s, "attachment"));
 
-    let snapshot = match engine.attachment_session_snapshot().await {
+    let snapshot = match engine.attachment_session_snapshot(&parsed_url).await {
         Ok(snap) => snap,
         Err(err) => {
             if err.contains("论坛连接尚未恢复") {
@@ -4381,11 +4403,9 @@ async fn download_and_open_site_attachment(
         ));
     }
 
-    let is_forum_origin = parsed_url.host_str().is_some_and(is_linux_do_host);
-
     // Stage 1: For `linux.do` origin URLs, try same-origin WebView fetch first so we leverage
     // the WebView's authentic TLS fingerprint, cookies, `cf_clearance`, and ECH gateway directly.
-    if is_forum_origin && platform_bridge::is_verification_origin(&parsed_url) && snapshot.origin_ready {
+    if platform_bridge::is_verification_origin(&parsed_url) && snapshot.origin_ready {
         if let Ok(wv_res) = engine
             .fetch_site_attachment_via_webview(parsed_url.as_str(), MAX_WEBVIEW_ATTACHMENT_BYTES)
             .await
@@ -6000,6 +6020,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_cdn_denial_does_not_start_forum_verification_or_save_a_page() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = url::Url::parse(&format!("http://{}/file.txt", server.local_addr().unwrap())).unwrap();
+        let original = validate_site_attachment_url("https://linux.do/uploads/short-url/log.txt").unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let snapshot = bridge::AttachmentSessionSnapshot {
+            cookie_header: "_t=fixture".into(),
+            user_agent: "test".into(),
+            is_logged_in: true,
+            bootstrap_challenged: false,
+            origin_ready: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (response, kind) in [
+            ("200 OK\r\nContent-Type: text/html\r\n\r\n<html><title>Just a moment...</title></html>", "cdn_challenge"),
+            ("403 Forbidden\r\ncf-mitigated: challenge\r\n\r\n", "cdn_challenge"),
+            ("401 Unauthorized\r\n\r\n", "error"),
+        ] {
+            let serve = async {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    buf.push(socket.read_u8().await.unwrap());
+                    assert!(buf.len() < 8192);
+                }
+                assert!(!String::from_utf8(buf).unwrap().contains("_t=fixture"));
+                socket.write_all(format!("HTTP/1.0 {response}").as_bytes()).await.unwrap();
+            };
+            let download = download_attachment_via_http(&client, &target, &original, &snapshot, dir.path());
+            let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve, download)
+            }).await.unwrap();
+            let result = result.unwrap();
+            assert_eq!(result.error_kind.as_deref(), Some(kind));
+            assert!(!should_resolve_short_attachment(&result));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn attachment_connection_error_resolves_zip_once_and_stages_without_cookies() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // Everything stays on loopback. Fail the first CONNECT before TLS (HTTP 0),
@@ -6235,6 +6296,25 @@ mod tests {
         assert_eq!(t1.file_name().unwrap().to_str().unwrap(), "archive (1).tar.gz");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn attachment_logs_can_quote_challenge_html_without_triggering_verification() {
+        let mut log = b"=== Diagnostics ===\n".to_vec();
+        log.resize(3560, b' ');
+        log.extend_from_slice(b"\nHTTP 403 response: <!DOCTYPE html><html><title>Just a moment...</title></html>");
+        assert!(BridgeEngine::looks_like_challenge(&String::from_utf8_lossy(&log)));
+        for mime in ["text/plain; charset=utf-8", "application/octet-stream", ""] {
+            assert_eq!(inspect_attachment_payload(200, mime, "", &log, "report.log.txt", true), Ok(()));
+        }
+        for (mime, header, body) in [
+            ("text/plain", "challenge", log.as_slice()),
+            ("text/html", "", log.as_slice()),
+            ("text/plain", "", b"\xef\xbb\xbf  <!-- edge -->\n<html><title>Just a moment...</title></html>".as_slice()),
+        ] {
+            let (kind, _) = inspect_attachment_payload(200, mime, header, body, "report.txt", true).unwrap_err();
+            assert_eq!(kind, "challenge");
+        }
     }
 
     #[test]

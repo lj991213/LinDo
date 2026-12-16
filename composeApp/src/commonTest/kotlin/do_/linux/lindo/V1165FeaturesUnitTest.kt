@@ -613,4 +613,68 @@ class V1165FeaturesUnitTest {
         assertFalse(printHtml.contains("<source", ignoreCase = true))
         assertTrue(printHtml.contains("https://cdn3.ldstatic.com/optimized/example.png"))
     }
+
+    @Test
+    fun uploadShortUrlResolutionImageRetryParamAndMutationSessionGuardsStayCrashSafe() = runTest {
+        // 1. LinuxDoSiteRules resolves upload://, preserves data:/blob:, and blocks unknown schemes
+        assertEquals(
+            "https://linux.do/uploads/short-url/abc123XYZ.png",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.resolveUrl("upload://abc123XYZ.png")
+        )
+        assertEquals(
+            "data:image/png;base64,AAAA",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.resolveUrl("data:image/png;base64,AAAA")
+        )
+        assertEquals(
+            "",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.resolveUrl("tauri://localhost/")
+        )
+        assertEquals(
+            "https://cdn3.ldstatic.com/a.png?v=1&_r=2#top",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.withImageRetryParam("https://cdn3.ldstatic.com/a.png?v=1#top", 2)
+        )
+
+        // 2. resolveUploadShortUrlSingleFlight caches lookup-urls with Discourse-Background: true and refreshes on manual retry
+        authorizeTestSession()
+        var lookupCalls = 0
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, headers ->
+            if (url == "https://linux.do/uploads/lookup-urls" && method == "POST") {
+                lookupCalls++
+                assertEquals("true", headers["Discourse-Background"])
+                assertEquals("upload://demoShort99.png", form?.get("short_urls[0]"))
+                200 to """[{"short_url":"upload://demoShort99.png","url":"https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v$lookupCalls.png"}]"""
+            } else {
+                404 to "{}"
+            }
+        }
+        assertEquals(
+            "upload://demoShort99.png",
+            LinuxDoRepository.normalizeShortUploadKey("https://linux.do/uploads/short-url/demoShort99.png")
+        )
+        assertEquals(
+            "https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v1.png",
+            LinuxDoRepository.resolveUploadShortUrlSingleFlight("upload://demoShort99.png", bypassCache = false)
+        )
+        assertEquals(
+            "https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v1.png",
+            LinuxDoRepository.resolveUploadShortUrlSingleFlight("upload://demoShort99.png", bypassCache = false)
+        )
+        assertEquals(1, lookupCalls)
+        assertEquals(
+            "https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v2.png",
+            LinuxDoRepository.resolveUploadShortUrlSingleFlight("upload://demoShort99.png", bypassCache = true)
+        )
+        assertEquals(2, lookupCalls)
+
+        // 3. Boolean/nullable repository mutators catch ApiMutationException cleanly instead of crashing Main thread
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+            throw do_.linux.lindo.core.network.ApiMutationException("浏览器登录状态已丢失，本次操作未发送。请重新登录后重试")
+        }
+        assertFalse(LinuxDoRepository.setTopicBookmark(topicId = 1001, bookmarked = true))
+        assertTrue(LinuxDoRepository.lastMutationErrorOr("").contains("浏览器登录状态已丢失"))
+        assertFalse(LinuxDoRepository.voteInPoll(postId = 77, pollName = "poll", options = listOf("a")))
+        assertNull(LinuxDoRepository.removePollVote(postId = 77, pollName = "poll"))
+        LinuxDoRepository.recordForumTemplateUse(12)
+    }
 }

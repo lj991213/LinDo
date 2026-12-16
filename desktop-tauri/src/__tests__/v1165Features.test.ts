@@ -609,6 +609,40 @@ describe("LD-023: Official Reader Mode Fusion (TopicMap, Linear Bidirectional Re
     expect(guideEl.textContent).toContain("鼠标中键");
   });
 
+  it("hides only failed signature images and keeps the body retry and mixed signature content", () => {
+    const props = baseReaderProps({
+      showPostSignatures: true,
+      detail: makeDetail([
+        makePost(1, {
+          cookedHtml: '<img src="https://cards.example.com/body.png">',
+          userSignature: "https://cards.example.com/dead.png",
+        }),
+        makePost(2, {
+          userSignature: '<a href="https://linux.do/">文字</a><img width="16" src="https://cards.example.com/tiny.png"><img src="https://cards.example.com/live.svg">',
+        }),
+      ]),
+    });
+    const el = mount(React.createElement(TopicReaderPane, props));
+    const [single, mixed] = el.querySelectorAll<HTMLElement>("[data-post-signature]");
+    const failed = single.querySelector("img")!;
+    const [small, live] = mixed.querySelectorAll("img");
+    act(() => {
+      failed.dispatchEvent(new Event("error"));
+      small.dispatchEvent(new Event("error"));
+      el.querySelector(".lindo-cooked img")!.dispatchEvent(new Event("error"));
+    });
+    expect(single.hidden).toBe(true);
+    expect(mixed.hidden).toBe(false);
+    expect(mixed.textContent).toBe("文字");
+    expect(small.dataset.lindoIconError).toBe("1");
+    expect(live.dataset.lindoIconError).toBeUndefined();
+    expect(el.querySelector("[data-post-signature] .lindo-retry-image")).toBeNull();
+    expect(el.querySelector(".lindo-cooked .lindo-retry-image")).toBeTruthy();
+    act(() => root!.render(React.createElement(TopicReaderPane, { ...props, playAnimatedSignatures: false })));
+    expect(single.querySelector("img")).toBe(failed);
+    expect(single.hidden).toBe(true);
+  });
+
   it("does not open an unrelated topic image in lightbox when clicking an unlinked post signature image", async () => {
     const onOpenImageLightbox = vi.fn();
     const onNavigateTopicLink = vi.fn();

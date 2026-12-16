@@ -7082,6 +7082,7 @@ internal fun LinDoApp(
                                     }
                                     finishVerifyWaiters(VerificationDialogResult.Passed)
                                     if (completingLogin && UserApiKeyAuthManager.isAuthorized()) {
+                                        LinuxDoRepository.armPostVerifyBackgroundQuietWindow()
                                         windowOtp?.let(LinuxDoRepository::completeQrLogin)
                                         windowOtp = null
                                         if (wasAlreadyAuth || (activeTopicSummary == null && !isGuestMode)) {
@@ -15269,6 +15270,12 @@ internal fun CommunityPostFloor(
                         onOpenWebUrl("https://linux.do/challenge#lindo-verify")
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                myReactionId = prevReaction
+                localReactions = prevReactionsSnapshot
+                floorActionError = err.message ?: LinDoReaderCopy.LIKE_OR_REACTION_FAILED.text
             } finally {
                 isTogglingReaction = false
             }
@@ -15330,6 +15337,10 @@ internal fun CommunityPostFloor(
                         floorKeyboardController?.hide()
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                floorActionError = err.message ?: LinDoNetworkCopy.BOOST_SEND_FAILED.text
             } finally {
                 isSubmittingBoost = false
             }
@@ -15372,6 +15383,10 @@ internal fun CommunityPostFloor(
                         onOpenWebUrl("https://linux.do/challenge#lindo-verify")
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                floorActionError = err.message ?: LinDoReaderCopy.BOOST_DELETE_FAILED_SHORT.text
             } finally {
                 isDeletingBoostId = null
             }

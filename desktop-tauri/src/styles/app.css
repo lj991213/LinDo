@@ -1297,7 +1297,9 @@ html:not(.dark) .lindo-cooked img.lindo-img-loading {
   background: var(--card-surface);
   cursor: pointer;
 }
-.lindo-cooked img[data-lindo-icon-error="1"] {
+.lindo-cooked img[data-lindo-icon-error="1"],
+.lindo-post-signature img[data-lindo-icon-error="1"],
+.lindo-post-signature[hidden] {
   display: none !important;
 }
 

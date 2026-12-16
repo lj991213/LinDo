@@ -1,6 +1,6 @@
 [package]
 name = "lindo-desktop"
-version = "1.1.65-beta.3"
+version = "1.1.65-beta.4"
 description = "Lindo — Native-Grade High-Performance Linux.do Desktop Client"
 authors = ["Lindo Community"]
 license = "GPL-3.0-only"

@@ -42,6 +42,7 @@ import {
   TRANSPARENT_1PX_GIF,
   useForumImageSrc,
   discardFailedBlob,
+  reloadDirectImageCache,
 } from "../lib/forumMedia";
 import { observeCookedRichContent } from "../lib/richDecorators";
 import {
@@ -13130,7 +13131,7 @@ export const ImageLightboxModal: React.FC<{
         onClick={onClose}
       >
         {failedImage === currentSrc && <button className="lindo-retry-image" type="button"
-          onClick={e => { e.stopPropagation(); discardFailedBlob(currentSrc, displaySrc); setFailedImage(""); setAttempt(v => v + 1); }}>重试图片</button>}
+          onClick={e => { e.stopPropagation(); discardFailedBlob(currentSrc, displaySrc); reloadDirectImageCache(displaySrc || currentSrc); setFailedImage(""); setAttempt(v => v + 1); }}>重试图片</button>}
         <img
           key={currentSrc + ":" + attempt}
           hidden={failedImage === currentSrc}

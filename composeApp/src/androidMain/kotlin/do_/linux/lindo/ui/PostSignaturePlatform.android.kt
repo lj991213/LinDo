@@ -21,7 +21,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import coil3.Image
+import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import coil3.decode.DecodeResult
+import coil3.decode.Decoder
+import coil3.fetch.SourceFetchResult
+import coil3.request.Options
+import coil3.svg.SvgDecoder
+import kotlin.io.encoding.Base64
 import coil3.gif.repeatCount
 import coil3.request.ImageRequest
 import java.io.ByteArrayInputStream
@@ -35,12 +43,12 @@ internal fun isSignatureDocument(url: String?, mainFrame: Boolean): Boolean =
 internal fun signatureLoadFailed(url: String?, mainFrame: Boolean): Boolean =
     mainFrame || (url != null && isLikelySvgSignatureUrl(url) && isAllowedSignatureWebViewRequestUrl(url, false))
 
-private val svgRoot = Regex("""^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*+<svg(?:\s|>)""", RegexOption.DOT_MATCHES_ALL)
+private val svgRoot = Regex("""^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*+(?:<!DOCTYPE\s+svg[^>]*>\s*)?<svg(?:\s|>)""", RegexOption.DOT_MATCHES_ALL)
 
 // The placeholder uses Coil. Let Chromium animate the original SVG bytes when available,
 // without another request or reusing Coil's decoded first frame.
 internal fun cachedSignatureSvg(file: java.io.File): ByteArray? {
-    if (file.length() !in 1L..2_097_152L) return null
+    if (file.length() !in 1L..MAX_SIGNATURE_BYTES) return null
     val bytes = file.readBytes()
     val header = bytes.decodeToString(endIndex = minOf(1024, bytes.size))
     return bytes.takeIf { svgRoot.containsMatchIn(header.removePrefix("\uFEFF")) }
@@ -69,10 +77,48 @@ private fun applySignatureWebViewColorScheme(webView: WebView, isDark: Boolean) 
     }
 }
 
+private const val MAX_SIGNATURE_BYTES = 2_097_152L
+
+internal fun animatedSignatureDataUrl(source: okio.BufferedSource): String? {
+    val peek = source.peek()
+    if (peek.request(MAX_SIGNATURE_BYTES + 1)) return null
+    val bytes = peek.readByteArray()
+    val xml = bytes.decodeToString()
+    if (!svgRoot.containsMatchIn(xml.removePrefix("\uFEFF")) || !hasSignatureAnimation(xml)) return null
+    return "data:image/svg+xml;base64," + Base64.encode(bytes)
+}
+
+private class AnimatedSignatureImage(
+    private val placeholder: Image,
+    override val svgDataUrl: String
+) : Image by placeholder, SignatureSvgSource {
+    override val size: Long get() = placeholder.size + svgDataUrl.length * 2L
+}
+
+// Only inspect responses Coil itself recognises as SVG. This works on a cold
+// cache, on extensionless image endpoints and with the protected forum bridge.
+private object SignatureDecoderFactory : Decoder.Factory {
+    private val svg = SvgDecoder.Factory()
+
+    override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
+        val decoder = svg.create(result, options, imageLoader) ?: return null
+        return Decoder {
+            val dataUrl = animatedSignatureDataUrl(result.source.source())
+            val decoded = decoder.decode() ?: return@Decoder null
+            if (dataUrl == null) decoded
+            else DecodeResult(AnimatedSignatureImage(decoded.image, dataUrl), decoded.isSampled)
+        }
+    }
+}
+
 internal actual fun ImageRequest.Builder.configureSignatureAnimation(
     allowAnimated: Boolean
 ): ImageRequest.Builder = apply {
     repeatCount(if (allowAnimated) -1 else 0)
+    if (allowAnimated) {
+        memoryCacheKeyExtra("lindo-signature", "animated")
+        decoderFactory(SignatureDecoderFactory)
+    }
 }
 
 @Composable
@@ -81,11 +127,12 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
     isDark: Boolean,
     primaryLinkUrl: String?,
     onOpenLink: (String) -> Unit,
+    onAnimationFailed: () -> Unit,
     fallbackContent: @Composable () -> Unit,
     modifier: Modifier
 ) {
     key(htmlDocument) {
-        AnimatedSignatureDocument(htmlDocument, isDark, primaryLinkUrl, onOpenLink, fallbackContent, modifier)
+        AnimatedSignatureDocument(htmlDocument, isDark, primaryLinkUrl, onOpenLink, onAnimationFailed, fallbackContent, modifier)
     }
 }
 
@@ -96,6 +143,7 @@ private fun AnimatedSignatureDocument(
     isDark: Boolean,
     primaryLinkUrl: String?,
     onOpenLink: (String) -> Unit,
+    onAnimationFailed: () -> Unit,
     fallbackContent: @Composable () -> Unit,
     modifier: Modifier
 ) {
@@ -105,7 +153,7 @@ private fun AnimatedSignatureDocument(
     val latestLink by rememberUpdatedState(primaryLinkUrl)
 
     if (webViewFailed) {
-        fallbackContent()
+        LaunchedEffect(Unit) { onAnimationFailed() }
         return
     }
 

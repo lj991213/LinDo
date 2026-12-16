@@ -14,6 +14,7 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
     isDark: Boolean,
     primaryLinkUrl: String?,
     onOpenLink: (String) -> Unit,
+    onAnimationFailed: () -> Unit,
     fallbackContent: @Composable () -> Unit,
     modifier: Modifier
 ) {

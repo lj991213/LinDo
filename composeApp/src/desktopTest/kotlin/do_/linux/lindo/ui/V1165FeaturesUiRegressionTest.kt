@@ -8,10 +8,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.test.*
+import coil3.ImageLoader
+import coil3.compose.AsyncImagePainter
+import coil3.compose.AsyncImagePreviewHandler
+import coil3.compose.LocalAsyncImagePreviewHandler
+import coil3.request.ErrorResult
+import coil3.request.ImageRequest
 import do_.linux.lindo.core.connect.ScreenTrackEngine
 import do_.linux.lindo.core.connect.UserPresenceService
 import do_.linux.lindo.core.copy.LinDoReaderCopy
+import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.export.PlatformTopicExporter
 import do_.linux.lindo.core.model.PostItemModel
 import do_.linux.lindo.core.model.TopicDetailModel
@@ -90,6 +98,39 @@ class V1165FeaturesUiRegressionTest {
             MaterialTheme(colorScheme = buildMaterialSchemeFromPalette(palette), content = content)
         }
     }
+
+    @OptIn(coil3.annotation.ExperimentalCoilApi::class)
+    @Test
+    fun failedSignatureCollapsesUnlessTextRemainsAndLogsOnlyHostAndReason() =
+        runDesktopComposeUiTest(width = 430, height = 320) {
+            val failures = object : AsyncImagePreviewHandler {
+                override suspend fun handle(imageLoader: ImageLoader, request: ImageRequest): AsyncImagePainter.State {
+                    if (request.data.toString().endsWith("/good.png")) return fixturePortraits.handle(imageLoader, request)
+                    val error = java.net.SocketTimeoutException(request.data.toString())
+                    return AsyncImagePainter.State.Error(null, ErrorResult(null, request, error))
+                }
+            }
+            val image = """<img src="https://sig.example.org/private.png?key=secret">"""
+            var sig by mutableStateOf(image)
+            setContent {
+                TestTheme {
+                    CompositionLocalProvider(LocalInspectionMode provides true, LocalAsyncImagePreviewHandler provides failures) {
+                        val post = PostItemModel(11, 1, 1, "test", cookedHtml = "<p>正文</p>", userSignature = sig)
+                        PostSignatureSection(post, false, {})
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithTag("post_signature_1").assertDoesNotExist()
+            assertTrue(LinDoDiagnosticLogger.snapshotEntries().any {
+                it.tag == "SignatureImage" && it.summary == "签名图片加载失败 · host=sig.example.org reason=timeout" && it.detail == null
+            })
+            runOnIdle { sig = "我的签名$image" }
+            onNodeWithText("我的签名").assertExists()
+            onNodeWithContentDescription("个人签名").assertDoesNotExist()
+            runOnIdle { sig = """<img src="https://sig.example.org/good.png">""" }
+            onNodeWithContentDescription("个人签名").assertExists()
+        }
 
     @Test
     fun topicMapCardRendersBelowFirstPostAndRoutesExpandedLinkClicks() =
