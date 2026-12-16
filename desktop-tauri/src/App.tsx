@@ -159,6 +159,8 @@ const DEFAULT_PREFS: UserPreferences = {
   showExactPostTime: false,
   compactAdjacentReplyQuote: true,
   floatingRefreshButton: false,
+  showSidebarToggleButton: false,
+  showTopHeaderToggleButton: false,
   floatingRefreshEdge: FLOATING_REFRESH_DEFAULT_EDGE,
   floatingRefreshYRatio: FLOATING_REFRESH_DEFAULT_Y_RATIO,
   echRoutingMode: "smart_auto",
@@ -476,6 +478,14 @@ export const App: React.FC = () => {
     activityFilter: "pending";
     nonce: number;
   } | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((v) => !v);
+  }, []);
+  const [homeTopHeaderCollapsed, setHomeTopHeaderCollapsed] = useState(false);
+  const toggleHomeTopHeader = useCallback(() => {
+    setHomeTopHeaderCollapsed((v) => !v);
+  }, []);
   const [feedCollapsed, setFeedCollapsed] = useState(false);
   const feedCollapsedRef = useRef(feedCollapsed);
   feedCollapsedRef.current = feedCollapsed;
@@ -1976,7 +1986,7 @@ export const App: React.FC = () => {
 
   const getPinnedDrawerAnchorRect = useCallback(() => {
     if (typeof window === "undefined") return null;
-    const railW = platform === "macos" ? 76 : 72;
+    const railW = sidebarCollapsed ? 0 : platform === "macos" ? 76 : 72;
     const vw = window.innerWidth || 1080;
     const el = leftPaneRef.current;
     if (el && isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") && !feedCollapsed) {
@@ -1994,7 +2004,7 @@ export const App: React.FC = () => {
       return { left: railW, width: avail };
     }
     return { left: railW, width: Math.min(440, avail) };
-  }, [platform, isWideLayout, currentTab, feedCollapsed, readerCollapsed]);
+  }, [platform, sidebarCollapsed, isWideLayout, currentTab, feedCollapsed, readerCollapsed]);
 
   const unpinTopic = useCallback(
     (topicId: number) => {
@@ -2737,6 +2747,19 @@ export const App: React.FC = () => {
     },
     [currentSort, pendingNewCount, applyPendingNewTopicsNow, loadFeed]
   );
+
+  const showSidebarToggleButton = preferences.showSidebarToggleButton === true;
+  const showTopHeaderToggleButton = preferences.showTopHeaderToggleButton === true;
+  useEffect(() => {
+    if (!showSidebarToggleButton && sidebarCollapsed) {
+      setSidebarCollapsed(false);
+    }
+  }, [showSidebarToggleButton, sidebarCollapsed]);
+  useEffect(() => {
+    if (!showTopHeaderToggleButton && homeTopHeaderCollapsed) {
+      setHomeTopHeaderCollapsed(false);
+    }
+  }, [showTopHeaderToggleButton, homeTopHeaderCollapsed]);
 
   const canToggleFeed = isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") &&
     (feedCollapsed || Boolean(visibleTopic));
@@ -3675,10 +3698,42 @@ export const App: React.FC = () => {
     );
   };
 
+  const isMacos = platform === "macos";
+  const activeRailWidthPx = sidebarCollapsed ? 0 : isMacos ? 76 : 72;
+  const activeWorkspaceWidthPx = Math.max(320, windowWidth - activeRailWidthPx);
+  // Only show the toggle buttons when enabled in 佬友定制.
+  // On HOME feed, the sidebar toggle sits directly before the "动态" sort tab.
+  // On other views (Discover / Messages / Profile / collapsed-feed Reader), keep a top-left toggle
+  // anchored beside macOS close/minimize/zoom controls so the sidebar can always be restored.
+  const showFloatingSidebarToggle = showSidebarToggleButton && !homeFeedVisible;
+  const sidebarToggleLeftPx = isMacos ? 82 : sidebarCollapsed ? 10 : 80;
+  const topbarLeftInsetPx = showFloatingSidebarToggle
+    ? Math.max(0, sidebarToggleLeftPx + 28 + 10 - activeRailWidthPx)
+    : isMacos && sidebarCollapsed
+      ? 80
+      : 0;
+  const feedCenteredMarginPx =
+    isWideLayout && readerCollapsed ? Math.max(0, (activeWorkspaceWidthPx - 820) / 2) : 0;
+  const feedTopbarExtraLeftPx = Math.max(0, Math.round(topbarLeftInsetPx - 16 - feedCenteredMarginPx));
+  const readerAtLeftEdge =
+    (!isWideLayout && narrowShowingReader) ||
+    (isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") && feedCollapsed);
+  const hasTopOpenTopicBar =
+    readerAtLeftEdge && Boolean(preferences.keepOpenTopics && openTopics.length > 0);
+  const readerCenteredMarginPx =
+    readerAtLeftEdge && !hasTopOpenTopicBar
+      ? Math.max(0, (activeWorkspaceWidthPx - 940) / 2)
+      : 0;
+  const readerTopbarExtraLeftPx =
+    readerAtLeftEdge && !hasTopOpenTopicBar
+      ? Math.max(0, Math.round(topbarLeftInsetPx - 12 - readerCenteredMarginPx))
+      : 0;
+  const openTopicsLeftInsetPx = hasTopOpenTopicBar ? topbarLeftInsetPx : 0;
+
   return (
     <UiVisualModeProvider value={uiVisualMode}>
     <div
-      className="flex h-screen w-screen overflow-hidden"
+      className="relative flex h-screen w-screen overflow-hidden"
       style={{ backgroundColor: "var(--canvas)", color: "var(--ink-primary)" }}
     >
       {!inMainApp ? (
@@ -3703,8 +3758,30 @@ export const App: React.FC = () => {
         />
       ) : (
         <>
+          {/* 非首页视图（发现/消息/我的/全屏阅读）保留左上角边栏控制按钮，避免隐藏边栏后无法恢复 */}
+          {showFloatingSidebarToggle && (
+            <button
+              type="button"
+              data-testid="sidebar-toggle-btn"
+              onClick={toggleSidebar}
+              title={sidebarCollapsed ? "显示左侧导航栏" : "隐藏左侧导航栏"}
+              aria-label={sidebarCollapsed ? "显示左侧导航栏" : "隐藏左侧导航栏"}
+              aria-expanded={!sidebarCollapsed}
+              aria-controls="lindo-side-rail"
+              className="lindo-no-drag lindo-interactive lindo-sidebar-toggle-btn absolute z-40 flex h-7 w-7 items-center justify-center rounded-[7px] cursor-pointer select-none"
+              style={{
+                top: 11,
+                left: sidebarToggleLeftPx,
+                color: sidebarCollapsed ? "var(--ink-secondary)" : "var(--ink-primary)",
+              }}
+            >
+              <LinDoIcons.Sidebar size={17} />
+            </button>
+          )}
+
           {/* 左侧导航栏 */}
           <SideRail
+            collapsed={sidebarCollapsed}
             onOpenSearch={() => setShowGlobalSearch(true)}
             navOrder={preferences.navOrder}
             currentTab={currentTab}
@@ -3796,7 +3873,18 @@ export const App: React.FC = () => {
           />
 
           {/* 右侧主内容分栏容器 */}
-          <div ref={splitContainerRef} className="relative flex flex-1 min-w-0 h-full">
+          <div
+            ref={splitContainerRef}
+            className="relative flex flex-1 min-w-0 h-full"
+            style={
+              {
+                "--lindo-topbar-left-inset": `${topbarLeftInsetPx}px`,
+                "--lindo-feed-topbar-extra-left": `${feedTopbarExtraLeftPx}px`,
+                "--lindo-reader-topbar-extra-left": `${readerTopbarExtraLeftPx}px`,
+                "--lindo-open-topics-left-inset": `${openTopicsLeftInsetPx}px`,
+              } as React.CSSProperties
+            }
+          >
             {currentTab === "DISCOVER" ? (
               <DiscoverView
                 categories={categories}
@@ -3912,8 +4000,8 @@ export const App: React.FC = () => {
               />
             ) : isWideLayout ? (
               (() => {
-                const railWidthPx = platform === "macos" ? 76 : 72;
-                const workspaceWidthPx = Math.max(320, windowWidth - railWidthPx);
+                const railWidthPx = activeRailWidthPx;
+                const workspaceWidthPx = activeWorkspaceWidthPx;
                 const safeSplitFraction = sanitizeSplitFraction(preferences.splitFraction);
                 const splitFractionPct = Math.round(safeSplitFraction * 1000) / 10;
                 const leftSplitPx = Math.max(320, Math.round(workspaceWidthPx * safeSplitFraction));
@@ -4056,6 +4144,10 @@ export const App: React.FC = () => {
                       readerCollapsed={readerCollapsed}
                       centeredFeedMaxWidthPx={centeredFeedMaxWidthPx}
                       onToggleReaderCollapse={toggleReaderCollapse}
+                      sidebarCollapsed={sidebarCollapsed}
+                      onToggleSidebar={showSidebarToggleButton ? toggleSidebar : undefined}
+                      topHeaderCollapsed={homeTopHeaderCollapsed}
+                      onToggleTopHeader={showTopHeaderToggleButton ? toggleHomeTopHeader : undefined}
                     />
                   )}
                   </div>
@@ -4379,6 +4471,10 @@ export const App: React.FC = () => {
                 }}
                 onOpenAuth={() => requestGuestLogin()}
                 onTriggerVerify={handleReactiveVerify}
+                sidebarCollapsed={sidebarCollapsed}
+                onToggleSidebar={showSidebarToggleButton ? toggleSidebar : undefined}
+                topHeaderCollapsed={homeTopHeaderCollapsed}
+                onToggleTopHeader={showTopHeaderToggleButton ? toggleHomeTopHeader : undefined}
               />
             )}
             {!isWideLayout && narrowShowingReader && activeSummary && (

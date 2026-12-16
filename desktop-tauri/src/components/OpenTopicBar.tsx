@@ -98,7 +98,7 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
     if (view) view.scrollBy({ left: direction * view.clientWidth * 0.8, behavior: "auto" });
   };
   if (!hasTopics) return null;
-  return <nav ref={shell} aria-label="打开的帖子" className="lindo-topic-tabs">
+  return <nav ref={shell} aria-label="打开的帖子" className="lindo-topic-tabs lindo-open-topics-topbar-inset">
     <div ref={viewport} className="lindo-tab-viewport no-scrollbar">
       <div ref={track} className="lindo-tab-track">
         {topics.map(topic => {

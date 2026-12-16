@@ -14,6 +14,7 @@ export interface PinnedDrawerAnchorRect {
 }
 
 interface SideRailProps {
+  collapsed?: boolean;
   chatUnread?: boolean;
   navOrder?: string[];
   currentTab: MainTab;
@@ -39,6 +40,7 @@ interface SideRailProps {
 }
 
 export const SideRail: React.FC<SideRailProps> = ({
+  collapsed = false,
   navOrder,
   chatUnread,
   currentTab,
@@ -68,10 +70,24 @@ export const SideRail: React.FC<SideRailProps> = ({
     left: isMacos ? 76 : 72,
     width: 420,
   });
+  const asideRef = useRef<HTMLElement | null>(null);
   const pinAnchorRef = useRef<HTMLDivElement | null>(null);
   const pinDrawerRef = useRef<HTMLDivElement | null>(null);
   const getAnchorRectRef = useRef(getPinnedDrawerAnchorRect);
   getAnchorRectRef.current = getPinnedDrawerAnchorRect;
+
+  useEffect(() => {
+    if (collapsed && pinPopoverOpen) {
+      setPinPopoverOpen(false);
+    }
+  }, [collapsed, pinPopoverOpen]);
+
+  useEffect(() => {
+    const el = asideRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (el) {
+      el.inert = collapsed;
+    }
+  }, [collapsed]);
 
   useEffect(() => {
     if (!pinPopoverOpen) return;
@@ -309,15 +325,34 @@ export const SideRail: React.FC<SideRailProps> = ({
     ),
   };
 
+  const railWidth = isMacos ? 76 : 72;
+
   return (
     <aside
+      ref={asideRef}
+      id="lindo-side-rail"
+      data-testid="lindo-side-rail"
       data-fixed-scale="1"
-      className="lindo-glass-rail lindo-hairline-r relative z-40 flex h-full shrink-0 flex-col items-center justify-between select-none"
+      data-collapsed={collapsed ? "true" : "false"}
+      aria-hidden={collapsed || undefined}
+      className={`lindo-glass-rail lindo-hairline-r lindo-side-rail-shell relative z-40 flex h-full shrink-0 overflow-hidden select-none ${
+        collapsed ? "pointer-events-none" : ""
+      }`}
       style={{
-        width: isMacos ? 76 : 72,
-        paddingBottom: 14,
+        width: collapsed ? 0 : railWidth,
+        opacity: collapsed ? 0 : 1,
+        borderRightColor: collapsed ? "transparent" : undefined,
       }}
     >
+      <div
+        className="lindo-side-rail-inner flex h-full shrink-0 flex-col items-center justify-between"
+        style={{
+          width: railWidth,
+          minWidth: railWidth,
+          paddingBottom: 14,
+          transform: collapsed ? "translate3d(-16px, 0, 0)" : undefined,
+        }}
+      >
       <div className="flex w-full flex-col items-center">
         {/* 仅顶部窗口控制栏留白区支持拖拽窗口，绝不拦截下方导航与截图拖选 */}
         <div
@@ -693,6 +728,7 @@ export const SideRail: React.FC<SideRailProps> = ({
             </button>
           )}
         </div>
+      </div>
       </div>
     </aside>
   );

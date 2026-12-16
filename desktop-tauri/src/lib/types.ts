@@ -50,6 +50,8 @@ export interface UserPreferences {
   showExactPostTime?: boolean;
   compactAdjacentReplyQuote?: boolean;
   floatingRefreshButton?: boolean;
+  showSidebarToggleButton?: boolean;
+  showTopHeaderToggleButton?: boolean;
   floatingRefreshEdge?: FloatingRefreshEdge;
   floatingRefreshYRatio?: number;
   navOrder?: string[];

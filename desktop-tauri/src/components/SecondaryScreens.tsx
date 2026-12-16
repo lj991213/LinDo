@@ -1820,7 +1820,7 @@ export const DiscoverView: React.FC<{
     >
       <header
         onMouseDown={handleTitlebarMouseDown}
-        className="lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between px-5"
+        className="lindo-hairline-b lindo-topbar-inset flex h-[50px] shrink-0 items-center justify-between px-5"
       >
         <h1
           className="text-[19px] font-bold tracking-tight"
@@ -2812,7 +2812,7 @@ export const MessagesView: React.FC<{
         className="lindo-hairline-b shrink-0"
       >
         <div className="lindo-feed-centered-track px-4 pt-3 pb-0" style={centeredTrackStyle}>
-        <div className="flex h-9 items-center justify-between">
+        <div className="lindo-feed-topbar-row flex h-9 items-center justify-between">
           <h2
             className="text-[19px] font-bold tracking-tight"
             style={{ color: "var(--ink-primary)" }}
@@ -5147,7 +5147,7 @@ export const ProfileSettingsView: React.FC<{
       {/* 顶栏：我的 + 昼夜切换 */}
       <header
         onMouseDown={handleTitlebarMouseDown}
-        className="lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between px-5"
+        className="lindo-hairline-b lindo-topbar-inset flex h-[50px] shrink-0 items-center justify-between px-5"
       >
         <h1
           className="text-[19px] font-bold tracking-tight"
@@ -5621,6 +5621,22 @@ export const ProfileSettingsView: React.FC<{
                   checked={preferences.floatingRefreshButton === true}
                   onChange={(floatingRefreshButton) =>
                     onUpdatePreferences({ ...preferences, floatingRefreshButton })
+                  }
+                />
+                <ToggleSettingRow
+                  title="隐藏左侧导航栏按钮"
+                  hint="开启后在界面显示左侧导航栏收起/展开按钮"
+                  checked={preferences.showSidebarToggleButton === true}
+                  onChange={(showSidebarToggleButton) =>
+                    onUpdatePreferences({ ...preferences, showSidebarToggleButton })
+                  }
+                />
+                <ToggleSettingRow
+                  title="隐藏顶部导航栏按钮"
+                  hint="开启后可隐藏首页顶部栏并将右侧按钮移至排序栏"
+                  checked={preferences.showTopHeaderToggleButton === true}
+                  onChange={(showTopHeaderToggleButton) =>
+                    onUpdatePreferences({ ...preferences, showTopHeaderToggleButton })
                   }
                 />
                 {(() => {
