@@ -5966,11 +5966,11 @@ export const ProfileSettingsView: React.FC<{
                     preferences.hideMascot,
                     preferences.enableAnimations
                   );
-                  const forceStaticSig = visualMode.lightweight || !preferences.enableAnimations;
+                  const forceStaticSig = visualMode.lightweight;
                   return (
                     <ToggleSettingRow
                       title="播放动态签名"
-                      hint={forceStaticSig ? "轻量主题或关闭动效时已自动静态展示" : "支持 GIF 与动画 SVG（限高防抖）"}
+                      hint={forceStaticSig ? "轻量主题已自动静态展示" : "视口内按需 GPU 加速播放（离屏与滚动自动暂停）"}
                       checked={preferences.playAnimatedSignatures !== false && !forceStaticSig}
                       disabled={forceStaticSig}
                       onChange={(playAnimatedSignatures) =>

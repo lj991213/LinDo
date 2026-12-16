@@ -571,7 +571,7 @@ private object DesktopStateStore {
             props.getProperty("ui_font_scale_v2")?.toFloatOrNull() ?: 0.92f
         )
         UserApiKeyAuthManager.uiDarkTheme = props.getProperty("ui_dark_theme")?.toBooleanStrictOrNull() ?: false
-        UserApiKeyAuthManager.uiEnableAnimations = props.getProperty("ui_enable_animations")?.toBooleanStrictOrNull() ?: true
+        UserApiKeyAuthManager.uiEnableAnimations = props.getProperty("ui_enable_animations")?.toBooleanStrictOrNull() ?: false
         UserApiKeyAuthManager.uiThemeAccent = props.getProperty("ui_theme_accent")?.takeIf { it.isNotBlank() } ?: "WARM_ORANGE"
         UserApiKeyAuthManager.uiThemeStyle = props.getProperty("ui_theme_style")?.takeIf { it.isNotBlank() } ?: "STANDARD"
         MacDesktopSettings.restoreCustomization(props)

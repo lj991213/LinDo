@@ -112,6 +112,55 @@ private fun escapeHtmlAttr(value: String): String = buildString(value.length + 8
     }
 }
 
+internal fun isFirstPartyProtectedSignatureHost(rawUrl: String): Boolean {
+    val clean = rawUrl.trim().lowercase()
+    if (!clean.startsWith("https://") && !clean.startsWith("http://")) return false
+    val authority = clean.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+    val host = authority.substringAfterLast('@').substringBefore(':').trim()
+    return host == "linux.do" || host.endsWith(".linux.do")
+}
+
+internal fun isAllowedSignatureWebViewRequestUrl(
+    rawUrl: String?,
+    isForMainFrame: Boolean
+): Boolean {
+    val url = rawUrl?.trim().orEmpty()
+    if (url.isEmpty()) return false
+    if (isForMainFrame) {
+        return url.startsWith("about:blank", ignoreCase = true) ||
+            url.startsWith("about:srcdoc", ignoreCase = true) ||
+            url.startsWith("data:text/html", ignoreCase = true)
+    }
+    if (url.startsWith("about:blank", ignoreCase = true) ||
+        url.startsWith("data:image/", ignoreCase = true)
+    ) {
+        return true
+    }
+    if (!url.startsWith("https://", ignoreCase = true)) return false
+    val authority = url.substring(8)
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+        .substringAfterLast('@')
+    val host = if (authority.startsWith("[")) {
+        authority.substringBefore(']') + "]"
+    } else {
+        authority.substringBefore(':')
+    }.trim().lowercase()
+    if (host.isEmpty() ||
+        host == "localhost" ||
+        host == "127.0.0.1" ||
+        host == "::1" ||
+        host == "[::1]" ||
+        host == "appassets.androidplatform.net"
+    ) {
+        return false
+    }
+    // Auxiliary signature WebViews must never hit `linux.do` origin directly outside the single-flight bridge.
+    if (host == "linux.do" || host.endsWith(".linux.do")) return false
+    return true
+}
+
 internal fun isLikelySvgSignatureUrl(url: String): Boolean {
     val clean = url.trim().lowercase()
     if (clean.isEmpty()) return false
@@ -174,7 +223,7 @@ internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPos
 
     val hasInlineSvg = sanitized.contains("<svg", ignoreCase = true)
     val hasAnimatedInlineSvg = hasInlineSvg && INLINE_SVG_ANIM_REGEX.containsMatchIn(sanitized)
-    val hasSvgImageUrl = imgUrls.any(::isLikelySvgSignatureUrl)
+    val hasSvgImageUrl = imgUrls.any { isLikelySvgSignatureUrl(it) && !isFirstPartyProtectedSignatureHost(it) }
 
     if (!hasInlineSvg && imgUrls.isEmpty() && plainText.isEmpty()) {
         return NormalizedPostSignature("", "", null, null, SignatureRenderKind.EMPTY)
@@ -209,6 +258,7 @@ internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Bo
         <html>
         <head>
         <meta charset="utf-8" />
+        <meta name="referrer" content="no-referrer" />
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
         <style>
           html, body {
@@ -229,9 +279,17 @@ internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Bo
             align-items: center;
             max-height: 60px;
             overflow: hidden;
+            contain: layout paint style;
+            transform: translateZ(0);
+            backface-visibility: hidden;
           }
           p { margin: 0; }
           a { color: $linkFg; text-decoration: none; }
+          * {
+            filter: none !important;
+            backdrop-filter: none !important;
+            box-shadow: none !important;
+          }
           img, svg {
             max-height: 58px !important;
             max-width: 100% !important;
@@ -239,6 +297,8 @@ internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Bo
             height: auto;
             object-fit: contain;
             display: block;
+            transform: translateZ(0);
+            backface-visibility: hidden;
           }
         </style>
         </head>
@@ -319,11 +379,9 @@ internal fun PostSignatureSection(
     val palette = LocalPalette.current
     val isWindowFocused = LocalWindowInfo.current.isWindowFocused
     val isListScrolling = LocalLinDoListScrolling.current
-    val globalAnim = LocalLinDoAnimations.current
+    // 动态签名独立于「界面动态效果（动态头像/装饰光环）」，仅受「播放动态签名」开关、轻量主题与窗口焦点控制
     val allowAnimated = prefs.playAnimatedSignatures &&
         !palette.isLightweight &&
-        enableAnimations &&
-        globalAnim &&
         isWindowFocused
 
     var isInViewport by remember(post.id) { mutableStateOf(false) }
@@ -359,13 +417,17 @@ internal fun PostSignatureSection(
         var acquiredToken by remember(post.id, rawSig) { mutableStateOf<Long?>(null) }
 
         LaunchedEffect(shouldWantAnimatedWebView, isListScrolling) {
-            if (!shouldWantAnimatedWebView) {
+            if (!shouldWantAnimatedWebView || isListScrolling) {
                 if (acquiredToken != null) {
                     AnimatedSignatureSlotPool.release(acquiredToken)
                     acquiredToken = null
                 }
-            } else if (acquiredToken == null && !isListScrolling) {
-                acquiredToken = AnimatedSignatureSlotPool.tryAcquire()
+            } else if (acquiredToken == null) {
+                // 停滚稳定 240ms 后再按需挂载 GPU 合成 WebView，快速滑帖过程 0 WebView 创建开销
+                kotlinx.coroutines.delay(240L)
+                if (shouldWantAnimatedWebView && !isListScrolling && acquiredToken == null) {
+                    acquiredToken = AnimatedSignatureSlotPool.tryAcquire()
+                }
             }
         }
 

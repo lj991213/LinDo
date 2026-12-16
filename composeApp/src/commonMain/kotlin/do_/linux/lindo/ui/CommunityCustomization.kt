@@ -281,12 +281,12 @@ internal fun CustomizationSetting() {
                 CommunityCustomization.update(prefs.copy(showPostSignatures = it))
             }
             if (prefs.showPostSignatures) {
-                val forceStaticSig = palette.isLightweight || !do_.linux.lindo.core.network.UserApiKeyAuthManager.uiEnableAnimations
+                val forceStaticSig = palette.isLightweight
                 SettingsToggleRow(
                     icon = null,
                     title = "播放动态签名",
                     checked = prefs.playAnimatedSignatures && !forceStaticSig,
-                    hint = if (forceStaticSig) "轻量主题或关闭动效时已自动静态展示" else "视口内按需播放动态签名",
+                    hint = if (forceStaticSig) "轻量主题已自动静态展示" else "视口停滚后按需 GPU 加速播放（离屏自动暂停）",
                     enabled = !forceStaticSig
                 ) {
                     CommunityCustomization.update(prefs.copy(playAnimatedSignatures = it))

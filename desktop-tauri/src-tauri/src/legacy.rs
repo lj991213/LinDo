@@ -172,7 +172,7 @@ pub struct UserPreferences {
     pub compact_feed: bool,
     #[serde(default = "default_true")]
     pub default_search_expanded: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_animations: bool,
     #[serde(default)]
     pub show_home_motto: bool,
@@ -312,7 +312,7 @@ impl Default for UserPreferences {
             split_fraction: default_split_fraction(),
             compact_feed: true,
             default_search_expanded: true,
-            enable_animations: true,
+            enable_animations: false,
             show_home_motto: false,
             auto_open_first_topic: false,
             keep_open_topics: false,

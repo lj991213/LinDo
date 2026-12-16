@@ -184,7 +184,7 @@ const DEFAULT_PREFS: UserPreferences = {
   splitFraction: 0.42,
   compactFeed: true,
   defaultSearchExpanded: true,
-  enableAnimations: true,
+  enableAnimations: false,
   showHomeMotto: false,
   autoOpenFirstTopic: false,
   hideMascot: false,
@@ -5209,7 +5209,6 @@ export const App: React.FC = () => {
                       showPostSignatures={preferences.showPostSignatures !== false}
                       playAnimatedSignatures={
                         preferences.playAnimatedSignatures !== false &&
-                        preferences.enableAnimations !== false &&
                         preferences.themeStyle !== "lightweight"
                       }
                       compactAdjacentReplyQuote={preferences.compactAdjacentReplyQuote !== false}
@@ -5544,7 +5543,6 @@ export const App: React.FC = () => {
                   showPostSignatures={preferences.showPostSignatures !== false}
                   playAnimatedSignatures={
                     preferences.playAnimatedSignatures !== false &&
-                    preferences.enableAnimations !== false &&
                     preferences.themeStyle !== "lightweight"
                   }
                   compactAdjacentReplyQuote={preferences.compactAdjacentReplyQuote !== false}

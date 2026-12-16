@@ -4026,11 +4026,34 @@ class MainActivity : ComponentActivity() {
                 return 0 to "[BRIDGE_DIAG:reply_session_sync_timeout] request=${reqId.take(8)}"
             }
             val replyBrowser = if (isReply) withContext(Dispatchers.Main) { replySessionTrace.prepareReply(apiWebView) } else null
+            var effectiveJsCode = jsCode
             val replyCookies = runOnCookieIo {
                 val preCm = MainActivity.currentWebViewCookieManager()
-                val cookieStr = ensureAuthCookiesInWebKit(preCm)
+                val cookieStr = ensureAuthCookiesInWebKit(preCm, "dispatch $traceRequest")
                 dispatchedT = getCookieValue(cookieStr, "_t")
                 dispatchedClearances = getAllCookieValues(cookieStr, "cf_clearance")
+                val latestOwner = csrfOwnerTag(cookieStr)
+                if (latestOwner != currentCsrfOwner) {
+                    val refreshedHeaders = do_.linux.lindo.core.network.AndroidWebViewBridgeContract.sanitizeJsHeaders(
+                        rawHeaders = headers,
+                        hasBrowserSessionCookie = hasCookieNamed(cookieStr, "_t")
+                    )
+                    effectiveJsCode = do_.linux.lindo.core.network.AndroidWebViewBridgeContract.buildHttpBridgeScript(
+                        do_.linux.lindo.core.network.AndroidHttpBridgeConfig(
+                            reqId = reqId,
+                            url = url,
+                            method = method,
+                            headers = refreshedHeaders,
+                            formBodyEncoded = formBodyEncoded,
+                            preferredReferer = preferredReferer,
+                            csrfOwnerTag = latestOwner,
+                            initialCachedCsrf = LinuxDoRepository.getCachedCsrfToken().orEmpty(),
+                            csrfInCooldown = false,
+                            csrfFallbackErrorMsg = LinDoNetworkCopy.JS_BRIDGE_VERIFY_SESSION_FAILED.text,
+                            timeouts = timeoutBudget
+                        )
+                    )
+                }
                 if (cookieStr.isNotBlank() && requestAccount == UserApiKeyAuthManager.sessionGeneration &&
                     !SavedAccounts.busy && !NetworkRecoveryPolicy.androidSigningIn) {
                     CookieSentinel.syncFromAuthoritativeBrowserCookieString(cookieStr)
@@ -4068,7 +4091,7 @@ class MainActivity : ComponentActivity() {
                     liveWv.resumeTimers()
                 }
                 if (isReply) replySessionTrace.beforeDispatch(liveWv, replyBrowser, replyCookies, reqId.take(8), observedGen)
-                liveWv.evaluateJavascript(jsCode, null)
+                liveWv.evaluateJavascript(effectiveJsCode, null)
                 null
             }
             if (dispatchFailure != null) {
@@ -5403,7 +5426,7 @@ class MainActivity : ComponentActivity() {
                 prefs.getFloat("ui_font_scale_v2", 0.92f)
             )
             UserApiKeyAuthManager.uiDarkTheme = prefs.getBoolean("ui_dark_theme", false)
-            UserApiKeyAuthManager.uiEnableAnimations = prefs.getBoolean("ui_enable_animations", true)
+            UserApiKeyAuthManager.uiEnableAnimations = prefs.getBoolean("ui_enable_animations", false)
             UserApiKeyAuthManager.uiThemeAccent = prefs.getString("ui_theme_accent", "WARM_ORANGE") ?: "WARM_ORANGE"
             UserApiKeyAuthManager.uiThemeStyle = prefs.getString("ui_theme_style", "STANDARD") ?: "STANDARD"
             restoreAndroidCommunityCustomization(prefs)
@@ -5478,9 +5501,17 @@ class MainActivity : ComponentActivity() {
                     throw IllegalStateException("Session cookie restore failed or timed out")
                 }
             }
-            val latestCookies = cookieManager.getCookie("https://linux.do").orEmpty()
+            var latestCookies = cookieManager.getCookie("https://linux.do").orEmpty()
+            var tValues = getAllCookieValues(latestCookies, "_t").filter { it != "demo_session_token" }
+
+            // 对齐桌面端 WKHTTPCookieStore 防覆盖保护：当账号已登录但单次 getCookie 未读到 _t 时，
+            // 先短暂等待 120ms 重读一次，防止 Chromium CookieManager 在旋转写入新 _t 瞬间的瞬态空读把刚轮换的新 _t 误覆盖回旧快照！
+            if (UserApiKeyAuthManager.isAuthorized() && tValues.isEmpty() && !NetworkRecoveryPolicy.androidSigningIn) {
+                kotlinx.coroutines.delay(120L)
+                latestCookies = cookieManager.getCookie("https://linux.do").orEmpty()
+                tValues = getAllCookieValues(latestCookies, "_t").filter { it != "demo_session_token" }
+            }
             observeRuntimeCookie(cookieManager, latestCookies, stage)
-            val tValues = getAllCookieValues(latestCookies, "_t").filter { it != "demo_session_token" }
 
             // 1. 未登录 / 已过期状态下若 Chromium CookieManager 仍残留失效 _t，立即彻底清除，杜绝回流至 CookieSentinel 造成无限「登录已过期」
             if (!UserApiKeyAuthManager.isAuthorized()) {
@@ -5496,22 +5527,41 @@ class MainActivity : ComponentActivity() {
                 return@withContext latestCookies
             }
 
-            // 3. 检测到多条重复 _t（如旧 Domain=.linux.do 与新 Host-Only linux.do 并存）：清除全部变体并仅重写入唯一胜出的 Host-Only _t！
+            // 3. 检测到多条重复 _t（如旧 Domain=.linux.do 与新 Host-Only linux.do 并存）：优先选择 Host-Only 变体，清除全部重复并仅重写唯一胜出 _t！
             if (tValues.size > 1) {
+                val hostOnlyCandidate = runCatching {
+                    if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.GET_COOKIE_INFO)) {
+                        androidx.webkit.CookieManagerCompat.getCookieInfo(cookieManager, "https://linux.do")
+                            .lastOrNull { spec ->
+                                val first = spec.substringBefore(';').trim()
+                                val name = first.substringBefore('=').trim()
+                                val value = first.substringAfter('=', "").trim()
+                                name == "_t" && value.isNotEmpty() && value != "demo_session_token" &&
+                                    !spec.contains("domain=", ignoreCase = true)
+                            }
+                            ?.substringBefore(';')
+                            ?.substringAfter('=', "")
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                    } else null
+                }.getOrNull()
+                val winning = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
+                val winnerT = hostOnlyCandidate
+                    ?: winning["_t"]?.value?.takeIf { it in tValues }
+                    ?: tValues.last()
+                val variantTags = tValues.joinToString(",") { LinDoDiagnosticLogger.secretTag("t", it) }
                 LinDoDiagnosticLogger.warn(
                     DiagnosticCategory.AUTH,
                     "CookieSweep",
-                    "Collapsed ${tValues.size} duplicate _t variants in Chromium CookieManager"
+                    "Collapsed ${tValues.size} duplicate _t variants in Chromium CookieManager (variants=[$variantTags], winner=${LinDoDiagnosticLogger.secretTag("t", winnerT)}, hostOnlyHit=${hostOnlyCandidate != null})"
                 )
-                val winning = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
-                val winnerT = winning["_t"]?.value?.takeIf { it in tValues } ?: tValues.last()
                 clearBrowserSessionCookies(cookieManager, "duplicate_login_cookie", listOf("_t"))
                 setCanonicalHostCookie("_t=$winnerT; Path=/; Max-Age=5184000; Secure; HttpOnly; SameSite=Lax")
                 cookieManager.flush()
                 return@withContext cookieManager.getCookie("https://linux.do").orEmpty()
             }
 
-            // 4. 已登录但 WebKit 意外丢失 _t：从加密持久化快照恢复规范 Host-Only _t
+            // 4. 已登录但 WebKit 经二次确认仍丢失 _t：从加密持久化快照恢复规范 Host-Only _t（仅在浏览器缺失 _forum_session 时才补写，绝不覆盖在位新会话）
             val winning = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
             val savedT = winning["_t"]?.value?.takeIf { it.isNotBlank() && it != "demo_session_token" }
                 ?: return@withContext latestCookies
@@ -5519,12 +5569,22 @@ class MainActivity : ComponentActivity() {
                 return@withContext latestCookies
             }
             setCanonicalHostCookie("_t=$savedT; Path=/; Max-Age=5184000; Secure; HttpOnly; SameSite=Lax")
-            winning["_forum_session"]?.value?.takeIf { it.isNotBlank() }?.let { fs ->
-                setCanonicalHostCookie("_forum_session=$fs; Path=/; Secure; HttpOnly; SameSite=Lax")
+            val hadLiveForumSession = hasCookieNamed(latestCookies, "_forum_session")
+            var restoredForumSession = false
+            if (!hadLiveForumSession) {
+                winning["_forum_session"]?.value?.takeIf { it.isNotBlank() }?.let { fs ->
+                    setCanonicalHostCookie("_forum_session=$fs; Path=/; Secure; HttpOnly; SameSite=Lax")
+                    restoredForumSession = true
+                }
             }
 
             cookieManager.flush()
             val restored = cookieManager.getCookie("https://linux.do").orEmpty()
+            LinDoDiagnosticLogger.info(
+                DiagnosticCategory.AUTH,
+                "CookieReseed",
+                "Restored missing _t into Chromium CookieManager (stage=$stage, t=${LinDoDiagnosticLogger.secretTag("t", savedT)}, fsRestored=$restoredForumSession, hadLiveFs=$hadLiveForumSession)"
+            )
             check(hasCookieNamed(restored, "_t")) { "Session cookie is not ready" }
             restored
         }
@@ -6676,8 +6736,33 @@ internal fun AndroidWebLoginModal(
         cookieManager.flush()
         CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies)
         val sessionReadyMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
-        LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin",
-            "Session authenticated via in-app WebView (pageReadyMs=${loginPageReadyMs.get()}, sessionReadyMs=$sessionReadyMs)")
+        val loginTTag = LinDoDiagnosticLogger.secretTag("t", getCookieValue(rawCookies, "_t"))
+        val loginRtTag = LinDoDiagnosticLogger.secretTag("rt", getCookieValue(rawCookies, "_rt"))
+        val loginCfTag = LinDoDiagnosticLogger.secretTag("cf", getCookieValue(rawCookies, "cf_clearance"))
+        val loginTAttrs = runCatching {
+            if (!androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.GET_COOKIE_INFO)) {
+                "unavailable"
+            } else {
+                androidx.webkit.CookieManagerCompat.getCookieInfo(cookieManager, "https://linux.do")
+                    .filter { it.substringBefore(';').substringBefore('=').trim() == "_t" }
+                    .joinToString("|") { spec ->
+                        val fields = spec.split(';').drop(1).associate {
+                            it.substringBefore('=').trim().lowercase() to it.substringAfter('=', "").trim()
+                        }
+                        val domainAttr = fields["domain"]?.takeIf { it.isNotBlank() } ?: "hostOnly"
+                        val sameSiteAttr = fields["samesite"]?.takeIf { it.isNotBlank() } ?: "default"
+                        val maxAgeAttr = fields["max-age"]?.toLongOrNull()?.toString() ?: "none"
+                        val hasExpires = fields["expires"]?.isNotBlank() == true
+                        "d=$domainAttr,ss=$sameSiteAttr,maxAge=$maxAgeAttr,hasExp=$hasExpires"
+                    }
+                    .ifEmpty { "none" }
+            }
+        }.getOrDefault("unavailable")
+        LinDoDiagnosticLogger.info(
+            DiagnosticCategory.AUTH,
+            "WebLogin",
+            "Session authenticated via in-app WebView (pageReadyMs=${loginPageReadyMs.get()}, sessionReadyMs=$sessionReadyMs, t=$loginTTag, rt=$loginRtTag, cf=$loginCfTag, tAttrs=[$loginTAttrs])"
+        )
         UserApiKeyAuthManager.onSessionAuthenticated(
             profile = AuthenticatedUserProfile(
                 userId = userId,

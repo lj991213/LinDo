@@ -381,7 +381,10 @@ object TopicExportEngine {
                 el.attr("href", normalizeExportUrl(el.attr("href"), baseOrigin))
             }
             el.removeAttr("srcset")
+            el.removeAttr("sizes")
+            el.removeAttr("data-srcset")
         }
+        doc.select("picture source, source[srcset], source[data-srcset]").remove()
         return doc.body().html()
     }
 

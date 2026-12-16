@@ -20,7 +20,11 @@ import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.core.site.AndroidOrientationPolicy
 import do_.linux.lindo.ui.FeedSortFilter
+import do_.linux.lindo.ui.SignatureRenderKind
 import do_.linux.lindo.ui.TopPeriodFilter
+import do_.linux.lindo.ui.buildSignatureWebViewDocument
+import do_.linux.lindo.ui.isAllowedSignatureWebViewRequestUrl
+import do_.linux.lindo.ui.normalizeAndClassifySignature
 import kotlinx.coroutines.test.runTest
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
@@ -529,5 +533,58 @@ class V1165FeaturesUnitTest {
         assertEquals(2, countEffectivePendingTopics(snap, currentTopics))
         assertEquals("2 篇新主题", FeedSortFilter.LATEST.formatPendingBanner(2, newTopicsOnly = true))
         assertEquals("2 条新动态", FeedSortFilter.LATEST.formatPendingBanner(2, newTopicsOnly = false))
+    }
+
+    @Test
+    fun signatureWebViewUrlPolicyAllowsMainFrameDataHtmlAndBlocksDirectOriginOrLoopback() {
+        // Main frame of `loadDataWithBaseURL` uses `data:text/html`: blocking it caused Frame-2 `网页无法打开`!
+        assertTrue(isAllowedSignatureWebViewRequestUrl("data:text/html;charset=utf-8;base64,PGh0bWw+PC9odG1sPg==", isForMainFrame = true))
+        assertTrue(isAllowedSignatureWebViewRequestUrl("about:blank", isForMainFrame = true))
+        assertTrue(isAllowedSignatureWebViewRequestUrl("about:srcdoc", isForMainFrame = true))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("https://evil.example.com/", isForMainFrame = true))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("https://linux.do/", isForMainFrame = true))
+
+        // Subresources: allow public HTTPS SVG/badge hosts & `data:image/`, block loopback, cleartext HTTP, and direct `linux.do` origin
+        assertTrue(isAllowedSignatureWebViewRequestUrl("https://readme-typing-svg.demolab.com/?lines=hello", isForMainFrame = false))
+        assertTrue(isAllowedSignatureWebViewRequestUrl("https://cdn3.ldstatic.com/optimized/sig.svg", isForMainFrame = false))
+        assertTrue(isAllowedSignatureWebViewRequestUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", isForMainFrame = false))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("https://linux.do/uploads/default/original/1X/sig.svg", isForMainFrame = false))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("https://sub.linux.do/a.svg", isForMainFrame = false))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("https://localhost:8080/a.svg", isForMainFrame = false))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("https://127.0.0.1/a.svg", isForMainFrame = false))
+        assertFalse(isAllowedSignatureWebViewRequestUrl("http://img.shields.io/badge/test-ok-green.svg", isForMainFrame = false))
+
+        // First-party `linux.do` upload URLs stay on STATIC_OR_RASTER (Coil single-flight bridge) instead of spawning an aux WebView
+        val originSig = normalizeAndClassifySignature("""<img src="https://linux.do/uploads/default/original/1X/sig.svg" />""")
+        assertEquals(SignatureRenderKind.STATIC_OR_RASTER, originSig.kind)
+        val publicSvgSig = normalizeAndClassifySignature("""<img src="https://readme-typing-svg.demolab.com/?lines=Lindo" />""")
+        assertEquals(SignatureRenderKind.ANIMATED_SVG, publicSvgSig.kind)
+        assertTrue(buildSignatureWebViewDocument(publicSvgSig.sanitizedHtml, isDark = true).contains("""name="referrer" content="no-referrer""""))
+
+        // Print HTML export strips responsive `srcset`, `sizes`, `data-srcset`, and `<picture><source>` elements
+        val posts = listOf(
+            PostItemModel(
+                1001,
+                1,
+                1,
+                "alice",
+                isTopicOwner = true,
+                cookedHtml = """<picture><source srcset="https://linux.do/uploads/example@2x.png 2x"><img src="https://cdn3.ldstatic.com/optimized/example.png" srcset="https://linux.do/uploads/example@2x.png 2x" sizes="100vw" data-srcset="https://linux.do/uploads/example@3x.png 3x"></picture>"""
+            )
+        )
+        val detail = TopicDetailModel(
+            id = 42,
+            title = "导出响应式图片清理测试",
+            categoryName = "开发调优",
+            tags = emptyList(),
+            postsCount = 1,
+            originalPosterUsername = "alice",
+            posts = posts
+        )
+        val printHtml = TopicExportEngine.buildStandalonePrintHtml(detail, TopicExportScope.ALL_LOADED_POSTS, posts)
+        assertFalse(printHtml.contains("srcset=", ignoreCase = true))
+        assertFalse(printHtml.contains("sizes=", ignoreCase = true))
+        assertFalse(printHtml.contains("<source", ignoreCase = true))
+        assertTrue(printHtml.contains("https://cdn3.ldstatic.com/optimized/example.png"))
     }
 }

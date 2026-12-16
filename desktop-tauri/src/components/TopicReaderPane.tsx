@@ -890,6 +890,7 @@ const MemoizedPostSignature = React.memo<{
 }>(
   ({ rawSignature, playAnimated, currentTopicId, onCookedClick }) => {
     const sigRef = useRef<HTMLDivElement | null>(null);
+    const [inViewport, setInViewport] = useState(true);
     const sanitized = useMemo(() => {
       const normalized = normalizeUserSignatureHtml(rawSignature);
       if (!normalized) return "";
@@ -898,35 +899,60 @@ const MemoizedPostSignature = React.memo<{
 
     useEffect(() => {
       const el = sigRef.current;
+      if (!el || !sanitized || typeof IntersectionObserver === "undefined") return;
+      const io = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry) {
+            setInViewport(entry.isIntersecting);
+          }
+        },
+        { rootMargin: "96px 0px" }
+      );
+      io.observe(el);
+      return () => io.disconnect();
+    }, [sanitized]);
+
+    useEffect(() => {
+      const el = sigRef.current;
       if (!el || !sanitized) return;
       const cleanupImgs = observeCookedForumImages(el);
-      el.querySelectorAll("svg").forEach((svg) => {
-        try {
-          const animSvg = svg as SVGSVGElement & {
-            pauseAnimations?: () => void;
-            unpauseAnimations?: () => void;
-          };
-          if (!playAnimated) {
-            animSvg.pauseAnimations?.();
-          } else {
-            animSvg.unpauseAnimations?.();
+      const syncSvgPlayback = () => {
+        const docVisible = typeof document === "undefined" || !document.hidden;
+        const shouldRun = playAnimated && inViewport && docVisible;
+        el.querySelectorAll("svg").forEach((svg) => {
+          try {
+            const animSvg = svg as SVGSVGElement & {
+              pauseAnimations?: () => void;
+              unpauseAnimations?: () => void;
+            };
+            if (!shouldRun) {
+              animSvg.pauseAnimations?.();
+            } else {
+              animSvg.unpauseAnimations?.();
+            }
+          } catch {
+            // ignore SVG SMIL API absence in jsdom
           }
-        } catch {
-          // ignore SVG SMIL API absence in jsdom
-        }
-      });
+        });
+      };
+      syncSvgPlayback();
+      document.addEventListener("visibilitychange", syncSvgPlayback);
       return () => {
+        document.removeEventListener("visibilitychange", syncSvgPlayback);
         cleanupImgs();
       };
-    }, [sanitized, playAnimated]);
+    }, [sanitized, playAnimated, inViewport]);
 
     if (!sanitized) return null;
+    const effectivePlay = playAnimated && inViewport;
     return (
       <div
         ref={sigRef}
         data-post-signature="1"
+        data-sig-offscreen={inViewport ? undefined : "1"}
         onClick={onCookedClick}
-        className={`lindo-post-signature${playAnimated ? "" : " lindo-post-signature--static"}`}
+        className={`lindo-post-signature${effectivePlay ? "" : " lindo-post-signature--static"}`}
         dangerouslySetInnerHTML={{ __html: sanitized }}
       />
     );

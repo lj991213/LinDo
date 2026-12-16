@@ -1507,7 +1507,7 @@ object UserApiKeyAuthManager {
     var uiDarkTheme: Boolean = false
 
     @Volatile
-    var uiEnableAnimations: Boolean = true
+    var uiEnableAnimations: Boolean = false
 
     @Volatile
     var uiThemeAccent: String = "WARM_ORANGE"
@@ -1751,16 +1751,23 @@ object UserApiKeyAuthManager {
         expiredSessionUsername = null
     }
 
-    fun handleServerAuthInvalidated(expectedGeneration: Long = sessionGeneration) {
+    fun handleServerAuthInvalidated(
+        expectedGeneration: Long = sessionGeneration,
+        reason: String = "confirmed_guest"
+    ) {
         if (expectedGeneration != sessionGeneration || NetworkRecoveryPolicy.androidSigningIn ||
             SavedAccounts.busy || !isAuthorized()) return
         if (!invalidatingServerAuth.compareAndSet(false, true)) return
         try {
             val expiredName = currentUser?.username?.takeIf { it.isNotBlank() && it != "linuxdo_user" }
+            val currentTTag = LinDoDiagnosticLogger.secretTag(
+                "t",
+                CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value?.takeUnless { it == "demo_session_token" }
+            )
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.AUTH,
                 "Session",
-                "Server confirmed session expired, switching to guest"
+                "Server confirmed session expired, switching to guest (reason=$reason, t=$currentTTag, gen=$expectedGeneration)"
             )
             SavedAccounts.markExpired(currentUser)
             // null means deliberate logout. Confirmed expiry may precede profile loading.
@@ -4994,10 +5001,27 @@ object LinuxDoRepository {
                             diagSink.isBackground = overrideHeaders["Discourse-Background"].equals("true", ignoreCase = true)
                         }
                         val preflight = diagSink.responseSource == "csrf"
+                        val discourseErrTag = run {
+                            val code = result?.first ?: 0
+                            val snippet = cleanSnippet?.trim().orEmpty()
+                            when {
+                                code !in setOf(401, 403, 404, 422) || snippet.isEmpty() || looksLikeCloudflareChallenge(snippet) -> null
+                                snippet.contains("BAD CSRF", ignoreCase = true) ||
+                                    snippet.contains("Invalid Authenticity Token", ignoreCase = true) -> "discourseErr=bad_csrf"
+                                snippet.startsWith("{") -> {
+                                    val et = runCatching {
+                                        (json.parseToJsonElement(snippet) as? JsonObject)?.get("error_type")?.jsonPrimitive?.contentOrNull
+                                    }.getOrNull()?.trim()?.takeIf { it.matches(Regex("[A-Za-z0-9_.-]{1,40}")) }
+                                    et?.let { "discourseErr=$it" }
+                                }
+                                else -> null
+                            }
+                        }
                         val combinedMeta = listOfNotNull(
                             if (preflight) "operation=$method ${LinDoDiagnosticLogger.normalizePathForTelemetry(url)}" else null,
                             sessionCheck?.let { "sessionCheck=$it" },
                             diagSink.formatCompactMeta().takeIf { it.isNotBlank() },
+                            discourseErrTag,
                             "challengeBody=true".takeIf { looksLikeCloudflareChallenge(cleanSnippet) },
                             diagMeta
                         ).joinToString(" | ").takeIf { it.isNotBlank() }
@@ -6938,7 +6962,10 @@ object LinuxDoRepository {
                                     ?: return@withContext UserApiKeyAuthManager.fullProfileCache
                                 if (fallbackCurrent() && readDiscourseSessionPage(fallbackPage.first, fallbackPage.second) == DiscourseSessionPage.Guest) {
                                     sessionReseedGuard.noteRevoked(fallbackT, generation)
-                                    UserApiKeyAuthManager.handleServerAuthInvalidated(generation)
+                                    UserApiKeyAuthManager.handleServerAuthInvalidated(
+                                        generation,
+                                        reason = "confirmed_guest_after_fallback_t(home=${fallbackPage.first})"
+                                    )
                                     return@withContext null
                                 }
                                 return@withContext UserApiKeyAuthManager.fullProfileCache
@@ -6947,7 +6974,10 @@ object LinuxDoRepository {
                             checkedToken = fallbackT
                             sessionRes = fallbackRes
                         } else {
-                            UserApiKeyAuthManager.handleServerAuthInvalidated(generation)
+                            UserApiKeyAuthManager.handleServerAuthInvalidated(
+                                generation,
+                                reason = "confirmed_guest(session=${confirmRes.first},home=${page.first},hadFallback=${!fallbackT.isNullOrBlank()})"
+                            )
                             return@withContext null
                         }
                     }

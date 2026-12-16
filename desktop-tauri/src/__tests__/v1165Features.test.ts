@@ -1536,4 +1536,28 @@ describe("LD-029 & LD-072: New-Topics-Only Pending Filter & Direct Jump-to-Comme
       Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.includes("返回 #1 楼"))
     ).toBeUndefined();
   });
+
+  it("strips srcset, sizes, data-srcset and <picture><source> in buildTopicPrintHtml so Retina print never bypasses cached media", () => {
+    const html = buildTopicPrintHtml({
+      topicId: 3370001,
+      title: "Retina 打印图片缓存隔离测试",
+      loadedPostsCount: 1,
+      totalPostsCount: 1,
+      posts: [
+        makePost(1, {
+          cookedHtml:
+            '<picture><source srcset="https://linux.do/uploads/example@2x.png 2x">' +
+            '<img src="blob:https://tauri.localhost/already-cached" ' +
+            'srcset="https://linux.do/uploads/example@2x.png 2x" ' +
+            'sizes="(max-width: 600px) 100vw, 600px" ' +
+            'data-srcset="https://linux.do/uploads/example@3x.png 3x" width="320" height="180"></picture>',
+        }),
+      ],
+    });
+    expect(html).toContain('src="blob:https://tauri.localhost/already-cached"');
+    expect(html).not.toContain("srcset=");
+    expect(html).not.toContain("sizes=");
+    expect(html).not.toContain("example@2x.png");
+    expect(html).not.toContain("<source");
+  });
 });

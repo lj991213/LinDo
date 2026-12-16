@@ -1374,6 +1374,14 @@ impl ExpectedSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifyPollStepEvaluation {
+    pub connection_result: Option<bool>,
+    pub saw_challenge: bool,
+    pub challenge_active: bool,
+    pub observation: &'static str,
+}
+
 pub struct BridgeEngine {
     pub state: StdMutex<PersistedState>,
     bootstrap_lock: Mutex<()>,
@@ -6505,6 +6513,38 @@ impl BridgeEngine {
             .is_some_and(|code| code >= 400)
     }
 
+    pub(crate) fn evaluate_verify_poll_step(
+        page: &Value,
+        status: &Value,
+        closed: bool,
+        prev_saw_challenge: bool,
+    ) -> VerifyPollStepEvaluation {
+        // Never force-complete when `page["reason"] == "widget"`:
+        // `DESKTOP_VERIFY_PAGE_PROBE_JS` already classifies hidden / 0x0 passive Turnstile nodes
+        // as `forum_with_idle_widget` (`forum: true`), so `reason == "widget"` strictly indicates
+        // a visibly sized interactive Turnstile widget that the user has not completed yet.
+        let connection_result = Self::verification_result_with_status(page, status, closed);
+        let challenge_active = page["challenge"] == true;
+        let saw_challenge = prev_saw_challenge
+            || status["mainFrameChallenge"] == true
+            || status["observedMainFrameChallenge"] == true
+            || challenge_active;
+        let observation = match page["reason"].as_str() {
+            Some("interstitial") => "interstitial",
+            Some("widget") => "widget",
+            Some("forum_with_idle_widget") => "forum_with_idle_widget",
+            _ if connection_result == Some(true) => "forum",
+            _ if page.is_null() => "previous_document",
+            _ => "awaiting_forum",
+        };
+        VerifyPollStepEvaluation {
+            connection_result,
+            saw_challenge,
+            challenge_active,
+            observation,
+        }
+    }
+
     fn verification_result_with_status(page: &Value, status: &Value, closed: bool) -> Option<bool> {
         if status["documentPending"] == true || Self::main_frame_status_blocks_verification(status) {
             return closed.then_some(false);
@@ -6964,20 +7004,9 @@ impl BridgeEngine {
                 }
                 let _ = native_call("hide", json!({}), 5).await;
             } else {
-                let mut connection_result = Self::verification_result_with_status(&page, &status, closed);
-                // Safety net for Windows/macOS HTTP 200 Discourse pages that embed a site-wide Turnstile element:
-                // once a real CF challenge was already observed in this round and the main frame subsequently
-                // settled on HTTP 200 (not challenged) with Discourse `#data-preloaded`, Cloudflare has passed the origin!
-                let settled_post_challenge_forum_200 = saw_challenge
-                    && !loading
-                    && status["mainFrameChallenge"] != true
-                    && status["mainFrameStatus"].as_u64() == Some(200)
-                    && page["hasPreload"] == true
-                    && page["reason"].as_str() == Some("widget");
-                if settled_post_challenge_forum_200 {
-                    connection_result = Some(true);
-                }
-                saw_challenge |= page["challenge"] == true && !settled_post_challenge_forum_200;
+                let poll_step = Self::evaluate_verify_poll_step(&page, &status, closed, saw_challenge);
+                let mut connection_result = poll_step.connection_result;
+                saw_challenge = poll_step.saw_challenge;
                 if !saw_challenge && (connection_result == Some(true) || page["origin404"] == true) {
                     // JSON API may have hit HTTP 429/403 `cf-mitigated: challenge` while the HTML page loaded
                     // HTTP 200 without Turnstile. Probe same-origin `/session/csrf.json` before giving up:
@@ -7076,17 +7105,10 @@ impl BridgeEngine {
                         }
                     }
                 }
-                let observation = if settled_post_challenge_forum_200 {
-                    "forum_with_idle_widget"
+                let observation = if connection_result == Some(true) && poll_step.observation == "awaiting_forum" {
+                    "forum"
                 } else {
-                    match page["reason"].as_str() {
-                        Some("interstitial") => "interstitial",
-                        Some("widget") => "widget",
-                        Some("forum_with_idle_widget") => "forum_with_idle_widget",
-                        _ if connection_result == Some(true) => "forum",
-                        _ if page.is_null() => "previous_document",
-                        _ => "awaiting_forum",
-                    }
+                    poll_step.observation
                 };
                 report_observation(observation, &status, &Value::Null);
                 if !closed && !shown && observation == "widget" {
@@ -7116,7 +7138,7 @@ impl BridgeEngine {
                         return Ok(SiteWindowResult::SessionExpired(guest));
                     }
                 }
-                challenge_active = page["challenge"] == true && !settled_post_challenge_forum_200;
+                challenge_active = poll_step.challenge_active;
                 if challenge_active && !loading {
                     settled_subpath_non_forum_ticks = 0;
                     next_poll_delay = Self::verify_poll_interval_for_state(false, origin_committed, false, true);
@@ -10622,6 +10644,82 @@ mod tests {
             ),
             Some(true)
         );
+    }
+
+    #[test]
+    fn visible_turnstile_widget_on_200_page_never_force_completes_until_resolved_or_closed() {
+        let status_200 = json!({
+            "loading": false,
+            "documentPending": false,
+            "mainFrameStatus": 200,
+            "mainFrameChallenge": false,
+            "observedMainFrameChallenge": false
+        });
+        let visible_widget_page = json!({
+            "challenge": true,
+            "hasPreload": true,
+            "reason": "widget"
+        });
+
+        // 1. Consecutive polls on the SAME HTTP 200 document with a visible Turnstile widget (`reason: "widget"`)
+        // must keep waiting (`connection_result == None`) across polls 1, 2, 3... instead of self-completing on poll 2!
+        let mut saw_challenge = false;
+        for poll in 1..=5 {
+            let step = BridgeEngine::evaluate_verify_poll_step(
+                &visible_widget_page,
+                &status_200,
+                false,
+                saw_challenge,
+            );
+            assert_eq!(
+                step.connection_result, None,
+                "poll {poll} must keep waiting while visible Turnstile widget is unresolved"
+            );
+            assert!(step.saw_challenge);
+            assert!(step.challenge_active);
+            assert_eq!(step.observation, "widget");
+            saw_challenge = step.saw_challenge;
+        }
+
+        // 2. If user closes the verification window while the visible widget is still active, report `Some(false)`:
+        let closed_while_widget = BridgeEngine::evaluate_verify_poll_step(
+            &visible_widget_page,
+            &status_200,
+            true,
+            saw_challenge,
+        );
+        assert_eq!(closed_while_widget.connection_result, Some(false));
+
+        // 3. Once the user completes Turnstile and the widget hides/collapses (`forum_with_idle_widget`)
+        // or the document transitions to an unchallenged rendered forum (`forum: true`), complete cleanly (`Some(true)`):
+        let idle_widget_forum = json!({
+            "forum": true,
+            "hasPreload": true,
+            "reason": "forum_with_idle_widget"
+        });
+        let passed_idle = BridgeEngine::evaluate_verify_poll_step(
+            &idle_widget_forum,
+            &status_200,
+            false,
+            saw_challenge,
+        );
+        assert_eq!(passed_idle.connection_result, Some(true));
+        assert!(!passed_idle.challenge_active);
+        assert_eq!(passed_idle.observation, "forum_with_idle_widget");
+
+        let clean_forum = json!({
+            "forum": true,
+            "hasPreload": true
+        });
+        let passed_clean = BridgeEngine::evaluate_verify_poll_step(
+            &clean_forum,
+            &status_200,
+            false,
+            saw_challenge,
+        );
+        assert_eq!(passed_clean.connection_result, Some(true));
+        assert!(!passed_clean.challenge_active);
+        assert_eq!(passed_clean.observation, "forum");
     }
 
     #[cfg(target_os = "macos")]

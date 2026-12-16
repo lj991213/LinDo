@@ -105,14 +105,15 @@ test('a rendered desktop forum returns to the composer even after bootstrap node
   const hidden = {closest: selector => selector === '[hidden]' ? {} : null};
   const empty = {
     closest: () => null, matches: selector => selector === '.cf-turnstile',
-    children: [], getBoundingClientRect: () => ({height:0}),
+    children: [], getBoundingClientRect: () => ({width:0, height:0}),
   };
-  const active = {...empty, getBoundingClientRect: () => ({height:65})};
+  const visibleChild = {matches: () => false, closest: () => null};
+  const active = {...empty, children: [visibleChild], getBoundingClientRect: () => ({width:300, height:65})};
   assert.equal(inspect(doc(), null).forum, true);
   assert.equal(inspect(doc({widgets:[hidden]}), null).forum, true);
   assert.equal(inspect(doc({widgets:[empty]}), null).forum, true);
-  for (const node of [active, {...empty, matches: () => false}, {...empty, shadowRoot:{}},
-    {...empty, children:[{matches:() => false, closest:() => null}]}]) {
+  for (const node of [active, {...active, children: [], matches: () => false}, {...active, children: [], shadowRoot:{}},
+    {...active, children:[visibleChild]}]) {
     assert.equal(inspect(doc({widgets:[empty, node]}), null).challenge, true);
   }
   assert.equal(inspect(doc({widgets:[hidden, active]}), null).challenge, true);
@@ -140,6 +141,11 @@ test('desktop verification distinguishes rendered categories and hidden frames f
     const dom = new JSDOM('<header class="d-header"></header><main id="main-outlet"><div class="' + content +
       '"></div></main>' + widget, {url:'https://linux.do/categories', runScripts:'outside-only'});
     try {
+      // JSDOM has no layout engine (defaults all elements to 0x0); give Turnstile iframes realistic
+      // intrinsic browser dimensions while leaving CSS display/visibility checks to getComputedStyle.
+      dom.window.HTMLIFrameElement.prototype.getBoundingClientRect = () => ({
+        width: 300, height: 65, top: 0, left: 0, right: 300, bottom: 65, x: 0, y: 0, toJSON() {}
+      });
       const status = dom.window.eval('(' + probe + ')')(dom.window.document, null);
       assert.equal(status.forum === true, passed, content + ' ' + widget);
       assert.equal(status.challenge === true, !passed);

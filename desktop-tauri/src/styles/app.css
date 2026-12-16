@@ -2939,17 +2939,25 @@ html.lindo-theme-lightweight :is(.lindo-feature-row,.lindo-feature-icon,.lindo-f
   border-radius: 4px !important;
 }
 
-/* Post user signature (`user_signature`) — hard 68px height cap & static animation downgrade */
+/* Post user signature (`user_signature`) — hard 68px height cap, GPU compositing & offscreen/scroll auto-pause */
 .lindo-post-signature {
   margin-top: 10px;
   padding-top: 7px;
   max-height: 68px;
   overflow: hidden;
+  contain: layout paint style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
   border-top: 0.5px solid var(--hairline-soft);
   color: var(--ink-tertiary);
   font-size: 12px;
   line-height: 1.45;
   word-break: break-word;
+}
+.lindo-post-signature * {
+  filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
 }
 .lindo-post-signature p {
   margin: 0;
@@ -2969,6 +2977,8 @@ html.lindo-theme-lightweight :is(.lindo-feature-row,.lindo-feature-icon,.lindo-f
   object-fit: contain;
   display: inline-block;
   vertical-align: middle;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 .lindo-post-signature img.emoji {
   width: 15px;
@@ -2980,7 +2990,12 @@ html.lindo-theme-lightweight :is(.lindo-feature-row,.lindo-feature-icon,.lindo-f
   max-height: 58px;
   max-width: 100%;
   height: auto;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
+html.lindo-window-inactive .lindo-post-signature *,
+html.lindo-scrolling .lindo-post-signature *,
+.lindo-post-signature[data-sig-offscreen="1"] *,
 .lindo-post-signature--static,
 .lindo-post-signature--static * {
   animation: none !important;

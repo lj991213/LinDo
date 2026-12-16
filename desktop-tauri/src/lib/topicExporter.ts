@@ -675,11 +675,19 @@ function normalizePrintFragmentHtml(rawHtml: string, baseOrigin: string): string
   doc.querySelectorAll("script, style, button[data-copy-code], [data-copy-code]").forEach((n) =>
     n.remove()
   );
+  // Strip responsive `<picture><source>` candidates so HiDPI / Retina print engines cannot pick
+  // raw `https://linux.do/...` URLs from `<source srcset>` over the sanitized `<img src>`.
+  doc.querySelectorAll("picture source, source[srcset], source[data-srcset]").forEach((s) =>
+    s.remove()
+  );
   doc.querySelectorAll("a.lightbox").forEach((lb) => {
     const meta = lb.querySelector(".meta");
     if (meta) meta.remove();
   });
   doc.querySelectorAll("img").forEach((img) => {
+    img.removeAttribute("srcset");
+    img.removeAttribute("sizes");
+    img.removeAttribute("data-srcset");
     const src =
       img.getAttribute("data-full-src") ||
       img.getAttribute("data-canonical-src") ||
@@ -705,6 +713,20 @@ function normalizePrintFragmentHtml(rawHtml: string, baseOrigin: string): string
       return;
     }
     img.setAttribute("src", finalSrc);
+  });
+  doc.querySelectorAll("video[poster]").forEach((video) => {
+    const poster = video.getAttribute("poster") || "";
+    if (!poster) return;
+    const normalizedPoster = normalizeExportUrl(poster, baseOrigin);
+    const shortPoster = getCachedUploadShortUrl(normalizedPoster) || normalizedPoster;
+    const cachedPoster =
+      getCachedForumMediaBlobUrl(shortPoster) || getCachedForumMediaBlobUrl(normalizedPoster);
+    const finalPoster = cachedPoster || shortPoster;
+    if (needsSameOriginMediaBridge(finalPoster)) {
+      video.removeAttribute("poster");
+    } else {
+      video.setAttribute("poster", finalPoster);
+    }
   });
   doc.querySelectorAll("a[href]").forEach((a) => {
     const href = a.getAttribute("href") || "";
