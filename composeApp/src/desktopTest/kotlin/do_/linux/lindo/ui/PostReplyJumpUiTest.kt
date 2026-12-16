@@ -83,8 +83,14 @@ class PostReplyJumpUiTest {
         LinuxDoRepository.clearAllLocalCaches()
         LinuxDoRepository.clearChallengeCooldown()
         LinuxDoRepository.clearTransientRateLimit()
+        do_.linux.lindo.core.network.NetworkPolicyEngine.resetForTesting()
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.enabled = false
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.verifying = false
+        do_.linux.lindo.core.network.NetworkRecoveryPolicy.androidEnabled = false
+        do_.linux.lindo.core.network.NetworkRecoveryPolicy.androidVerifying = false
         ScreenTrackEngine.resetSessionState()
         UserPresenceService.setAppForeground(true)
+        edt { BackNavigationBridge.resetForTest() }
     }
 
     private fun <T> edt(block: () -> T): T {
@@ -271,6 +277,7 @@ class PostReplyJumpUiTest {
                     true
                 }.getOrDefault(false)
             }
+            LinuxDoRepository.clearTransientRateLimit()
             edt { onAllNodesWithContentDescription("发送").onLast().performClick() }
 
             // Composer closes and inline reply under #2 expands & highlights!
@@ -404,6 +411,7 @@ class PostReplyJumpUiTest {
                     true
                 }.getOrDefault(false)
             }
+            LinuxDoRepository.clearTransientRateLimit()
             edt { onAllNodesWithContentDescription("发送").onLast().performClick() }
 
             // Must land cleanly on newly appended tail floor #16 with highlight active!
@@ -512,6 +520,7 @@ class PostReplyJumpUiTest {
                     true
                 }.getOrDefault(false)
             }
+            LinuxDoRepository.clearTransientRateLimit()
             edt { onAllNodesWithContentDescription("发送").onLast().performClick() }
 
             waitUntil(timeoutMillis = 6_000L) {
@@ -656,6 +665,7 @@ class PostReplyJumpUiTest {
                     true
                 }.getOrDefault(false)
             }
+            LinuxDoRepository.clearTransientRateLimit()
             edt { onAllNodesWithContentDescription("发送").onLast().performClick() }
 
             // Filter must reset to ALL (all #1..#5 restored + #6 appended) and #6 must be displayed & highlighted!
@@ -779,6 +789,7 @@ class PostReplyJumpUiTest {
                     true
                 }.getOrDefault(false)
             }
+            LinuxDoRepository.clearTransientRateLimit()
             edt { onAllNodesWithContentDescription("发送").onLast().performClick() }
 
             // Must force-expand #2's inline list, preserve existing #3, AND highlight new #5!
@@ -1029,6 +1040,7 @@ class PostReplyJumpUiTest {
                     true
                 }.getOrDefault(false)
             }
+            LinuxDoRepository.clearTransientRateLimit()
             edt { onAllNodesWithContentDescription("发送").onLast().performClick() }
 
             // ALL THREE replies must be present & visible: older #11, older #14, AND fresh #21!

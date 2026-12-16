@@ -749,7 +749,8 @@ function normalizeImageAnchors(doc: Document): void {
       anchor.querySelector<HTMLImageElement>("img");
     if (img) {
       anchor.querySelectorAll(".meta").forEach((m) => m.remove());
-      anchor.replaceWith(img);
+      const picture = img.closest("picture");
+      anchor.replaceWith(picture && anchor.contains(picture) ? picture : img);
     } else if (!hasVisibleAnchorText(anchor)) {
       anchor.remove();
     }
@@ -767,7 +768,8 @@ function normalizeImageAnchors(doc: Document): void {
     const imgCanonical = img.getAttribute("data-canonical-src") || img.getAttribute("src") || "";
     if (isDirectImageAssetHref(href) || (href && resolveForumAssetUrl(href) === imgCanonical)) {
       anchor.querySelectorAll(".meta").forEach((m) => m.remove());
-      anchor.replaceWith(img);
+      const picture = img.closest("picture");
+      anchor.replaceWith(picture && anchor.contains(picture) ? picture : img);
     } else {
       anchor.setAttribute("data-image-link", "1");
     }
@@ -1259,6 +1261,44 @@ export function prepareCookedHtml(
           }
         } else {
           el.setAttribute("src", resolved);
+        }
+      }
+      const rawSrcset = (el.getAttribute("srcset") || "").trim();
+      if (rawSrcset && el.parentElement?.tagName === "PICTURE") {
+        const candidates: Array<{ url: string; descriptor: string }> = [];
+        for (const [, candUrl, desc] of rawSrcset.matchAll(
+          /(?:^|,\s*)(\S+?)(?:\s+(\d*\.?\d+[wx])\s*(?=,|$)|(?=,\s|$))/g
+        )) {
+          if (candUrl) {
+            candidates.push({
+              url: resolveForumAssetUrl(candUrl),
+              descriptor: desc ? ` ${desc}` : "",
+            });
+          }
+        }
+        if (candidates.length > 0) {
+          const requiresBridge = candidates.some((c) => needsSameOriginMediaBridge(c.url));
+          if (requiresBridge) {
+            const hasMediaQuery = Boolean((el.getAttribute("media") || "").trim());
+            if (hasMediaQuery) {
+              const best = resolveForumAssetUrl(largestSrcsetUrl(rawSrcset) || candidates[0].url);
+              const cachedBlob = getCachedForumMediaBlobUrl(best);
+              if (cachedBlob) {
+                el.setAttribute("srcset", cachedBlob);
+              } else {
+                el.removeAttribute("srcset");
+                el.setAttribute("data-lindo-srcset", best);
+              }
+            } else {
+              // Plain responsive density `<source>` on protected `linux.do` origin: sibling `<img>` bridges cleanly.
+              el.removeAttribute("srcset");
+            }
+          } else {
+            el.setAttribute(
+              "srcset",
+              candidates.map((c) => `${c.url}${c.descriptor}`).join(", ")
+            );
+          }
         }
       }
     }

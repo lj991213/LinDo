@@ -49,6 +49,19 @@ class SavedAccountsRegressionTest {
         assertNull(SavedAccounts.profileForActiveLogin("invalid", "_t=test-alice", "_t=test-alice", null))
     }
 
+    @Test fun oldInactiveAccountCannotReintroduceBrowserCookiesWhenSwitched() = runTest {
+        authenticate("alice")
+        SavedAccounts.beginAdd()
+        authenticate("bob")
+        val legacy = stored.replace("_t=test-alice", "_t=test-alice; _rt=once; cf_clearance=old; cf_chl_rc_i=1; _cfuvid=id")
+        assertTrue(legacy.contains("cf_clearance=old"))
+        SavedAccounts.configure(legacy) { stored = it }
+        assertFalse(stored.contains("cf_clearance"))
+        assertTrue(SavedAccounts.switchTo("alice"))
+        assertEquals("_t=test-alice; _forum_session=forum-alice", browserCookies)
+        assertEquals("alice", UserApiKeyAuthManager.currentUser?.username)
+    }
+
     @Test fun addSwitchAndReturnKeepCredentialsDraftsAndReadingSeparate() = runTest {
         authenticate("alice")
         LinuxDoRepository.restoreReadTopics("100:7")

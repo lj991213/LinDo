@@ -270,10 +270,45 @@ select:disabled {
 .lindo-split-pane-inner {
   transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
+.lindo-side-rail-shell {
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out;
+}
+.lindo-side-rail-inner {
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lindo-sidebar-toggle-btn {
+  transition:
+    left 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+.lindo-topbar-inset {
+  padding-left: max(20px, var(--lindo-topbar-left-inset, 0px));
+  transition: padding-left 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lindo-feed-topbar-row {
+  padding-left: var(--lindo-feed-topbar-extra-left, 0px);
+  transition: padding-left 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lindo-reader-header-track {
+  padding-left: calc(12px + var(--lindo-reader-topbar-extra-left, 0px));
+  transition: max-width 260ms cubic-bezier(0.22, 1, 0.36, 1), padding-left 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lindo-open-topics-topbar-inset {
+  padding-left: var(--lindo-open-topics-left-inset, 0px);
+  transition: padding-left 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lindo-right-pane-topbar-inset {
+  padding-left: max(16px, var(--lindo-right-pane-left-inset, 0px));
+  transition: padding-left 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 .lindo-feed-centered-track,
 .lindo-reader-header-track {
   width: 100%;
   margin-inline: auto;
+}
+.lindo-feed-centered-track {
   transition: max-width 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .lindo-split-pane--dragging,
@@ -282,6 +317,13 @@ select:disabled {
 .lindo-split-pane--dragging .lindo-reader-header-track,
 html.lindo-reduce-motion .lindo-split-pane,
 html.lindo-reduce-motion .lindo-split-pane-inner,
+html.lindo-reduce-motion .lindo-side-rail-shell,
+html.lindo-reduce-motion .lindo-side-rail-inner,
+html.lindo-reduce-motion .lindo-sidebar-toggle-btn,
+html.lindo-reduce-motion .lindo-topbar-inset,
+html.lindo-reduce-motion .lindo-feed-topbar-row,
+html.lindo-reduce-motion .lindo-open-topics-topbar-inset,
+html.lindo-reduce-motion .lindo-right-pane-topbar-inset,
 html.lindo-reduce-motion .lindo-feed-centered-track,
 html.lindo-reduce-motion .lindo-reader-header-track {
   transition: none !important;
@@ -289,6 +331,13 @@ html.lindo-reduce-motion .lindo-reader-header-track {
 @media (prefers-reduced-motion: reduce) {
   .lindo-split-pane,
   .lindo-split-pane-inner,
+  .lindo-side-rail-shell,
+  .lindo-side-rail-inner,
+  .lindo-sidebar-toggle-btn,
+  .lindo-topbar-inset,
+  .lindo-feed-topbar-row,
+  .lindo-open-topics-topbar-inset,
+  .lindo-right-pane-topbar-inset,
   .lindo-feed-centered-track,
   .lindo-reader-header-track {
     transition: none !important;
@@ -1248,7 +1297,9 @@ html:not(.dark) .lindo-cooked img.lindo-img-loading {
   background: var(--card-surface);
   cursor: pointer;
 }
-.lindo-cooked img[data-lindo-icon-error="1"] {
+.lindo-cooked img[data-lindo-icon-error="1"],
+.lindo-post-signature img[data-lindo-icon-error="1"],
+.lindo-post-signature[hidden] {
   display: none !important;
 }
 

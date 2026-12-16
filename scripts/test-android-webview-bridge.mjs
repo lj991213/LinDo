@@ -443,3 +443,35 @@ test("transitioning from empty guest csrfOwner to authenticated csrfOwner invali
   assert.ok(postCall);
   assert.equal(postCall.opts.headers["X-CSRF-Token"], "authed_csrf");
 });
+
+test('after a VPN switch the verification probe checks the new route once without replaying the blocked operation', async () => {
+  const activity = readFileSync(
+    new URL('../composeApp/src/androidMain/kotlin/do_/linux/lindo/MainActivity.kt', import.meta.url), 'utf8'
+  );
+  const probe = activity.split('private suspend fun probeOriginApiHealthInVerifyWebView(')[1]
+    .split('"""')[1].replaceAll('$slotId', 'test').replaceAll('$afterVpnChange', 'true');
+  for (const [status, body, headers, challenged, token] of [
+    [200, '{"csrf":"fresh"}', {}, false, 'fresh'],
+    [200, '<html>forum</html>', {}, false, ''],
+    [403, 'blocked', { 'cf-mitigated': 'challenge' }, true, ''],
+    [403, '<html>_cf_chl_opt</html>', { 'content-type': 'text/html' }, true, ''],
+    [403, 'denied', { 'content-type': 'text/html' }, false, ''],
+    [404, 'missing', {}, false, ''],
+    [429, 'please wait', { 'content-type': 'text/html', 'retry-after': '60' }, false, '']
+  ]) {
+    const env = createBridgeEnv({ fetchImpl: async () => new Response(body, { status, headers }) });
+    assert.equal(vm.runInContext(probe, env.context), 'started');
+    await env.advanceTime(100);
+    const result = env.context.__lindoVerifyProbes.test;
+    assert.equal(result.done, true);
+    assert.equal(result.status, status);
+    assert.equal(result.challenged, challenged);
+    assert.equal(result.csrf, token);
+    assert.deepEqual(env.fetchCalls.map(({ url, opts }) => [url, opts.method]), [
+      ['https://linux.do/session/csrf.json', 'GET']
+    ]);
+  }
+  const wrongOrigin = createBridgeEnv({ origin: 'https://example.org' });
+  assert.equal(vm.runInContext(probe, wrongOrigin.context), 'bad_origin');
+  assert.equal(wrongOrigin.fetchCalls.length, 0);
+});

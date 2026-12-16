@@ -7,7 +7,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /** The platform serializes access and writes the blob atomically to device-only storage. */
-internal class NetworkHistory(raw: String?, now: Long, private val persist: (String) -> Unit) {
+internal class NetworkHistory(raw: String?, now: Long, private val appBuild: Int, private val persist: (String) -> Unit) {
     companion object {
         // A Wi-Fi AP identifier is used only when already available to LinDo. Android
         // may redact it. A network handle alone can be reused after a device reboot.
@@ -28,14 +28,15 @@ internal class NetworkHistory(raw: String?, now: Long, private val persist: (Str
     @Serializable private data class Record(val key: String, val fake: Boolean, val observed: Long, val echSuccess: Boolean? = null) {
         fun fresh(at: Long) = observed > 0 && at >= observed && at - observed < 86_400_000L
     }
-    @Serializable private data class Store(val salt: String, val entries: List<Record>)
+    // Required: legacy files and hints from a different build cannot steer startup.
+    @Serializable private data class Store(val appBuild: Int, val salt: String, val entries: List<Record>)
 
     private fun ByteArray.hex() = joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-    private fun emptyStore() = Store(ByteArray(32).also { SecureRandom().nextBytes(it) }.hex(), emptyList())
+    private fun emptyStore() = Store(appBuild, ByteArray(32).also { SecureRandom().nextBytes(it) }.hex(), emptyList())
     private val hashPattern = Regex("[0-9a-f]{64}")
     private var store = raw?.takeIf { it.length < 16_384 }?.let {
         runCatching { Json.decodeFromString<Store>(it) }.getOrNull()
-    }?.takeIf { hashPattern.matches(it.salt) && it.entries.size <= 16 }?.let { state ->
+    }?.takeIf { it.appBuild == appBuild && hashPattern.matches(it.salt) && it.entries.size <= 16 }?.let { state ->
         state.copy(entries = state.entries.filter { hashPattern.matches(it.key) && it.fresh(now) })
     } ?: emptyStore()
 

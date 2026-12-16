@@ -1,6 +1,9 @@
 package do_.linux.lindo
 
 import do_.linux.lindo.core.network.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class Issue9NetworkHistoryTest {
@@ -8,13 +11,13 @@ class Issue9NetworkHistoryTest {
         var raw = ""
         val now = 1_000_000L
         val identity = "fixture-gateway|dns-fixture"
-        fun restart() = NetworkHistory(raw, now) { raw = it }
+        fun restart() = NetworkHistory(raw, now, 1) { raw = it }
         val history = restart()
         val key = history.key(identity)
         history.record(key, true, now)
         history.success(key, false, now + 1)
         assertFalse(raw.contains("fixture"))
-        assertNotEquals(key, NetworkHistory(null, now) {}.key(identity))
+        assertNotEquals(key, NetworkHistory(null, now, 1) {}.key(identity))
         val restored = restart()
         assertEquals(key, restored.key(identity))
         assertTrue(restored.hint(key, now + 2))
@@ -26,12 +29,30 @@ class Issue9NetworkHistoryTest {
         restored.record(key, false, now + 2)
         assertFalse(restored.hint(key, now + 2))
         repeat(17) { restored.record(restored.key("other-$it"), true, now + 3) }
-        val current = NetworkHistory(raw, now + 4) { raw = it }
+        val current = NetworkHistory(raw, now + 4, 1) { raw = it }
         assertFalse(current.hint(current.key("other-0"), now + 4))
         assertTrue(current.hint(current.key("other-1"), now + 4))
         current.clear()
-        assertFalse(NetworkHistory(raw, now + 4) {}.hint(current.key("other-1"), now + 4))
-        assertFalse(NetworkHistory("{broken", now) {}.hint(key, now))
+        assertFalse(NetworkHistory(raw, now + 4, 1) {}.hint(current.key("other-1"), now + 4))
+        assertFalse(NetworkHistory("{broken", now, 1) {}.hint(key, now))
+    }
+
+    @Test fun upgradeIgnoresOldAndUnversionedHintsBeforeFirstDnsResult() {
+        var raw = ""
+        val first = NetworkHistory(null, 100, 1) { raw = it }
+        val key = first.key("network")
+        first.record(key, true, 100)
+        first.success(key, true, 101)
+        val legacy = JsonObject(Json.parseToJsonElement(raw).jsonObject - "appBuild").toString()
+        for (old in listOf(raw, legacy)) {
+            val upgraded = NetworkHistory(old, 102, 2) { raw = it }
+            assertFalse(upgraded.hint(key, 102))
+            assertNull(upgraded.lastSuccess(key))
+            upgraded.record(upgraded.key("network"), true, 103)
+            val restarted = NetworkHistory(raw, 104, 2) {}
+            assertTrue(restarted.hint(restarted.key("network"), 104))
+            assertNull(restarted.lastSuccess(restarted.key("network")))
+        }
     }
 
     @Test fun connectionIdentityMustBeSpecificAndFailClosedWithoutPermissions() {

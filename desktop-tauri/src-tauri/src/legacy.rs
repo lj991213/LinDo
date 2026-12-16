@@ -214,6 +214,10 @@ pub struct UserPreferences {
     pub reader_paper_mode: String,
     #[serde(default)]
     pub floating_refresh_button: bool,
+    #[serde(default)]
+    pub show_sidebar_toggle_button: bool,
+    #[serde(default)]
+    pub show_top_header_toggle_button: bool,
     #[serde(default = "default_floating_refresh_edge")]
     pub floating_refresh_edge: String,
     #[serde(default = "default_floating_refresh_y_ratio")]
@@ -333,6 +337,8 @@ impl Default for UserPreferences {
             reader_width_mode: default_reader_width_mode(),
             reader_paper_mode: default_reader_paper_mode(),
             floating_refresh_button: false,
+            show_sidebar_toggle_button: false,
+            show_top_header_toggle_button: false,
             floating_refresh_edge: default_floating_refresh_edge(),
             floating_refresh_y_ratio: default_floating_refresh_y_ratio(),
             nav_order: Vec::new(),
@@ -379,6 +385,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub cf_clearance_updated_at_ms: u64,
     #[serde(default)]
+    pub last_clearance_version: String,
+    #[serde(default)]
     pub last_bridge_ua: String,
     #[serde(default)]
     pub client_id: String,
@@ -388,6 +396,9 @@ pub struct PersistedState {
     pub expired_username: Option<String>,
     #[serde(default)]
     pub unread_notifications: i32,
+    // Transient, account-scoped dock contribution. Never restored as a forum notification.
+    #[serde(skip)]
+    pub chat_badge: Option<(i64, i32)>,
     #[serde(default)]
     pub saved_accounts: Vec<SavedAccountEntry>,
     #[serde(default)]
@@ -691,6 +702,28 @@ fn apply_legacy_props(target: &mut PersistedState, props: &HashMap<String, Strin
     }
 }
 
+// Keep this aligned with BridgeEngine::account_cookies_to_restore. The browser
+// owns transient cookies, including partitioned clearance and single-use _rt.
+pub fn account_cookie_snapshot(raw: &str) -> String {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|pair| pair.split_once('=').is_some_and(|(name, value)| {
+            matches!(name.trim(), "_t" | "_forum_session") && !value.trim().is_empty()
+        }))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+impl PersistedState {
+    pub fn retain_account_cookies(&mut self) {
+        self.raw_cookies = account_cookie_snapshot(&self.raw_cookies);
+        self.cf_clearance_updated_at_ms = 0;
+        for account in &mut self.saved_accounts {
+            account.cookies = account_cookie_snapshot(&account.cookies);
+        }
+    }
+}
+
 pub fn snapshot_active_account_state(st: &mut PersistedState) {
     let Some(ref active) = st.current_user else {
         return;
@@ -711,7 +744,7 @@ pub fn snapshot_active_account_state(st: &mut PersistedState) {
     } else {
         st.saved_accounts.push(SavedAccountEntry {
             profile: active.clone(),
-            cookies: st.raw_cookies.clone(),
+            cookies: account_cookie_snapshot(&st.raw_cookies),
             needs_login: false,
             read_floors: st.read_floors.clone(),
             drafts: st.drafts.clone(),
@@ -755,6 +788,7 @@ pub fn apply_logout_state(st: &mut PersistedState, remove_saved: bool) {
     st.current_user = None;
     st.expired_username = None;
     st.unread_notifications = 0;
+    st.chat_badge = None;
     st.read_floors.clear();
     st.drafts.clear();
     st.pinned_topics.clear();
@@ -810,19 +844,7 @@ pub fn save_state_to_path(state: &PersistedState, path: &Path) {
     for acct in &mut sanitized.saved_accounts {
         acct.pinned_topics = normalize_pinned_topics(std::mem::take(&mut acct.pinned_topics));
     }
-    sanitized.raw_cookies = sanitized
-        .raw_cookies
-        .split(';')
-        .map(|s| s.trim())
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with("cf_clearance=")
-                && !s.starts_with("__cf")
-                && !s.starts_with("_cf")
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    sanitized.cf_clearance_updated_at_ms = 0;
+    sanitized.retain_account_cookies();
 
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -988,6 +1010,30 @@ mod tests {
         // Switch to Bob: Bob's updated floor 303 preserved
         assert!(apply_switch_saved_account_state(&mut st, "bob").is_some());
         assert_eq!(st.read_floors.get("303"), Some(&9));
+    }
+
+    #[test]
+    fn legacy_and_new_account_snapshots_only_restore_account_cookies() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("tauri_state.json");
+        let mut state: PersistedState = serde_json::from_str("{}").unwrap();
+        assert!(state.last_clearance_version.is_empty());
+        state.current_user = Some(sample_user(1, "alice"));
+        state.raw_cookies = "_t=alice==; cf_clearance=old; _rt=once; _forum_session=session".into();
+        snapshot_active_account_state(&mut state);
+        assert_eq!(state.saved_accounts[0].cookies, "_t=alice==; _forum_session=session");
+        state.saved_accounts[0].cookies.push_str("; __cf_bm=old; _cfuvid=id; cf_chl_rc_i=1");
+        state.last_clearance_version = "test".into();
+        save_state_to_path(&state, &path);
+        let saved: PersistedState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.last_clearance_version, "test");
+        assert!(state.raw_cookies.contains("cf_clearance=old"));
+        state.retain_account_cookies();
+        for restored in [state, saved] {
+            assert_eq!(restored.raw_cookies, "_t=alice==; _forum_session=session");
+            assert_eq!(restored.saved_accounts[0].cookies, restored.raw_cookies);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

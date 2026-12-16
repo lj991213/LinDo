@@ -3,6 +3,7 @@ package do_.linux.lindo
 import do_.linux.lindo.ui.VerificationDialogResult
 import do_.linux.lindo.ui.PlatformSessionRecovery
 import do_.linux.lindo.core.network.AndroidForumRead
+import do_.linux.lindo.core.network.AndroidVerificationPage
 import do_.linux.lindo.core.network.AndroidVerificationTarget
 import do_.linux.lindo.core.network.ForumConnectionStage
 import coil3.disk.directory
@@ -104,6 +105,7 @@ import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.PlatformMediaPicker
 import do_.linux.lindo.core.network.QrLoginManager
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
+import do_.linux.lindo.core.network.accountCookieSnapshot
 import do_.linux.lindo.core.network.sanitizeAndroidWebViewUserAgent
 import do_.linux.lindo.ui.PlatformQrScanner
 import do_.linux.lindo.core.site.LinuxDoSiteRules
@@ -366,32 +368,42 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        private fun clearanceSnapshot(cm: CookieManager, strict: Boolean): Pair<String, List<String>> {
+            val header = runCatching { cm.getCookie("https://linux.do").orEmpty() }
+                .getOrElse { if (strict) throw it else "" }
+            return header to clearanceInfos(cm, strict)
+        }
+
+        private fun clearanceInfos(cm: CookieManager, strict: Boolean): List<String> = runCatching {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.GET_COOKIE_INFO)) {
+                androidx.webkit.CookieManagerCompat.getCookieInfo(cm, "https://linux.do")
+            } else emptyList()
+        }.getOrElse { if (strict) throw it else emptyList() }
+
         /**
-         * Inspects Chromium `CookieManager` before loading a visible site-verification page.
+         * Inspects Chromium `CookieManager` before loading a visible site-verification page or after an upgrade.
          * Logs only non-secret attribute summaries (`cfCount`, `dup`, `challenged`, domain/path/SameSite/Partitioned).
          * If duplicate or already-challenged `cf_clearance` variants exist, expires ALL stale `cf_clearance` variants
          * and flushes before loading the forum page — NEVER touching `_t`/`_forum_session`/`__cf_bm`/`_cfuvid`
          * and NEVER synthesizing a fake `cf_clearance`.
          */
         internal suspend fun sanitizeStaleClearanceCookiesBeforeVerify(
-            purgeIfOnlyChallenged: Boolean = false
+            purgeIfOnlyChallenged: Boolean = false,
+            upgrading: Boolean = false
         ): AndroidVerificationEnginePolicy.ClearanceHygieneReport =
             runOnCookieIo {
                 val cm = currentWebViewCookieManager()
                 cm.setAcceptCookie(true)
-                val rawHeader = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                val rawInfos = if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.GET_COOKIE_INFO)) {
-                    runCatching {
-                        androidx.webkit.CookieManagerCompat.getCookieInfo(cm, "https://linux.do")
-                    }.getOrDefault(emptyList())
-                } else {
-                    emptyList()
+                val (rawHeader, rawInfos) = clearanceSnapshot(cm, strict = upgrading)
+                if (upgrading) {
+                    AndroidVerificationEnginePolicy.clearanceValues(rawHeader, rawInfos)
+                        .forEach { CfClearanceAuthority.noteChallenged(it) }
                 }
                 val report = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
                     rawCookieHeader = rawHeader,
                     rawCookieInfos = rawInfos,
                     isChallenged = CfClearanceAuthority::isChallenged,
-                    purgeIfOnlyChallenged = purgeIfOnlyChallenged
+                    purgeIfOnlyChallenged = upgrading || purgeIfOnlyChallenged
                 )
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
@@ -405,8 +417,7 @@ class MainActivity : ComponentActivity() {
                         // 全程共享 2.5s 总预算，单轮超时或数量未降（含不可删 CHIPS）立即止损，避免阻塞验证页打开。
                         val maxRounds = 5
                         val purgeDeadlineMs = android.os.SystemClock.elapsedRealtime() + 2_500L
-                        var prevRemainingCf = if (report.rawValueCount > 0) report.rawValueCount else Int.MAX_VALUE
-                        var remainingCf = report.rawValueCount
+                        var remainingCf = AndroidVerificationEnginePolicy.ClearanceEntries(rawHeader, rawInfos).count
                         var roundsRun = 0
                         var timedOut = false
                         for (round in 1..maxRounds) {
@@ -429,8 +440,9 @@ class MainActivity : ComponentActivity() {
                                 }
                             } != null
                             runCatching { cm.flush() }
-                            val afterHeader = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                            remainingCf = getAllCookieValues(afterHeader, "cf_clearance").size
+                            val prevRemainingCf = remainingCf
+                            val (afterHeader, afterInfos) = clearanceSnapshot(cm, strict = upgrading)
+                            remainingCf = AndroidVerificationEnginePolicy.ClearanceEntries(afterHeader, afterInfos).count
                             if (!roundCompleted) {
                                 timedOut = true
                                 break
@@ -438,7 +450,6 @@ class MainActivity : ComponentActivity() {
                             if (remainingCf == 0 || remainingCf >= prevRemainingCf) {
                                 break
                             }
-                            prevRemainingCf = remainingCf
                         }
                         CookieSentinel.purgeCfCookiesOnly(domain = "linux.do")
                         CfClearanceAuthority.clearIncumbent()
@@ -452,17 +463,9 @@ class MainActivity : ComponentActivity() {
                 report
             }
 
-        internal suspend fun readCurrentClearanceValues(): List<String> =
+        internal suspend fun readCurrentClearanceValues(strict: Boolean = false): List<String> =
             runOnCookieIo {
-                val cm = currentWebViewCookieManager()
-                val rawHeader = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                val rawInfos = if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.GET_COOKIE_INFO)) {
-                    runCatching {
-                        androidx.webkit.CookieManagerCompat.getCookieInfo(cm, "https://linux.do")
-                    }.getOrDefault(emptyList())
-                } else {
-                    emptyList()
-                }
+                val (rawHeader, rawInfos) = clearanceSnapshot(currentWebViewCookieManager(), strict)
                 AndroidVerificationEnginePolicy.clearanceValues(rawHeader, rawInfos).toList()
             }
 
@@ -750,7 +753,7 @@ class MainActivity : ComponentActivity() {
 
     internal val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val verificationTarget = AndroidVerificationTarget()
-    @Volatile private var verificationPage: Pair<Long, String>? = null
+    @Volatile private var verificationPage: AndroidVerificationPage? = null
     private var lastCompletedVerificationWindow = 0L
     private var passedWebSession: Long? = null
     private val iconManager by lazy { AndroidAppIconManager(this) }
@@ -2195,7 +2198,6 @@ class MainActivity : ComponentActivity() {
                         null
                     )
                 }
-                val remainingCookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
                 verificationPage = null
                 do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl = null
                 clearTempPreVerifyCfBackup()
@@ -2223,11 +2225,7 @@ class MainActivity : ComponentActivity() {
                     remove("read_topic_posts")
                     remove("topic_last_viewed_floors")
                     if (UserApiKeyAuthManager.expiredSessionUsername == null) remove("composer_drafts")
-                    if (remainingCookies.isBlank()) {
-                        remove("raw_cookies")
-                    } else {
-                        putString("raw_cookies", remainingCookies)
-                    }
+                    remove("raw_cookies")
                 }.apply()
             }
         }
@@ -2236,9 +2234,11 @@ class MainActivity : ComponentActivity() {
         PlatformWebLoginHost.webLoginRenderer = { initialUrl, onDismiss, onLoginSuccess, onNoChallenge ->
             val window = remember(initialUrl) { MainActivity.nextModalSessionNonce() }
             val verifying = webPagePurpose(initialUrl) == WebPagePurpose.VERIFICATION
+            val pendingPage = remember(window) {
+                verificationPage?.takeIf { verifying && it.account == UserApiKeyAuthManager.sessionGeneration }
+            }
             val effectiveVerifyPageUrl = remember(window) {
-                do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl
-                    ?: verificationPage?.takeIf { it.first == UserApiKeyAuthManager.sessionGeneration }?.second
+                do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl ?: pendingPage?.url
             }
             AndroidWebLoginModal(initialUrl, onDismiss = {
                 if (verifying) {
@@ -2277,7 +2277,7 @@ class MainActivity : ComponentActivity() {
                     if (cookies.isNotEmpty() && verifySessionGen == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
                         CookieSentinel.syncFromAuthoritativeBrowserCookieString(
                             cookies,
-                            verified = verifying,
+                            verified = true,
                             allowAuthCookies = !verifying || UserApiKeyAuthManager.isAuthorized()
                         )
                     }
@@ -2288,6 +2288,7 @@ class MainActivity : ComponentActivity() {
                 passedWebSession = window
                 onLoginSuccess()
             }, onLaunchFileChooser = ::launchWebFileChooser, verifyPageUrl = effectiveVerifyPageUrl,
+                pendingPage = pendingPage,
                 onOriginReachedWithoutChallenge = {
                     verificationPage = null
                     PlatformSessionRecovery.preferredVerifyPageUrl = null
@@ -2517,6 +2518,7 @@ class MainActivity : ComponentActivity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
             intent.getBooleanExtra("lindo.import_cookies", false)) {
             activityScope.launch {
+                BrowserEnvironmentReset.awaitStartupCookies()
                 importPrivateDebugCookies()
             }
         }
@@ -3275,15 +3277,14 @@ class MainActivity : ComponentActivity() {
             }
             // 通过 shouldInterceptRequest 内存级返回 https://linux.do/__lindo_bridge__ 同源空文档（不发起外部网络请求），
             // 避免联网加载 /about 在 VPN 握手或触发挑战时造成 8s~16s 空转等待与 chrome-error:// 掉源。
-            if (do_.linux.lindo.ech.EchGatewayManager.hasPendingProxyOverride()) {
-                activityScope.launch(Dispatchers.Main.immediate) {
+            activityScope.launch(Dispatchers.Main.immediate) {
+                BrowserEnvironmentReset.awaitStartupCookies()
+                if (do_.linux.lindo.ech.EchGatewayManager.hasPendingProxyOverride()) {
                     do_.linux.lindo.ech.EchGatewayManager.awaitPendingProxyOverride(600L)
-                    if (apiWebView === wv && !isFinishing && !isDestroyed) {
-                        loadBridgeOriginDocument(wv)
-                    }
                 }
-            } else {
-                loadBridgeOriginDocument(wv)
+                if (apiWebView === wv && !isFinishing && !isDestroyed) {
+                    loadBridgeOriginDocument(wv)
+                }
             }
         }.onFailure {
             apiWebView = null
@@ -3976,6 +3977,7 @@ class MainActivity : ComponentActivity() {
             val netSig = activeTransportSignature.ifBlank { "none" }
             return "queueWait=${queueWaitMs}ms readyWait=${readyWaitMs}ms bg=$isBackground fg=${UserPresenceService.isForeground} gen=$observedGen inflight=${pendingHttpCallbacks.size} consecFail=${consecutiveBridgeFailures.get()} net=$netSig"
         }
+        var dispatchedViaVpn: Boolean? = null
         var dispatchedClearances: List<String> = emptyList()
         try {
             if (apiWebView == null && !isFinishing && !isDestroyed) {
@@ -4077,6 +4079,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val liveWv = apiWebView ?: return@withContext "webview_null"
                 verificationWindowAtDispatch = lastCompletedVerificationWindow
+                if (isRead && !isBackground) dispatchedViaVpn = AndroidVerificationPage.vpnState(activeTransportSignature)
                 dispatchedWv = liveWv
                 observedGen = apiWebViewGeneration
                 pendingHttpMeta[reqId] = PendingHttpMeta(
@@ -4359,8 +4362,8 @@ class MainActivity : ComponentActivity() {
                             val read = AndroidForumRead.fromRequest(url, method, headers)
                             val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
                             val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
-                            if (page != null && (topic != null || read?.topic != null || verificationPage?.first != requestAccount)) {
-                                verificationPage = requestAccount to page
+                            if (page != null && (topic != null || read?.topic != null || verificationPage?.account != requestAccount)) {
+                                verificationPage = AndroidVerificationPage(requestAccount, page)
                             }
                             LinuxDoRepository.noteForegroundChallenge429Cooldown(action.remainingMs)
                             val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
@@ -4404,8 +4407,10 @@ class MainActivity : ComponentActivity() {
                     val read = AndroidForumRead.fromRequest(url, method, headers)
                     val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
                     val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl() ?: if (!isRead) "https://linux.do/" else null
-                    if (page != null && (topic != null || read?.topic != null || !isRead || verificationPage?.first != requestAccount)) {
-                        verificationPage = requestAccount to page
+                    if (page != null && (topic != null || read?.topic != null || !isRead ||
+                            verificationPage?.account != requestAccount || verificationPage?.url == page)) {
+                        val readRoute = dispatchedViaVpn.takeIf { read != null && bridgeResult?.first == 403 }
+                        verificationPage = AndroidVerificationPage(requestAccount, page, readRoute)
                     }
                     NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
                     LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
@@ -5158,8 +5163,8 @@ class MainActivity : ComponentActivity() {
                             if (sessionHits >= 2) {
                                 dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it, soft429 = true) }
                             }
-                            if (verificationPage?.first != requestAccount) {
-                                verificationPage = requestAccount to "https://linux.do/"
+                            if (verificationPage?.account != requestAccount) {
+                                verificationPage = AndroidVerificationPage(requestAccount, "https://linux.do/")
                             }
                             LinuxDoRepository.noteForegroundChallenge429Cooldown(action.remainingMs)
                             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
@@ -5174,8 +5179,8 @@ class MainActivity : ComponentActivity() {
                     dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
                     NetworkPolicyEngine.noteForegroundWriteChallenge()
                     ScreenTrackEngine.pauseAndDropForSiteVerification()
-                    if (verificationPage?.first != requestAccount) {
-                        verificationPage = requestAccount to "https://linux.do/"
+                    if (verificationPage?.account != requestAccount) {
+                        verificationPage = AndroidVerificationPage(requestAccount, "https://linux.do/")
                     }
                     NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
                     LinDoDiagnosticLogger.info(
@@ -5328,15 +5333,12 @@ class MainActivity : ComponentActivity() {
     } ?: AuthenticatedUserProfile(userId = 0, username = username, displayName = username)
 
     private fun restoreSessionFromDisk() {
-        val uaUpgraded = restorePart("WebView user agent") {
+        val userAgent = restorePart("WebView user agent") {
             val sanitizedUa = sanitizeAndroidWebViewUserAgent(WebSettings.getDefaultUserAgent(this))
             UserApiKeyAuthManager.customUserAgent = sanitizedUa
             UserApiKeyAuthManager.androidWebViewClientHintsBrand = "Android WebView"
-            val prior = prefs.getString("user_agent", null)
-            val changed = !prior.isNullOrBlank() && prior != sanitizedUa
-            if (changed) prefs.edit().putString("user_agent", sanitizedUa).apply()
-            changed
-        } == true
+            sanitizedUa
+        }
         restorePart("client IDs") {
             val savedClientId = prefs.getString("client_id", null)
             if (!savedClientId.isNullOrBlank()) {
@@ -5357,11 +5359,21 @@ class MainActivity : ComponentActivity() {
             val savedPendingNonce = prefs.getString("pending_rsa_nonce", null)
             UserApiKeyAuthManager.restorePendingPrivateKeyBase64(savedPendingPrivKey, savedPendingNonce, prefs.getLong("pending_rsa_created_at", 0L))
         }
-        val webKitCookies = restorePart("browser cookies") {
+        val browserCookies = restorePart("browser cookies") {
             val cookieManager = MainActivity.currentWebViewCookieManager()
             cookieManager.setAcceptCookie(true)
             cookieManager.getCookie("https://linux.do").orEmpty()
         }.orEmpty()
+        val webKitCookies = restorePart("browser upgrade") {
+            userAgent?.let {
+                BrowserEnvironmentReset.prepareStartupCookies(
+                    applicationContext, browserCookies, it, prefs.getString("user_agent", null)
+                ) {
+                    // Only read metadata on an environment change. The cleanup job rechecks strictly.
+                    clearanceInfos(currentWebViewCookieManager(), strict = false)
+                }
+            }
+        } ?: browserCookies
         clearTempPreVerifyCfBackup()
         sessionRestoreIncomplete = restorePart("active session") {
             val savedApiKey = prefs.getString("api_key", null)
@@ -5402,22 +5414,6 @@ class MainActivity : ComponentActivity() {
             )
             true
         } != true
-        restorePart("browser upgrade") {
-            // 当应用升级或系统 WebView 升级导致 UA 发生变化时，把旧 UA 签发的 cf_clearance 标记为已失效，
-            // 确保后续打开验证窗口不会误信旧票据（并在需要验证时触发多轮清理替换）。
-            if (uaUpgraded) {
-                val staleCfValues = getAllCookieValues(webKitCookies, "cf_clearance")
-                staleCfValues.forEach { CfClearanceAuthority.noteChallenged(it) }
-                if (staleCfValues.isNotEmpty()) {
-                    CookieSentinel.purgeCfCookiesOnly(domain = "linux.do")
-                    LinDoDiagnosticLogger.info(
-                        DiagnosticCategory.NETWORK,
-                        "SiteVerify",
-                        "Marked ${staleCfValues.size} pre-upgrade cf_clearance cookie(s) as challenged after UA change"
-                    )
-                }
-            }
-        }
         restorePart("appearance") {
             // 恢复用户的阅读密度/字号、深色模式、动效与主题色偏好（默认官方黑白黄，标准字号默认 0.92f）
             UserApiKeyAuthManager.uiFontScale = AppAppearance.restoreFontScale(
@@ -5649,7 +5645,7 @@ class MainActivity : ComponentActivity() {
             val editor = prefs.edit()
             val user = UserApiKeyAuthManager.currentUser?.takeIf { it.username != "linuxdo_user" }
             val apiKey = UserApiKeyAuthManager.getApiKey()
-            val mergedCookieHeader = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+            val mergedCookieHeader = accountCookieSnapshot(CookieSentinel.buildCookieHeader(targetHost = "linux.do"))
             if (!rawCookiesUnreadable) {
                 if (mergedCookieHeader.isNotBlank() &&
                     (user != null || !apiKey.isNullOrBlank() || hasCookieNamed(mergedCookieHeader, "_t"))
@@ -5733,7 +5729,7 @@ class MainActivity : ComponentActivity() {
             CookieSentinel.clear()
             CookieSentinel.ingestRawCookieString(accepted.joinToString("; "))
             prefs.clearTransientUnreadable("raw_cookies")
-            prefs.edit().putString("raw_cookies", accepted.joinToString("; ")).apply()
+            prefs.edit().putString("raw_cookies", accountCookieSnapshot(accepted.joinToString("; "))).apply()
             rebuildApiWebView(reason = "debug_cookie_import", force = true)
             withContext(Dispatchers.IO) { LinuxDoRepository.fetchCurrentUserProfile() }
             persistSessionToDisk()
@@ -6478,7 +6474,9 @@ private suspend fun harvestAuthenticatedDomCsrfFromWebView(view: WebView) {
     }
 }
 
-private suspend fun probeOriginApiHealthInVerifyWebView(view: WebView): VerifyOriginApiProbeResult {
+private suspend fun probeOriginApiHealthInVerifyWebView(
+    view: WebView, afterVpnChange: Boolean
+): VerifyOriginApiProbeResult {
     val slotId = java.util.UUID.randomUUID().toString().replace("-", "")
     val launchRes = evaluateJsSuspendOnMain(
         view,
@@ -6507,7 +6505,9 @@ private suspend fun probeOriginApiHealthInVerifyWebView(view: WebView): VerifyOr
                         }
                         var bodyChl = /cf-turnstile|challenges\.cloudflare\.com|_cf_chl_opt|Just a moment/i.test(txt || '');
                         slot.status = r.status || 0;
-                        slot.challenged = cf.indexOf('challenge') >= 0 || ((r.status === 403 || r.status === 429 || r.status === 503) && (bodyChl || ct.indexOf('text/html') >= 0));
+                        // After a route change, a generic HTML error is insufficient to invalidate the ticket.
+                        var challengeBody = bodyChl || (!$afterVpnChange && ct.indexOf('text/html') >= 0);
+                        slot.challenged = cf.indexOf('challenge') >= 0 || ((r.status === 403 || r.status === 429 || r.status === 503) && challengeBody);
                         slot.csrf = (!slot.challenged && r.status >= 200 && r.status < 300) ? csrf : '';
                         slot.done = true;
                     });
@@ -6565,6 +6565,7 @@ internal fun AndroidWebLoginModal(
     onLaunchFileChooser: ((ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean)? = null,
     verifyPageUrl: String? = null,
     downloadClient: () -> okhttp3.OkHttpClient = { attachmentClient(MainActivity.currentWebViewCookieManager()::getCookie) },
+    pendingPage: AndroidVerificationPage? = null,
     onOriginReachedWithoutChallenge: (WebView?) -> Unit = onDismiss
 ) {
     val purpose = remember(initialUrl) { webPagePurpose(initialUrl) }
@@ -6612,6 +6613,11 @@ internal fun AndroidWebLoginModal(
     var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
     var completed by remember(initialUrl) { mutableStateOf(false) }
     var dismissed by remember(initialUrl) { mutableStateOf(false) }
+    val loginFrameLayout = remember(login, context) {
+        if (login) runCatching {
+            context.assets.open("login-frame-layout.js").bufferedReader().use { it.readText() }
+        }.getOrNull() else null
+    }
     var fitLoginPage by remember(initialUrl) { mutableStateOf(false) }
     var loginPageSlow by remember(initialUrl) { mutableStateOf(false) }
     // Monotonic durations only. Never include the login URL, account, OTP or cookie.
@@ -6621,6 +6627,7 @@ internal fun AndroidWebLoginModal(
     var loginRetry by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
     var canRetryLookup by remember(initialUrl) { mutableStateOf(false) }
     var loginHint by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var challengeWidgetBlocked by remember(initialUrl) { mutableStateOf(false) }
     var downloadListener by remember(initialUrl) { mutableStateOf<android.webkit.DownloadListener?>(null) }
 
     val epochGate = remember(initialUrl) { AndroidVerificationEnginePolicy.VerificationEpochGate() }
@@ -6656,9 +6663,9 @@ internal fun AndroidWebLoginModal(
             if (!completed && !dismissed && !settlingToComplete) presentCard = true
         }
     }
-    LaunchedEffect(presentCard, pageError, settlingToComplete) {
+    LaunchedEffect(presentCard, pageError, settlingToComplete, challengeWidgetBlocked) {
         if (!verifying || completed || dismissed) return@LaunchedEffect
-        if (!presentCard && (pageError != null ||
+        if (!presentCard && (pageError != null || challengeWidgetBlocked ||
                 (!settlingToComplete && android.os.SystemClock.elapsedRealtime() - openedAtMs >= 1_200L))) {
             presentCard = true
         }
@@ -6734,7 +6741,7 @@ internal fun AndroidWebLoginModal(
         if (!hasCookieNamed(rawCookies, "_t")) return
         completed = true
         cookieManager.flush()
-        CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies)
+        CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies, verified = true)
         val sessionReadyMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
         val loginTTag = LinDoDiagnosticLogger.secretTag("t", getCookieValue(rawCookies, "_t"))
         val loginRtTag = LinDoDiagnosticLogger.secretTag("rt", getCookieValue(rawCookies, "_rt"))
@@ -6980,6 +6987,7 @@ internal fun AndroidWebLoginModal(
         }
         sawChallenge = false
         challengeFallbackAttempted = false
+        challengeWidgetBlocked = false
         rejectionTracker.onManualReload()
         pendingGatewayFailure.set(null)
         pageError = null
@@ -7091,6 +7099,7 @@ internal fun AndroidWebLoginModal(
     // sets it during layout) never launches a doomed coroutine that gets cancelled on Frame 2 before loadUrl runs.
     webViewRef?.let { view ->
         LaunchedEffect(view, initialUrl, webViewRecreationKey, loadTrigger) {
+            BrowserEnvironmentReset.awaitStartupCookies()
             if (completed || dismissed || circuitBroken) return@LaunchedEffect
             if (NativeWebViewReleaseGuard.isReleased(view)) return@LaunchedEffect
             val loadKey = System.identityHashCode(view) to loadTrigger
@@ -7141,6 +7150,10 @@ internal fun AndroidWebLoginModal(
     val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
     val hasSystemTunnel = echSnap.vpnActive || echSnap.upstreamFakeIpDetected
     val canOfferSystemSwitch = echSnap.active && hasSystemTunnel
+    val canOfferSmartEchSwitch = AndroidVerificationEnginePolicy.canOfferSmartAutoRecovery(
+        echSnap,
+        do_.linux.lindo.core.network.EchRoutingPolicy.mode
+    )
     fun switchToSystemNetworkAndReload() {
         // Wait for EchGatewayManager to finish ProxyController.clearProxyOverride() asynchronously
         // before reloading the WebView so the fresh navigation never hits the dying loopback port.
@@ -7151,13 +7164,34 @@ internal fun AndroidWebLoginModal(
             do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady(timeoutMs = 2_500L)
             sawChallenge = false
             reloadedAfterChallenge = false
+            challengeWidgetBlocked = false
             triggerReload()
         }
+    }
+    fun switchToSmartAutoAndReload() {
+        modalScope.launch {
+            do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(
+                do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO
+            )
+            do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady(timeoutMs = 2_500L)
+            sawChallenge = false
+            reloadedAfterChallenge = false
+            challengeWidgetBlocked = false
+            triggerReload()
+        }
+    }
+    val offerSmartEchOnError = !noChallengePrompted && !circuitBroken && (verifying || login) &&
+        pageError != null && canOfferSmartEchSwitch
+    val effectivePageError = if (offerSmartEchOnError && pageError == LinDoNetworkCopy.CONNECTION_FAILED.text) {
+        AndroidVerificationEnginePolicy.describeDirectFailedWithEchDisabled()
+    } else {
+        pageError
     }
     val effectiveErrorPrimaryLabel = when {
         noChallengePrompted -> "返回原页面"
         circuitBroken && canOfferSystemSwitch -> "切换为跟随系统网络并重试"
         circuitBroken -> "重新加载"
+        offerSmartEchOnError -> "开启智能推荐并重试"
         pageError == LinDoNetworkCopy.CONNECTION_FAILED.text -> LinDoCommonCopy.RETRY.text
         else -> "重新加载"
     }
@@ -7165,15 +7199,18 @@ internal fun AndroidWebLoginModal(
         noChallengePrompted -> ::closePage
         circuitBroken && canOfferSystemSwitch -> ::switchToSystemNetworkAndReload
         circuitBroken -> ::triggerReload
+        offerSmartEchOnError -> ::switchToSmartAutoAndReload
         else -> null
     }
     val effectiveErrorSecondaryLabel = when {
         circuitBroken -> "关闭"
+        offerSmartEchOnError -> LinDoCommonCopy.RETRY.text
         !noChallengePrompted && verifying && pageError != null && canOfferSystemSwitch -> "切换为跟随系统网络"
         else -> null
     }
     val effectiveErrorSecondaryAction: (() -> Unit)? = when {
         circuitBroken -> ::closePage
+        offerSmartEchOnError -> ::triggerReload
         !noChallengePrompted && verifying && pageError != null && canOfferSystemSwitch -> ::switchToSystemNetworkAndReload
         else -> null
     }
@@ -7201,7 +7238,7 @@ internal fun AndroidWebLoginModal(
         echDirectActive = verifying && echSnap.active,
         vpnActive = verifying && hasSystemTunnel,
         onSwitchToSystemNetwork = if (verifying && canOfferSystemSwitch) ::switchToSystemNetworkAndReload else null,
-        errorMessage = pageError,
+        errorMessage = effectivePageError,
         errorPrimaryLabel = effectiveErrorPrimaryLabel,
         onErrorPrimaryAction = effectiveErrorPrimaryAction,
         errorSecondaryLabel = effectiveErrorSecondaryLabel,
@@ -7248,19 +7285,38 @@ internal fun AndroidWebLoginModal(
             if (verifying && do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopHintVisible) {
                 do_.linux.lindo.ui.ChallengeLoopGuidanceNotice(compact = true)
             }
+            val widgetBlockedHint = if ((login || verifying) && challengeWidgetBlocked &&
+                pageError == null && !circuitBroken && !noChallengePrompted
+            ) {
+                AndroidVerificationEnginePolicy.describeChallengeWidgetSubresourceBlocked(
+                    vpnOrProxyActive = hasSystemTunnel,
+                    canEnableSmartEch = canOfferSmartEchSwitch
+                )
+            } else null
             val loadingHint = if (loginPageSlow && isLoading && pageError == null && !imeVisible && !fitLoginPage)
                 "正在加载登录页。也可以返回选择扫码登录。" else null
-            (loginHint ?: loadingHint)?.let { hint ->
+            (widgetBlockedHint ?: loginHint ?: loadingHint)?.let { hint ->
+                val useSmartSwitch = widgetBlockedHint != null && canOfferSmartEchSwitch
+                val useReload = widgetBlockedHint != null && !canOfferSmartEchSwitch
+                val bannerAction: (() -> Unit)? = when {
+                    useSmartSwitch -> ::switchToSmartAutoAndReload
+                    useReload -> ::triggerReload
+                    canRetryLookup -> ({
+                        canRetryLookup = false
+                        loginHint = null
+                        loginRetry += 1
+                    })
+                    else -> null
+                }
                 WebModalInlineBanner(
                     message = hint,
-                    actionLabel = if (canRetryLookup) "重新确认登录" else null,
-                    onAction = if (canRetryLookup) {
-                        {
-                            canRetryLookup = false
-                            loginHint = null
-                            loginRetry++
-                        }
-                    } else null
+                    actionLabel = when {
+                        useSmartSwitch -> "开启智能推荐"
+                        useReload -> "重新加载"
+                        canRetryLookup -> "重新确认登录"
+                        else -> null
+                    },
+                    onAction = bannerAction
                 )
             }
             if (!verifying && !login) {
@@ -7398,8 +7454,14 @@ internal fun AndroidWebLoginModal(
                                     val srcHost = runCatching { Uri.parse(consoleMessage.sourceId().orEmpty()).host.orEmpty() }
                                         .getOrDefault("")
                                         .ifBlank { "inline" }
+                                    val rawMsg = consoleMessage.message().orEmpty()
+                                    if ((verifying || login) && !completed && !dismissed &&
+                                        AndroidVerificationEnginePolicy.isChallengeFramePageLoopingConsoleMessage(rawMsg)
+                                    ) {
+                                        challengeWidgetBlocked = true
+                                    }
                                     val safeMsg = LinDoDiagnosticLogger.redactSecrets(
-                                        consoleMessage.message().orEmpty()
+                                        rawMsg
                                             .replace('\n', ' ')
                                             .replace('\r', ' ')
                                     ).take(200)
@@ -7577,7 +7639,10 @@ internal fun AndroidWebLoginModal(
                                 } else if (login) {
                                     val pageMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
                                     loginPageReadyMs.compareAndSet(-1L, pageMs)
-                                    if (host == "linux.do") probeEvents.trySend(pageMs)
+                                    if (host == "linux.do") {
+                                        loginFrameLayout?.let { script -> runCatching { v.evaluateJavascript(script, null) } }
+                                        probeEvents.trySend(pageMs)
+                                    }
                                     LinDoDiagnosticLogger.info(
                                         DiagnosticCategory.AUTH,
                                         "WebLogin",
@@ -7748,6 +7813,16 @@ internal fun AndroidWebLoginModal(
                                             openedAtMs = openedAtMs,
                                             counter = modalSubresourceNetErrCount
                                         )
+                                        val errCode = error?.errorCode ?: ERROR_UNKNOWN
+                                        val errDesc = runCatching { error?.description?.toString() }.getOrNull()
+                                        if (errCode != ERROR_UNSUPPORTED_SCHEME &&
+                                            AndroidVerificationEnginePolicy.isCriticalChallengeWidgetSubresourceFailure(
+                                                host = request.url?.host,
+                                                description = errDesc
+                                            )
+                                        ) {
+                                            challengeWidgetBlocked = true
+                                        }
                                     }
                                     return
                                 }
@@ -7907,6 +7982,8 @@ internal fun AndroidWebLoginModal(
                         if (isChallenge) {
                             sawChallenge = true
                             epochGate.onJsChallengeObserved(observedEpoch)
+                        } else if (isForum && challengeWidgetBlocked) {
+                            challengeWidgetBlocked = false
                         }
                         if (obj?.optBoolean("widgetVisible") == true) presentCard = true
                         reportPageState(pageState, view)
@@ -7940,6 +8017,17 @@ internal fun AndroidWebLoginModal(
                             }
                             if (circuitBroken || noChallengePrompted) break
                             if (observedEpoch != epochGate.currentEpoch()) break
+                            val recheckRead = effectivePageFinished && !sawChallenge && !hasHealthyCf &&
+                                !challengeFallbackAttempted && pendingPage?.shouldRecheckRead(
+                                    UserApiKeyAuthManager.sessionGeneration, forumUrl,
+                                    NetworkPolicyEngine.currentEffectiveNetworkSignature(),
+                                    writePending = NetworkPolicyEngine.hasUnresolvedForegroundWriteChallenge() ||
+                                        NetworkPolicyEngine.backgroundChallengeTracker.hasUnresolvedWriteChallenges(),
+                                    rateLimited = LinuxDoRepository.isRateLimitedNow() ||
+                                        LinuxDoRepository.hasActiveServerRateLimitWait() ||
+                                        NetworkPolicyEngine.cf429Classifier.isBackingOff() ||
+                                        NetworkPolicyEngine.cf429Classifier.hasPendingRead()
+                                ) == true
                             when (
                                 AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
                                     challengeObserved = sawChallenge,
@@ -7947,7 +8035,8 @@ internal fun AndroidWebLoginModal(
                                     hasHealthyClearance = hasHealthyCf,
                                     challengeFallbackAttempted = challengeFallbackAttempted,
                                     reloadedAfterChallenge = reloadedAfterChallenge,
-                                    freshClearanceRotated = hasFreshRotatedCf
+                                    freshClearanceRotated = hasFreshRotatedCf,
+                                    recheckReadAfterVpnChange = recheckRead
                                 )
                             ) {
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE -> {
@@ -7982,9 +8071,14 @@ internal fun AndroidWebLoginModal(
                                     break
                                 }
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE -> {
-                                    val apiProbe = probeOriginApiHealthInVerifyWebView(view)
+                                    val apiProbe = probeOriginApiHealthInVerifyWebView(view, afterVpnChange = recheckRead)
                                     if (completed || dismissed || webViewRef !== view) return@LaunchedEffect
-                                    if (circuitBroken || noChallengePrompted || observedEpoch != epochGate.currentEpoch()) break
+                                    if (circuitBroken || noChallengePrompted || observedEpoch != epochGate.currentEpoch() ||
+                                        verifyAccount != UserApiKeyAuthManager.sessionGeneration || epochGate.isEpochChallenged(observedEpoch)) break
+                                    if (recheckRead) {
+                                        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
+                                            "Read recovery after VPN change (status=${apiProbe.status}, challenged=${apiProbe.challenged}, hasCsrf=${apiProbe.csrf.isNotBlank()})")
+                                    }
                                     when (
                                         AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
                                             probeStatus = apiProbe.status,
@@ -8152,6 +8246,14 @@ internal fun AndroidWebLoginModal(
                     continue
                 }
                 val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (obj != null && challengeWidgetBlocked) {
+                    val observedState = obj.optString("state")
+                    if ((observedState == "login" && !obj.optBoolean("challengePage", true)) ||
+                        observedState in setOf("settling", "ready", "guest")
+                    ) {
+                        challengeWidgetBlocked = false
+                    }
+                }
                 if (obj != null && (!localOnly || obj.optString("state") == "ready")) {
                     val state = obj.optString("state")
                     canRetryLookup = state in setOf("guest", "lookupChallenge", "denied") || (state == "error" && !obj.has("rateLimitAttempt"))

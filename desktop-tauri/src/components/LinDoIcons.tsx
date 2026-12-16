@@ -319,6 +319,34 @@ export const LINDO_ICON_DEFS = {
       }
     ]
   },
+  "Sidebar": {
+    "viewBox": "0 0 24 24",
+    "category": "lindo-line",
+    "paths": [
+      {
+        "d": "M5 4 H19 C20.1 4 21 4.9 21 6 V18 C21 19.1 20.1 20 19 20 H5 C3.9 20 3 19.1 3 18 V6 C3 4.9 3.9 4 5 4 Z M9.5 4 V20 M5.5 8.5 H7.2 M5.5 12 H7.2 M5.5 15.5 H7.2",
+        "fill": "none",
+        "stroke": "currentColor",
+        "strokeWidth": 1.75,
+        "strokeLinecap": "round",
+        "strokeLinejoin": "round"
+      }
+    ]
+  },
+  "PanelTop": {
+    "viewBox": "0 0 24 24",
+    "category": "lindo-line",
+    "paths": [
+      {
+        "d": "M5 4 H19 C20.1 4 21 4.9 21 6 V18 C21 19.1 20.1 20 19 20 H5 C3.9 20 3 19.1 3 18 V6 C3 4.9 3.9 4 5 4 Z M3 9.5 H21",
+        "fill": "none",
+        "stroke": "currentColor",
+        "strokeWidth": 1.75,
+        "strokeLinecap": "round",
+        "strokeLinejoin": "round"
+      }
+    ]
+  },
   "Heart": {
     "viewBox": "0 0 24 24",
     "category": "lindo-line",
@@ -2276,6 +2304,8 @@ export const LinDoIcons = {
   LayoutCompact: createLinDoIcon("LayoutCompact"),
   PanelLeftClose: createLinDoIcon("PanelLeftClose"),
   PanelLeftOpen: createLinDoIcon("PanelLeftOpen"),
+  Sidebar: createLinDoIcon("Sidebar"),
+  PanelTop: createLinDoIcon("PanelTop"),
   Heart: createLinDoIcon("Heart"),
   HeartFilled: createLinDoIcon("HeartFilled"),
   MessageCircle: createLinDoIcon("MessageCircle"),

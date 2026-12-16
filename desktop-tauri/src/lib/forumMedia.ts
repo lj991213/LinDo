@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { resolveForumAssetUrl } from "./palette";
 import {
@@ -23,6 +23,7 @@ let blobCacheTotalBytes = 0;
 const inFlightFetches = new Map<string, Promise<string | null>>();
 let mediaGeneration = 0;
 const loggedMediaFailures = new Set<string>();
+const loggedSignatureFailures = new Set<string>();
 
 const UPLOAD_SHORT_URL_STORAGE_KEY = "lindo.upload_short_url_cache.v1";
 const MAX_SHORT_URL_CACHE_ENTRIES = 300;
@@ -200,6 +201,7 @@ export function clearForumMediaBlobCache(): number {
   blobCacheTotalBytes = 0;
   inFlightFetches.clear();
   loggedMediaFailures.clear();
+  loggedSignatureFailures.clear();
   return count;
 }
 
@@ -212,12 +214,58 @@ export function getCachedForumMediaBlobUrl(url: string): string | null {
   return hit.url;
 }
 
-export function discardFailedBlob(source: string, failed: string) {
-  const hit = blobUrlCache.get(source);
-  if (!hit || hit.url !== failed) return;
-  blobUrlCache.delete(source);
-  blobCacheTotalBytes = Math.max(0, blobCacheTotalBytes - hit.bytes);
-  URL.revokeObjectURL(hit.url);
+export function discardFailedBlob(source: string, failed?: string) {
+  const cleanSource = resolveForumAssetUrl(source) || source;
+  for (const key of new Set([source, cleanSource])) {
+    if (!key) continue;
+    loggedMediaFailures.delete(key);
+    const hit = blobUrlCache.get(key);
+    if (hit && (!failed || hit.url === failed)) {
+      blobUrlCache.delete(key);
+      blobCacheTotalBytes = Math.max(0, blobCacheTotalBytes - hit.bytes);
+      try {
+        URL.revokeObjectURL(hit.url);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const shortKey = normalizeShortUploadKey(source) || normalizeShortUploadKey(cleanSource);
+  if (shortKey) {
+    hydrateUploadShortUrlCacheOnce();
+    const mapped = uploadShortUrlCache.get(shortKey);
+    if (mapped && (!failed || mapped === failed)) {
+      uploadShortUrlCache.delete(shortKey);
+      loggedMediaFailures.delete(mapped);
+      schedulePersistUploadShortUrlCache();
+    }
+  }
+}
+
+export function reloadDirectImageCache(rawUrl?: string | null, srcset?: string | null): void {
+  if (typeof fetch !== "function") return;
+  const candidates = new Set<string>();
+  const addCandidate = (u?: string | null) => {
+    const trimmed = (u || "").trim();
+    if (!trimmed || (!trimmed.startsWith("https://") && !trimmed.startsWith("http://"))) return;
+    if (needsSameOriginMediaBridge(trimmed)) return;
+    candidates.add(trimmed);
+  };
+  addCandidate(rawUrl);
+  if (srcset) {
+    for (const part of srcset.split(",")) {
+      const token = part.trim().split(/\s+/)[0];
+      if (token) addCandidate(token);
+      if (candidates.size >= 3) break;
+    }
+  }
+  for (const target of candidates) {
+    try {
+      void fetch(target, { mode: "no-cors", cache: "reload", credentials: "omit" }).catch(() => {});
+    } catch {
+      // ignore offline or mocked environments
+    }
+  }
 }
 
 function putCachedForumMediaBlobUrl(url: string, blobUrl: string, byteSize = 0): void {
@@ -393,12 +441,23 @@ export function useForumImageSrc(
 ): string {
   const resolved = rawUrl ? resolveForumAssetUrl(rawUrl) : "";
   const requiresBridge = needsSameOriginMediaBridge(resolved);
+  const lastAttemptRef = useRef<{ url: string; attempt: number }>({ url: resolved, attempt });
 
   const [bridged, setBridged] = useState<{ source: string; src: string }>();
 
   useEffect(() => {
-    if (!resolved || !requiresBridge) return;
-    const syncHit = getCachedForumMediaBlobUrl(resolved);
+    const prev = lastAttemptRef.current;
+    const isManualRetry = prev.url === resolved && attempt > prev.attempt;
+    lastAttemptRef.current = { url: resolved, attempt };
+    if (!resolved) return;
+    if (isManualRetry) {
+      discardFailedBlob(resolved);
+      if (!requiresBridge) {
+        reloadDirectImageCache(resolved);
+      }
+    }
+    if (!requiresBridge) return;
+    const syncHit = isManualRetry ? null : getCachedForumMediaBlobUrl(resolved);
     if (syncHit) {
       setBridged({ source: resolved, src: syncHit });
       return;
@@ -466,7 +525,37 @@ function clearSlow(img: HTMLImageElement) {
 function removeRecovery(img: HTMLImageElement) {
   if (img.nextElementSibling?.matches("button.lindo-retry-image")) img.nextElementSibling.remove();
 }
+
+const signatureSelector = '.lindo-post-signature[data-post-signature="1"]';
+
+function syncSignatureVisibility(signature: HTMLElement) {
+  // A signature can mix text, linked images, <picture> and inline SVG.
+  signature.hidden = !!signature.querySelector('img[data-lindo-icon-error="1"]') &&
+    !signature.textContent?.trim() &&
+    !signature.querySelector('img:not([data-lindo-icon-error="1"]), svg, video, audio');
+}
+
+function hideUnavailableSignatureImage(img: HTMLImageElement, reason: "error" | "timeout" = "error"): boolean {
+  const signature = img.closest<HTMLElement>(signatureSelector);
+  if (!signature) return false;
+  img.dataset.lindoIconError = "1";
+  syncSignatureVisibility(signature);
+  // External image errors don't go through the bridge. Never log the user-controlled path or query.
+  let host = "unknown";
+  try {
+    const url = new URL(img.dataset.canonicalSrc || img.currentSrc || img.src);
+    if (url.protocol === "https:" || url.protocol === "http:") host = url.hostname;
+  } catch { /* Do not log the invalid URL. */ }
+  const key = `host=${host} reason=${reason}`;
+  if (loggedSignatureFailures.size < 12 && !loggedSignatureFailures.has(key)) {
+    loggedSignatureFailures.add(key);
+    diagLog("INFO", "NETWORK", "SignatureImage", `签名图片暂不可用，已收起 · ${key}`);
+  }
+  return true;
+}
+
 function offerRecovery(img: HTMLImageElement) {
+  if (hideUnavailableSignatureImage(img)) return;
   if (!img.parentElement || img.nextElementSibling?.matches("button.lindo-retry-image")) return;
   const button = document.createElement("button");
   button.type = "button";
@@ -481,17 +570,34 @@ function offerRecovery(img: HTMLImageElement) {
     // Preserve the original observer's ownership, the anchor and gallery metadata.
     removeRecovery(img);
     decodeCleanups.get(img)?.();
-    discardFailedBlob(source, img.src);
+    discardFailedBlob(source, img.currentSrc || img.src);
     img.classList.remove("lindo-img-error");
     img.classList.add("lindo-img-loading");
     img.dataset.lindoLoading = "1";
     img.loading = "eager";
+    const savedSrcset = img.getAttribute("srcset");
+    const pictureSources =
+      img.parentElement?.tagName === "PICTURE"
+        ? Array.from(img.parentElement.querySelectorAll<HTMLSourceElement>("source[srcset]")).map(
+            (el) => [el, el.getAttribute("srcset") || ""] as const
+          )
+        : [];
+    if (savedSrcset !== null) img.removeAttribute("srcset");
+    for (const [sourceEl] of pictureSources) {
+      sourceEl.removeAttribute("srcset");
+    }
     if (needsSameOriginMediaBridge(source)) {
       img.dataset.lindoSrc = source;
       img.src = TRANSPARENT_1PX_GIF;
       hydrateImageElement(img);
     } else {
+      reloadDirectImageCache(img.currentSrc || source, savedSrcset);
+      img.removeAttribute("src");
       attachDecodeCleanupOnce(img);
+      for (const [sourceEl, val] of pictureSources) {
+        if (val) sourceEl.setAttribute("srcset", val);
+      }
+      if (savedSrcset) img.setAttribute("srcset", savedSrcset);
       img.src = source;
     }
     watchPending(img);
@@ -522,6 +628,7 @@ function checkVisible(img: HTMLImageElement) {
     if (!img.isConnected) { finishWatching(img); return; }
     if (!img.dataset.lindoSrc && img.complete && img.naturalWidth > 0) markCookedImageLoaded(img);
     else if (!document.hidden && pendingImages.has(img)) {
+      if (hideUnavailableSignatureImage(img, "timeout")) return;
       diagLog("INFO","NETWORK","PostImage", `可见图片仍未完成 · ${img.dataset.lindoSrc ? "bridge" : "direct"} · complete=${img.complete} width=${img.naturalWidth}`);
       offerRecovery(img);
     }
@@ -625,6 +732,7 @@ export function markCookedImageError(img: HTMLImageElement): void {
   img.style.removeProperty("aspect-ratio");
   img.style.removeProperty("--lindo-img-w");
   img.style.removeProperty("--lindo-img-ar");
+  if (hideUnavailableSignatureImage(img)) return;
   // Decorative icons (onebox site-icon/favicon, emoji, avatars) and onebox thumbnails must NEVER
   // blow up into a 160x72 dashed error slab when a remote icon fails to load — hide cleanly instead.
   if (
@@ -742,6 +850,30 @@ function getSharedExternalSkeletonObserver(): IntersectionObserver | null {
 export function observeCookedForumImages(container: HTMLElement | null): () => void {
   if (!container) return () => {};
   const cleanups: Array<() => void> = [];
+  if (container.matches(signatureSelector)) {
+    // Small decorative images skip the skeleton. A late load or a <picture> source
+    // change can still recover a hidden image without starting a retry ourselves.
+    const onSignatureImage = (event: Event) => {
+      const img = event.target;
+      if (!(img instanceof HTMLImageElement) || img.dataset.lindoSrc) return;
+      if (event.type === "error" && !img.dataset.lindoLoading) {
+        hideUnavailableSignatureImage(img);
+      } else if (event.type === "load" && img.dataset.lindoIconError && (img.currentSrc || img.src) !== TRANSPARENT_1PX_GIF) {
+        delete img.dataset.lindoIconError;
+        syncSignatureVisibility(container);
+      }
+    };
+    container.addEventListener("error", onSignatureImage, true);
+    container.addEventListener("load", onSignatureImage, true);
+    cleanups.push(() => {
+      container.removeEventListener("error", onSignatureImage, true);
+      container.removeEventListener("load", onSignatureImage, true);
+    });
+    for (const img of container.querySelectorAll<HTMLImageElement>("img[src]:not([data-lindo-loading]):not([data-lindo-src])")) {
+      if (img.complete && !img.naturalWidth) hideUnavailableSignatureImage(img);
+    }
+    syncSignatureVisibility(container);
+  }
   // Quote expansion restores serialized HTML. Browser callbacks and blob URLs
   // don't survive that round trip, and a failed request must stay manual.
   container.querySelectorAll("button.lindo-retry-image").forEach(node => node.remove());
@@ -794,6 +926,32 @@ export function observeCookedForumImages(container: HTMLElement | null): () => v
       };
       icon.addEventListener("error", onIconError, { once: true });
       cleanups.push(() => icon.removeEventListener("error", onIconError));
+    }
+  }
+
+  // 1c. Hydrate `<picture><source media="..." data-lindo-srcset="...">` (e.g. dark/light adaptive uploads on linux.do)
+  const pendingSources = Array.from(
+    container.querySelectorAll<HTMLSourceElement>("picture > source[data-lindo-srcset]")
+  );
+  for (const sourceEl of pendingSources) {
+    const targetUrl = sourceEl.getAttribute("data-lindo-srcset");
+    if (!targetUrl) continue;
+    const syncHit = getCachedForumMediaBlobUrl(targetUrl);
+    if (syncHit) {
+      sourceEl.setAttribute("srcset", syncHit);
+      sourceEl.removeAttribute("data-lindo-srcset");
+    } else {
+      let cancelled = false;
+      cleanups.push(() => {
+        cancelled = true;
+      });
+      fetchForumMediaBlobUrl(targetUrl).then((blobUrl) => {
+        if (cancelled || !sourceEl.isConnected) return;
+        if (blobUrl && sourceEl.getAttribute("data-lindo-srcset") === targetUrl) {
+          sourceEl.setAttribute("srcset", blobUrl);
+          sourceEl.removeAttribute("data-lindo-srcset");
+        }
+      });
     }
   }
 

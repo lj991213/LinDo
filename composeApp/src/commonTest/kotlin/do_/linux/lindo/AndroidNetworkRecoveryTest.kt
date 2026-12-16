@@ -783,6 +783,42 @@ class AndroidNetworkRecoveryTest {
         }
     }
 
+    @Test fun vpnRead403ThenCellularForumRequiresApiEvidenceBeforeEscalating() {
+        val policy = AndroidVerificationEnginePolicy
+        val url = "https://linux.do/latest"
+        val page = AndroidVerificationPage(7, url, AndroidVerificationPage.vpnState("cell,vpn|tun0|dns"))
+        fun recheck(
+            network: String = "cell|rmnet0|dns", account: Long = 7, target: String = url,
+            write: Boolean = false, limited: Boolean = false
+        ) = page.shouldRecheckRead(account, target, network, write, limited)
+        assertTrue(recheck())
+        assertFalse(recheck("vpn|tun0|other"))
+        assertFalse(recheck("none"))
+        assertFalse(recheck(account = 8))
+        assertFalse(recheck(target = "https://linux.do/"))
+        assertFalse(recheck(write = true))
+        assertFalse(recheck(limited = true))
+        assertFalse(AndroidVerificationPage(7, url).shouldRecheckRead(7, url, "cell|rmnet0|dns", false, false))
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE,
+            policy.evaluateForumDocumentCompletion(false, true, false, false, recheckReadAfterVpnChange = recheck())
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.COMPLETE_AS_HEALTHY_API,
+            policy.decideUnchallengedOriginProbeAction(200, false, true, false)
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ESCALATE_TO_CHALLENGE_ROUTE,
+            policy.decideUnchallengedOriginProbeAction(403, true, false, false)
+        )
+        for (status in listOf(0, 200, 404, 429)) {
+            assertEquals(
+                AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE,
+                policy.decideUnchallengedOriginProbeAction(status, false, false, false)
+            )
+        }
+    }
+
     @Test fun unchallengedForumWithoutClearanceEscalatesOnceToChallengeAndCompletesOnPostTurnstile404() {
         // 1. Normal challenged path (95% case): once a challenge was observed, early-forum completes immediately.
         assertEquals(

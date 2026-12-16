@@ -957,9 +957,17 @@ private fun PostRichContentBody(
                     } else {
                         val context = coil3.compose.LocalPlatformContext.current
                         val imageDensity = androidx.compose.ui.platform.LocalDensity.current.density
-                        val imageRequest = remember(context, url, imageDensity) {
+                        val imageRequest = remember(context, url, imageDensity, attempt) {
                             coil3.request.ImageRequest.Builder(context)
-                                .data(url)
+                                .data(do_.linux.lindo.core.site.LinuxDoSiteRules.withImageRetryParam(url, attempt))
+                                .apply {
+                                    if (attempt > 0) {
+                                        memoryCacheKey(url)
+                                        diskCacheKey(url)
+                                        memoryCachePolicy(coil3.request.CachePolicy.WRITE_ONLY)
+                                        diskCachePolicy(coil3.request.CachePolicy.WRITE_ONLY)
+                                    }
+                                }
                                 .size(coil3.size.Size((560 * imageDensity).toInt(), (360 * imageDensity).toInt()))
                                 .precision(coil3.size.Precision.INEXACT)
                                 .build()
@@ -1934,7 +1942,8 @@ private fun isPostImageAssetUrl(rawUrl: String): Boolean {
         cleanPath.endsWith(".avif") ||
         cleanPath.endsWith(".svg") ||
         rawUrl.contains("/uploads/", ignoreCase = true) ||
-        rawUrl.contains("cdn.ldstatic.com", ignoreCase = true)
+        rawUrl.contains(".ldstatic.com", ignoreCase = true) ||
+        rawUrl.contains("://ldstatic.com", ignoreCase = true)
 }
 
 @Composable
@@ -1978,9 +1987,17 @@ internal fun PostImageLightboxDialog(
     val fullUrl = gallery.fullUrls.getOrElse(currentIndex) { previewUrl }.ifBlank { previewUrl }
     val displayUrl = if (loadOriginalFailed) previewUrl else fullUrl
     val rawCaption = gallery.captions.getOrNull(currentIndex).orEmpty().trim()
-    val fullImageRequest = remember(platformContext, displayUrl) {
+    val fullImageRequest = remember(platformContext, displayUrl, retry) {
         ImageRequest.Builder(platformContext)
-            .data(displayUrl)
+            .data(do_.linux.lindo.core.site.LinuxDoSiteRules.withImageRetryParam(displayUrl, retry))
+            .apply {
+                if (retry > 0) {
+                    memoryCacheKey(displayUrl)
+                    diskCacheKey(displayUrl)
+                    memoryCachePolicy(coil3.request.CachePolicy.WRITE_ONLY)
+                    diskCachePolicy(coil3.request.CachePolicy.WRITE_ONLY)
+                }
+            }
             .size(coil3.size.Size.ORIGINAL)
             .precision(coil3.size.Precision.EXACT)
             .build()

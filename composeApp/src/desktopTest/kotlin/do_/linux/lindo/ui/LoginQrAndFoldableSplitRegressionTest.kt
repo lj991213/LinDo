@@ -484,6 +484,65 @@ class LoginQrAndFoldableSplitRegressionTest {
     fun unfoldedPhoneCanTapLastFeedTopicAndFinalFloor() = verifyEndOfLists(width = 700, height = 740, split = true)
 
     @Test
+    fun tabletPinnedTopicsOpenFromFeedAndStayInLeftPane() = checkSplitPins(1150, 720, 0.40f)
+
+    @Test
+    fun foldablePinnedTopicsOpenFromFeedAndStayInLeftPane() = checkSplitPins(680, 760, 0.38f)
+
+    private fun checkSplitPins(width: Int, height: Int, fraction: Float) =
+        runDesktopComposeUiTest(width = width, height = height) {
+            isAndroidRuntimeOverrideForTest = true
+            UserApiKeyAuthManager.uiSplitFraction = fraction
+            val pins = do_.linux.lindo.core.site.PinnedTopicsStore
+            pins.resetForTest()
+            try {
+                UserApiKeyAuthManager.onSessionAuthenticated(
+                    AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                    rawCookies = "_t=valid_session_cookie"
+                )
+                setContent { LinDoApp(systemAnimationsEnabled = false) }
+                waitForText("折叠屏沉浸阅读测试主帖")
+                edt {
+                    onNodeWithTag("home_top_pinned_topics_btn").assertIsDisplayed()
+                    onNodeWithTag("side_rail_pin_btn").assertDoesNotExist()
+                    onAllNodesWithText("折叠屏沉浸阅读测试主帖").onFirst().performClick()
+                }
+                waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+                edt { onNodeWithTag("reader_pin_btn").assertIsDisplayed().performClick() }
+                waitForIdle()
+                edt {
+                    onNodeWithTag("home_top_pinned_topics_dot").assertIsDisplayed()
+                    onNodeWithTag("home_top_pinned_topics_btn").performTouchInput { click() }
+                }
+                waitForIdle()
+                edt {
+                    val feed = onNodeWithTag("wide_feed_pane_container").fetchSemanticsNode().boundsInRoot
+                    val drawer = onNodeWithTag("pinned_topics_drawer").fetchSemanticsNode().boundsInRoot
+                    assertEquals(feed.left, drawer.left, 1f)
+                    assertEquals(feed.right, drawer.right, 1f)
+                    onNodeWithTag("pinned_topic_row_901").assertIsDisplayed()
+                }
+                savePreview("android-split-pins-$width")
+                edt { onNodeWithTag("pinned_topic_row_901").performClick() }
+                waitForIdle()
+                edt {
+                    onNodeWithTag("pinned_topics_drawer").assertDoesNotExist()
+                    onNodeWithTag("reader_pin_btn").assertContentDescriptionEquals("取消固定帖子")
+                    onNodeWithTag("home_top_pinned_topics_btn").performClick()
+                }
+                waitForIdle()
+                edt { onNodeWithTag("pinned_topic_unpin_901").performClick() }
+                waitForIdle()
+                edt {
+                    onNodeWithTag("home_top_pinned_topics_dot").assertDoesNotExist()
+                    onNodeWithTag("reader_pin_btn").assertContentDescriptionEquals("固定帖子")
+                }
+            } finally {
+                pins.resetForTest()
+            }
+        }
+
+    @Test
     fun tabletCanTapLastFeedTopicAndFinalFloor() = verifyEndOfLists(width = 1150, height = 720, split = true)
 
     private fun verifyEndOfLists(width: Int, height: Int, split: Boolean) =

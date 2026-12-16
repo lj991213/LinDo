@@ -610,19 +610,38 @@ async fn save_pinned_topics(
     Ok(normalized)
 }
 
+fn message_badge(st: &PersistedState) -> i32 {
+    let chat = st.chat_badge
+        .filter(|(id, _)| st.current_user.as_ref().is_some_and(|user| user.user_id == *id))
+        .map_or(0, |(_, count)| count);
+    st.unread_notifications.max(0).saturating_add(chat)
+}
+
 #[tauri::command]
 async fn set_unread_badge(
     engine: State<'_, Arc<BridgeEngine>>,
-    count: i32,
+    count: Option<i32>,
+    chat_owner: Option<String>,
+    chat_count: Option<i32>,
 ) -> Result<(), String> {
-    {
+    let badge = {
         let mut st = engine.state.lock().unwrap();
-        if st.unread_notifications != count {
-            st.unread_notifications = count;
-            save_state(&st);
+        if let (Some(owner), Some(chat)) = (chat_owner, chat_count) {
+            let Some(id) = st.current_user.as_ref()
+                .filter(|user| user.username.eq_ignore_ascii_case(&owner))
+                .map(|user| user.user_id)
+            else { return Ok(()) };
+            st.chat_badge = Some((id, chat.max(0)));
         }
-    }
-    engine.set_dock_badge(count).await;
+        if let Some(value) = count {
+            if st.unread_notifications != value {
+                st.unread_notifications = value;
+                save_state(&st);
+            }
+        }
+        message_badge(&st)
+    };
+    engine.set_dock_badge(badge).await;
     Ok(())
 }
 
@@ -3868,9 +3887,15 @@ fn inspect_attachment_payload(
     let head_lower = head_str.to_ascii_lowercase();
     let ct_lower = content_type.to_ascii_lowercase();
     let expected_ext = extract_lowercase_path_ext(expected_filename);
+    let html_mime = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml");
+    let html_document = starts_like_html_document(body_prefix);
 
+    // Diagnostic attachments can quote entire challenge pages. Only inspect page markers
+    // in an error response or an actual HTML document, even for files named *.txt.
     if cf_mitigated.trim().eq_ignore_ascii_case("challenge")
-        || BridgeEngine::looks_like_challenge(&head_str)
+        || head_lower.trim_start().starts_with("error code: 1034")
+        || ((html_mime || html_document || !(200..300).contains(&status))
+            && BridgeEngine::looks_like_challenge(&head_str))
     {
         return Err((
             "challenge".to_string(),
@@ -3925,7 +3950,7 @@ fn inspect_attachment_payload(
         ));
     }
 
-    if ct_lower.contains("text/html") || ct_lower.contains("application/xhtml") {
+    if html_mime {
         if !is_logged_in || looks_like_auth_required_html(&head_str) {
             return Err((
                 "auth_required".to_string(),
@@ -3957,7 +3982,7 @@ fn inspect_attachment_payload(
         ));
     }
 
-    if starts_like_html_document(body_prefix) {
+    if html_document {
         if !is_logged_in || looks_like_auth_required_html(&head_str) {
             return Err((
                 "auth_required".to_string(),
@@ -4261,6 +4286,22 @@ async fn download_attachment_via_http(
         &derived_name,
         snapshot.is_logged_in,
     ) {
+        // Only an unbroken forum-origin chain can be recovered by the forum WebView.
+        // The CDN has its own access controls, including after a short URL redirects.
+        if !send_session && kind == "challenge" {
+            return Ok(SiteAttachmentDownloadResult::err(
+                status,
+                "cdn_challenge",
+                "附件服务器要求单独验证，请在浏览器中打开原链接下载",
+            ));
+        }
+        if !send_session && kind == "auth_required" {
+            return Ok(SiteAttachmentDownloadResult::err(
+                status,
+                "error",
+                "附件服务器拒绝访问，请检查附件链接或访问权限",
+            ));
+        }
         return Ok(SiteAttachmentDownloadResult::err(status, kind, msg));
     }
 
@@ -4344,7 +4385,7 @@ async fn download_and_open_site_attachment(
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_save_dialog_filename(s, "attachment"));
 
-    let snapshot = match engine.attachment_session_snapshot().await {
+    let snapshot = match engine.attachment_session_snapshot(&parsed_url).await {
         Ok(snap) => snap,
         Err(err) => {
             if err.contains("论坛连接尚未恢复") {
@@ -4362,11 +4403,9 @@ async fn download_and_open_site_attachment(
         ));
     }
 
-    let is_forum_origin = parsed_url.host_str().is_some_and(is_linux_do_host);
-
     // Stage 1: For `linux.do` origin URLs, try same-origin WebView fetch first so we leverage
     // the WebView's authentic TLS fingerprint, cookies, `cf_clearance`, and ECH gateway directly.
-    if is_forum_origin && platform_bridge::is_verification_origin(&parsed_url) && snapshot.origin_ready {
+    if platform_bridge::is_verification_origin(&parsed_url) && snapshot.origin_ready {
         if let Ok(wv_res) = engine
             .fetch_site_attachment_via_webview(parsed_url.as_str(), MAX_WEBVIEW_ATTACHMENT_BYTES)
             .await
@@ -4837,7 +4876,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(eng) = handle.try_state::<Arc<BridgeEngine>>() {
-                    let unread = { eng.state.lock().unwrap().unread_notifications };
+                    let unread = message_badge(&eng.state.lock().unwrap());
                     eng.set_dock_badge(unread).await;
                     for arg in startup_args {
                         let lower = arg.to_ascii_lowercase();
@@ -4985,6 +5024,24 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_combines_chat_without_persisting_it_as_a_forum_notification() {
+        let mut st: PersistedState = serde_json::from_value(serde_json::json!({
+            "currentUser": {"userId":42,"username":"reader","displayName":"","avatarTemplate":""},
+            "unreadNotifications": 3
+        })).unwrap();
+        st.chat_badge = Some((42, 5));
+        assert_eq!(message_badge(&st), 8);
+        assert_eq!(BootstrapState::from(&st).unread_notifications, 3);
+        let disk = serde_json::to_value(&st).unwrap();
+        assert!(disk.get("chatBadge").is_none());
+        assert_eq!(message_badge(&serde_json::from_value(disk).unwrap()), 3);
+        st.unread_notifications = 0;
+        assert_eq!(message_badge(&st), 5);
+        st.current_user.as_mut().unwrap().user_id = 43;
+        assert_eq!(message_badge(&st), 0);
+    }
 
     #[test]
     fn bootstrap_uses_display_fields_and_keeps_other_accounts_private() {
@@ -5963,6 +6020,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_cdn_denial_does_not_start_forum_verification_or_save_a_page() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = url::Url::parse(&format!("http://{}/file.txt", server.local_addr().unwrap())).unwrap();
+        let original = validate_site_attachment_url("https://linux.do/uploads/short-url/log.txt").unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let snapshot = bridge::AttachmentSessionSnapshot {
+            cookie_header: "_t=fixture".into(),
+            user_agent: "test".into(),
+            is_logged_in: true,
+            bootstrap_challenged: false,
+            origin_ready: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (response, kind) in [
+            ("200 OK\r\nContent-Type: text/html\r\n\r\n<html><title>Just a moment...</title></html>", "cdn_challenge"),
+            ("403 Forbidden\r\ncf-mitigated: challenge\r\n\r\n", "cdn_challenge"),
+            ("401 Unauthorized\r\n\r\n", "error"),
+        ] {
+            let serve = async {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    buf.push(socket.read_u8().await.unwrap());
+                    assert!(buf.len() < 8192);
+                }
+                assert!(!String::from_utf8(buf).unwrap().contains("_t=fixture"));
+                socket.write_all(format!("HTTP/1.0 {response}").as_bytes()).await.unwrap();
+            };
+            let download = download_attachment_via_http(&client, &target, &original, &snapshot, dir.path());
+            let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve, download)
+            }).await.unwrap();
+            let result = result.unwrap();
+            assert_eq!(result.error_kind.as_deref(), Some(kind));
+            assert!(!should_resolve_short_attachment(&result));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn attachment_connection_error_resolves_zip_once_and_stages_without_cookies() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // Everything stays on loopback. Fail the first CONNECT before TLS (HTTP 0),
@@ -6198,6 +6296,25 @@ mod tests {
         assert_eq!(t1.file_name().unwrap().to_str().unwrap(), "archive (1).tar.gz");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn attachment_logs_can_quote_challenge_html_without_triggering_verification() {
+        let mut log = b"=== Diagnostics ===\n".to_vec();
+        log.resize(3560, b' ');
+        log.extend_from_slice(b"\nHTTP 403 response: <!DOCTYPE html><html><title>Just a moment...</title></html>");
+        assert!(BridgeEngine::looks_like_challenge(&String::from_utf8_lossy(&log)));
+        for mime in ["text/plain; charset=utf-8", "application/octet-stream", ""] {
+            assert_eq!(inspect_attachment_payload(200, mime, "", &log, "report.log.txt", true), Ok(()));
+        }
+        for (mime, header, body) in [
+            ("text/plain", "challenge", log.as_slice()),
+            ("text/html", "", log.as_slice()),
+            ("text/plain", "", b"\xef\xbb\xbf  <!-- edge -->\n<html><title>Just a moment...</title></html>".as_slice()),
+        ] {
+            let (kind, _) = inspect_attachment_payload(200, mime, header, body, "report.txt", true).unwrap_err();
+            assert_eq!(kind, "challenge");
+        }
     }
 
     #[test]

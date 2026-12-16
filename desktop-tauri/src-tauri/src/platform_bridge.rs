@@ -2,6 +2,22 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use tauri::AppHandle;
 
+pub(crate) const COOKIE_OPERATION_SECS: u64 = 6;
+
+/// Only the forum's host and domain cookies belong to this migration. Subdomains
+/// retain their own sessions and their own clearance.
+pub(crate) fn is_forum_clearance(name: &str, domain: &str) -> bool {
+    name == "cf_clearance" && domain.strip_prefix('.').unwrap_or(domain).eq_ignore_ascii_case("linux.do")
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn forum_clearance_paths(cookies: &[cookie::Cookie<'_>]) -> std::collections::BTreeSet<String> {
+    cookies.iter()
+        .filter(|c| is_forum_clearance(c.name(), c.domain().unwrap_or_default()))
+        .map(|c| c.path().unwrap_or("/").to_owned())
+        .collect()
+}
+
 /// Explicit platform capability matrix so shared logic (`bridge.rs`, `lib.rs`) branches on
 /// documented engine capabilities rather than ad-hoc OS checks, keeping macOS, Windows, and Linux
 /// strictly isolated where engines differ while sharing 100% of common logic.
@@ -382,6 +398,24 @@ html, body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearance_paths_include_non_root_variants_and_exclude_accounts_and_subdomains() {
+        let cookies = [
+            ("cf_clearance", "linux.do", "/"),
+            ("cf_clearance", ".linux.do", "/challenge"),
+            ("cf_clearance", "linux.do", "/challenge"),
+            ("cf_clearance", "connect.linux.do", "/oauth"),
+            ("cf_clearance", ".example.org", "/other"),
+            ("_t", "linux.do", "/login"),
+            ("_forum_session", ".linux.do", "/session"),
+            ("__cf_bm", ".linux.do", "/bot"),
+        ].map(|(name, domain, path)| cookie::Cookie::build((name, "test")).domain(domain).path(path).build());
+        assert!(is_forum_clearance("cf_clearance", ".linux.do"));
+        assert!(!is_forum_clearance("cf_clearance", ".connect.linux.do"));
+        assert_eq!(forum_clearance_paths(&cookies), ["/".to_string(), "/challenge".to_string()].into());
+    }
+
 
     #[test]
     fn test_platform_caps_match_target_os() {

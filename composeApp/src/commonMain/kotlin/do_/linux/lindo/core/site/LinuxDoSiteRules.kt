@@ -102,17 +102,38 @@ object LinuxDoSiteRules {
     }
 
     /**
-     * 将相对路径或协议相对路径解析为完整 https URL
+     * 将相对路径、协议相对路径或 Discourse `upload://` 短链解析为完整 https URL；
+     * 保留 `data:` / `blob:` 内联资源，并拒绝将未知非 HTTP 协议误拼接到主站域名下。
      */
     fun resolveUrl(rawUrl: String?): String {
         if (rawUrl.isNullOrBlank()) return ""
         val trimmed = rawUrl.trim()
+        if (trimmed.startsWith("data:", ignoreCase = true) || trimmed.startsWith("blob:", ignoreCase = true)) {
+            return trimmed
+        }
+        if (trimmed.startsWith("upload://", ignoreCase = true)) {
+            val token = trimmed.substring("upload://".length).trimStart('/')
+            return if (token.isNotEmpty()) "$BASE_URL/uploads/short-url/$token" else ""
+        }
         return when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             trimmed.startsWith("//") -> "https:$trimmed"
             trimmed.startsWith("/") -> "$BASE_URL$trimmed"
+            Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(trimmed) -> ""
             else -> "$BASE_URL/$trimmed"
         }
+    }
+
+    fun withImageRetryParam(url: String, attempt: Int): String {
+        if (attempt <= 0) return url
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true) && !trimmed.startsWith("http://", ignoreCase = true)) {
+            return trimmed
+        }
+        val beforeHash = trimmed.substringBefore('#')
+        val hashSuffix = if ('#' in trimmed) "#${trimmed.substringAfter('#')}" else ""
+        val sep = if ('?' in beforeHash) '&' else '?'
+        return "$beforeHash${sep}_r=$attempt$hashSuffix"
     }
 
     /**

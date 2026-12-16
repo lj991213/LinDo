@@ -14,6 +14,7 @@ import { BookmarkReminderModal, ReaderFloorScrubberRail } from "../components/Re
 import { OpenTopicBar } from "../components/OpenTopicBar";
 import { ShortcutGuide } from "../components/ShortcutGuide";
 import { normalizeUserSignatureHtml } from "../components/TopicReaderPane";
+import { prepareCookedHtml } from "../lib/cooked";
 import type { TopicSummary } from "../lib/types";
 
 const sampleTopic = (id: number, title: string): TopicSummary => ({
@@ -187,5 +188,41 @@ describe("v1.1.64 Open Issues (#15, #18, #22, #23, #24) & T2 polish regressions"
     });
     expect(host.textContent).toContain("鼠标侧键收起或展开列表栏");
     expect(host.textContent).toContain("鼠标返回侧键");
+  });
+
+  it("preserves <picture><source media='(prefers-color-scheme: dark)'> in signatures & bridges protected linux.do srcset", () => {
+    const wrappedAdaptiveSig = `
+      <a href="https://cards.example.com/sig.svg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="//cards.example.com/sig-dark.svg" />
+          <img src="https://cards.example.com/sig-light.svg" alt="signature" />
+        </picture>
+      </a>
+    `;
+    const cookedExternal = prepareCookedHtml(wrappedAdaptiveSig);
+    const wrap = document.createElement("div");
+    wrap.innerHTML = cookedExternal;
+    const picture = wrap.querySelector("picture");
+    expect(picture).not.toBeNull();
+    const darkSource = picture?.querySelector("source");
+    expect(darkSource?.getAttribute("media")).toBe("(prefers-color-scheme: dark)");
+    expect(darkSource?.getAttribute("srcset")).toBe("https://cards.example.com/sig-dark.svg");
+    expect(picture?.querySelector("img")?.getAttribute("src")).toBe("https://cards.example.com/sig-light.svg");
+
+    const protectedAdaptiveSig = `
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="/uploads/default/original/1X/sig-dark.svg" />
+        <img src="/uploads/default/original/1X/sig-light.svg" alt="signature" />
+      </picture>
+    `;
+    const cookedProtected = prepareCookedHtml(protectedAdaptiveSig);
+    const protectedWrap = document.createElement("div");
+    protectedWrap.innerHTML = cookedProtected;
+    const protectedSource = protectedWrap.querySelector("picture > source");
+    expect(protectedSource).not.toBeNull();
+    expect(protectedSource?.hasAttribute("srcset")).toBe(false);
+    expect(protectedSource?.getAttribute("data-lindo-srcset")).toBe(
+      "https://linux.do/uploads/default/original/1X/sig-dark.svg"
+    );
   });
 });

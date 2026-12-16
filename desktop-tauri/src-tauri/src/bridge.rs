@@ -1389,6 +1389,7 @@ pub struct BridgeEngine {
     bootstrap_route_generation: AtomicU64,
     session_recovery: Mutex<Option<SessionRecoveryResult>>,
     cookie_lock: Mutex<()>,
+    startup_clearance: OnceCell<()>,
     verify_lock: Mutex<()>,
     account_lock: RwLock<()>,
     nav_lock: RwLock<()>,
@@ -2332,22 +2333,7 @@ impl BridgeRuntime {
 
 impl BridgeEngine {
     pub fn new(mut initial: PersistedState) -> Arc<Self> {
-        // Decouple `_t` (durable session) from `cf_clearance` (ephemeral network/TLS-bound token):
-        // never re-import disk `cf_clearance` across cold restarts or IP/proxy changes!
-        let cleaned_cookies: Vec<String> = initial
-            .raw_cookies
-            .split(';')
-            .map(|s| s.trim())
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.starts_with("cf_clearance=")
-                    && !s.starts_with("__cf")
-                    && !s.starts_with("_cf")
-            })
-            .map(|s| s.to_string())
-            .collect();
-        initial.raw_cookies = cleaned_cookies.join("; ");
-        initial.cf_clearance_updated_at_ms = 0;
+        initial.retain_account_cookies();
 
         let saved_ua = initial.last_bridge_ua.clone();
         Arc::new(Self {
@@ -2357,6 +2343,7 @@ impl BridgeEngine {
             bootstrap_route_generation: AtomicU64::new(0),
             session_recovery: Mutex::new(None),
             cookie_lock: Mutex::new(()),
+            startup_clearance: OnceCell::new(),
             verify_lock: Mutex::new(()),
             account_lock: RwLock::new(()),
             nav_lock: RwLock::new(()),
@@ -3353,6 +3340,104 @@ impl BridgeEngine {
         }
     }
 
+    async fn init_browser(&self) -> Result<(), String> {
+        native_call("init", json!({}), 10).await?;
+        self.refresh_clearance_once(
+            Self::startup_bridge_ua(),
+            || async {
+                let timeout = crate::platform_bridge::COOKIE_OPERATION_SECS;
+                native_call("clearForumClearance", json!({}), timeout).await?;
+                native_call("cookies", json!({ "checkClearance": true }), timeout).await
+            },
+            save_state,
+        ).await;
+        self.inner.lock().unwrap().initialized = true;
+        Ok(())
+    }
+
+    async fn startup_bridge_ua() -> String {
+        // WebView2 may not have a script context on its first about:blank frame.
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            if let Ok(status) = native_call("status", json!({}), 3).await {
+                let ua = status["bridgeUa"].as_str().unwrap_or_default().trim();
+                if !ua.is_empty() && ua != "null" && ua != "undefined" {
+                    return ua.to_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
+    async fn refresh_clearance_once<F>(
+        &self,
+        read_ua: impl std::future::Future<Output = String>,
+        refresh: impl Fn() -> F,
+        persist: impl FnOnce(&PersistedState),
+    ) where F: std::future::Future<Output = Result<Value, String>> {
+        // Warmup, login, account replacement and the web panel can race at startup.
+        // Check the UA before any of them can seed the browser's previous clearance.
+        self.startup_clearance.get_or_init(|| async {
+            let version = crate::network_memory::build_id();
+            let ua = read_ua.await;
+            if !ua.is_empty() {
+                self.inner.lock().unwrap().bridge_ua = ua.clone();
+            }
+            // Build changes invalidate routing hints, but do not prove a live browser
+            // clearance is stale. In particular the first migration has no version stamp.
+            let ua_changed = {
+                let st = self.state.lock().unwrap();
+                !ua.is_empty() && !st.last_bridge_ua.trim().is_empty() && st.last_bridge_ua.trim() != ua
+            };
+            if ua_changed {
+                self.cf_authority.lock().unwrap().reset();
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.raw_cookies = st.raw_cookies.split(';').map(str::trim)
+                        .filter(|pair| !pair.is_empty() && !pair.starts_with("cf_clearance="))
+                        .collect::<Vec<_>>().join("; ");
+                    st.cf_clearance_updated_at_ms = 0;
+                }
+                // Each WebView2 operation has a 6s deadline. Allow both plus scheduling slack,
+                // with one bounded retry before navigation, never after a new ticket can be issued.
+                let budget = Duration::from_secs(2 * crate::platform_bridge::COOKIE_OPERATION_SECS + 2);
+                let confirmed = tokio::time::timeout(budget, async {
+                    for _ in 0..2 {
+                        if let Ok(snapshot) = refresh().await {
+                            if snapshot["cookies"].as_array().is_some_and(|items|
+                                !items.iter().any(Self::is_forum_clearance)) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }).await.unwrap_or(false);
+                if !confirmed {
+                    log::warn!("Startup cookie cleanup not confirmed, retrying next launch");
+                    return;
+                }
+                log::info!("Startup forum clearance refreshed for {version}");
+            }
+            let mut st = self.state.lock().unwrap();
+            if st.last_clearance_version != version || (!ua.is_empty() && st.last_bridge_ua != ua) {
+                st.last_clearance_version = version;
+                if !ua.is_empty() {
+                    st.last_bridge_ua = ua;
+                }
+                persist(&st);
+            }
+        }).await;
+    }
+
+    fn is_forum_clearance(cookie: &Value) -> bool {
+        crate::platform_bridge::is_forum_clearance(
+            cookie["name"].as_str().unwrap_or_default(),
+            cookie["domain"].as_str().unwrap_or_default(),
+        )
+    }
+
     async fn bootstrap_once(&self, force_reload: bool, key: BootstrapKey) -> Result<(), String> {
         let _guard = self.bootstrap_lock.lock().await;
         if self.bootstrap_key() != key {
@@ -3383,32 +3468,13 @@ impl BridgeEngine {
             if let Some(app) = GLOBAL_APP_HANDLE.get() {
                 crate::ech_desktop::notify_ui_ech_updated(app, &ech_snap);
             }
-            native_call("init", json!({}), 10).await?;
-            self.inner.lock().unwrap().initialized = true;
+            self.init_browser().await?;
         }
         #[cfg(windows)]
         if !need_init && !force_reload {
             self.sync_windows_navigation_route();
         }
         self.seed_session_verified(need_init || force_reload).await?;
-
-        let status_obj = native_call("status", json!({}), 5).await.ok();
-        let bridge_ua = status_obj
-            .as_ref()
-            .and_then(|s| s.get("bridgeUa")?.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        // Cloudflare binds `cf_clearance` to the exact User-Agent string.
-        if !bridge_ua.is_empty() {
-            self.inner.lock().unwrap().bridge_ua = bridge_ua.clone();
-            let mut state = self.state.lock().unwrap();
-            if state.last_bridge_ua != bridge_ua {
-                state.last_bridge_ua = bridge_ua;
-                save_state(&state);
-            }
-        }
 
         // A matching URL alone also matches a stalled navigation or HTTP error page.
         if !self.inner.lock().unwrap().verifying {
@@ -3623,7 +3689,7 @@ impl BridgeEngine {
             let has_cf = arr
                 .map(|items| {
                     items.iter().any(|item| {
-                        item.get("name").and_then(|n| n.as_str()) == Some("cf_clearance")
+                        Self::is_forum_clearance(item)
                             && !item
                                 .get("value")
                                 .and_then(|v| v.as_str())
@@ -3874,7 +3940,9 @@ impl BridgeEngine {
                 }
                 let host_only = item.get("hostOnly").and_then(|h| h.as_bool()).unwrap_or(true);
                 if name == "cf_clearance" {
-                    cf_candidates.push((value.to_string(), host_only));
+                    if Self::is_forum_clearance(item) {
+                        cf_candidates.push((value.to_string(), host_only));
+                    }
                     continue;
                 }
                 let is_cf_domain_cookie = matches!(name, "__cf_bm" | "_cfuvid");
@@ -4006,6 +4074,7 @@ impl BridgeEngine {
         if profile.username.is_empty() || profile.username == "linuxdo_user" {
             return;
         }
+        let cookies = crate::legacy::account_cookie_snapshot(&cookies);
         if let Some(existing) = st
             .saved_accounts
             .iter_mut()
@@ -4990,25 +5059,18 @@ impl BridgeEngine {
             }
         }
 
-        // A response from Discourse's identity endpoint can offer re-login without
-        // changing the saved session. Destructive expiry still needs the forum page.
-        // Guard `needed == true` behind `browser_session_token` presence so a cold-start
-        // WKHTTPCookieStore XPC propagation race never flashes a false re-login banner
-        // before `confirm_passive_expiry` seeds `_t` and verifies!
+        // A response from Discourse's identity endpoint can clear a stale re-login hint
+        // immediately on authenticated 200, while `needed == true` is deferred to
+        // `confirm_passive_expiry` -> `observe_guest_session` so an unconfirmed single 404
+        // (or an interrupted pre-verify check) never leaves a false re-login banner stuck.
         if !in_verification && is_logged_in && method_upper == "GET" && url == "https://linux.do/session/current.json" {
             if let Some((username, _)) = self.passive_identity(session_gen, request_navigation) {
-                if let Some(needed) = Self::session_login_hint(&eval_res, &username) {
-                    if !needed {
-                        let key = self.session_recovery_key(session_gen, request_navigation);
-                        let mut rt = self.inner.lock().unwrap();
-                        if rt.writes_paused(key, Instant::now()) { rt.uncertain_session = None; }
-                        drop(rt);
-                        let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": false }));
-                    } else if Self::should_emit_relogin_hint_for_session_denial(
-                        Self::browser_session_token().await.flatten().as_deref(),
-                    ) {
-                        let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": true }));
-                    }
+                if Self::session_login_hint(&eval_res, &username) == Some(false) {
+                    let key = self.session_recovery_key(session_gen, request_navigation);
+                    let mut rt = self.inner.lock().unwrap();
+                    if rt.writes_paused(key, Instant::now()) { rt.uncertain_session = None; }
+                    drop(rt);
+                    let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": false }));
                 }
             }
         }
@@ -6716,8 +6778,7 @@ impl BridgeEngine {
         if matches!(window, SiteWindow::Login | SiteWindow::Otp(_)) {
             self.sync_windows_navigation_route();
         }
-        native_call("init", json!({}), 10).await?;
-        self.inner.lock().unwrap().initialized = true;
+        self.init_browser().await?;
         let needs_user = !matches!(window, SiteWindow::Verification);
         let mut target = match window {
             SiteWindow::Login | SiteWindow::Otp(_) => {
@@ -8010,10 +8071,9 @@ impl BridgeEngine {
     async fn replace_account_cookies_locked(&self, raw_cookies: &str) -> Result<(), String> {
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.verify_coord.lock().unwrap().reset_on_session_change();
-        native_call("init", json!({}), 10).await?;
+        self.init_browser().await?;
         {
             let mut rt = self.inner.lock().unwrap();
-            rt.initialized = true;
             rt.origin_ready = false;
             rt.bootstrap_challenged = false;
             rt.has_browser_rt_cookie = false;
@@ -8295,8 +8355,7 @@ impl BridgeEngine {
         let generation = self.session_generation.load(Ordering::Acquire);
         let initialized = self.inner.lock().unwrap().initialized;
         if !initialized {
-            native_call("init", json!({}), 10).await?;
-            self.inner.lock().unwrap().initialized = true;
+            self.init_browser().await?;
         }
         self.seed_session_verified(true).await?;
         // A queued click must not open a document after the account that requested it has gone.
@@ -8311,7 +8370,22 @@ impl BridgeEngine {
     /// Collects the current read-only attachment cookies (`_t`, `cf_clearance`, `__cf_bm`, `_cfuvid` —
     /// strictly excluding ephemeral `_rt` and mutable `_forum_session` so Rust `reqwest` media downloads
     /// never replay single-use refresh tokens or desync browser session rotation) and exact WebView `User-Agent`.
-    pub async fn attachment_session_snapshot(&self) -> Result<AttachmentSessionSnapshot, String> {
+    pub async fn attachment_session_snapshot(
+        &self,
+        target: &url::Url,
+    ) -> Result<AttachmentSessionSnapshot, String> {
+        // CDN links need neither a forum navigation nor a cookie-store read. A pending
+        // forum challenge must not turn a direct file download into a verification loop.
+        if !crate::platform_bridge::is_verification_origin(target) {
+            let user_agent = self.inner.lock().unwrap().bridge_ua.clone();
+            return Ok(AttachmentSessionSnapshot {
+                cookie_header: String::new(),
+                user_agent,
+                is_logged_in: self.state.lock().unwrap().current_user.is_some(),
+                bootstrap_challenged: false,
+                origin_ready: false,
+            });
+        }
         self.ensure_ready(false).await?;
         let cookies_val = native_call("cookies", json!({}), 10).await.ok();
 
@@ -8336,7 +8410,9 @@ impl BridgeEngine {
                 }
                 let host_only = item.get("hostOnly").and_then(|h| h.as_bool()).unwrap_or(true);
                 if name == "cf_clearance" {
-                    cf_candidates.push((value.to_string(), host_only));
+                    if Self::is_forum_clearance(item) {
+                        cf_candidates.push((value.to_string(), host_only));
+                    }
                     continue;
                 }
                 let is_cf_domain_cookie = matches!(name, "__cf_bm" | "_cfuvid");
@@ -8975,6 +9051,108 @@ mod tests {
         assert!(BridgeEngine::account_cookies_to_restore(&runtime_only, false).is_empty());
     }
 
+    #[tokio::test]
+    async fn app_upgrade_and_first_migration_preserve_live_clearance_and_login() {
+        for (version, ua) in [("", ""), ("", "ua"), ("1.1.64", "ua"), ("1.1.65|preview", "ua")] {
+            let engine = BridgeEngine::new(PersistedState {
+                last_clearance_version: version.into(),
+                last_bridge_ua: ua.into(),
+                raw_cookies: "_t=account; _forum_session=keep; cf_clearance=old_snapshot".into(),
+                ..Default::default()
+            });
+            engine.cf_authority.lock().unwrap().confirm_healthy("browser", now_epoch_ms());
+            engine.refresh_clearance_once(async { "ua".into() },
+                || async { panic!("an app build alone must not delete browser cookies") },
+                |state| {
+                    assert_eq!(state.raw_cookies, "_t=account; _forum_session=keep");
+                    assert_eq!(state.last_clearance_version, crate::network_memory::build_id());
+                }).await;
+            assert_eq!(engine.cf_authority.lock().unwrap().incumbent.as_deref(), Some("browser"));
+            assert_eq!(engine.state.lock().unwrap().last_bridge_ua, "ua");
+        }
+    }
+
+    #[tokio::test]
+    async fn ua_change_waits_for_one_clearance_sweep_and_keeps_new_tickets_on_restart() {
+        let engine = BridgeEngine::new(PersistedState {
+            last_bridge_ua: "old ua".into(), ..Default::default()
+        });
+        let calls = AtomicUsize::new(0);
+        let run = || engine.refresh_clearance_once(async { "ua".into() }, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(json!({"cookies": [
+                {"name": "_t", "domain": "linux.do"},
+                {"name": "__cf_bm", "domain": ".linux.do"},
+                {"name": "cf_clearance", "domain": "connect.linux.do"}
+            ]}))
+        }, |state| assert_eq!(state.last_clearance_version, crate::network_memory::build_id()));
+        tokio::join!(run(), run());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let restarted = BridgeEngine::new(engine.state.lock().unwrap().clone());
+        restarted.refresh_clearance_once(async { "ua".into() }, || async { panic!("same version must keep live clearance") },
+            |_| panic!("no update expected")).await;
+    }
+
+    #[tokio::test]
+    async fn changed_ua_resets_incumbent_and_retries_before_committing_both_markers() {
+        let engine = BridgeEngine::new(PersistedState {
+            last_clearance_version: crate::network_memory::build_id(),
+            last_bridge_ua: "old".into(), ..Default::default()
+        });
+        engine.cf_authority.lock().unwrap().confirm_healthy("old_ticket", now_epoch_ms());
+        engine.state.lock().unwrap().raw_cookies = "_t=keep; cf_clearance=old_ticket; _forum_session=keep".into();
+        let calls = AtomicUsize::new(0);
+        engine.refresh_clearance_once(async { "new".into() }, || async {
+            assert!(!engine.cf_authority.lock().unwrap().has_healthy_incumbent());
+            assert_eq!(engine.state.lock().unwrap().last_bridge_ua, "old");
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("WebView starting".into());
+            }
+            Ok(json!({"cookies": []}))
+        }, |state| {
+            assert_eq!(state.raw_cookies, "_t=keep; _forum_session=keep");
+            assert_eq!(state.last_bridge_ua, "new");
+        }).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.state.lock().unwrap().last_bridge_ua, "new");
+    }
+
+    #[tokio::test]
+    async fn unknown_ua_does_not_drop_tickets_or_overwrite_a_known_ua() {
+        for (previous, observed, expected) in [("old", "", "old"), ("", "new", "new")] {
+            let engine = BridgeEngine::new(PersistedState {
+                last_clearance_version: crate::network_memory::build_id(),
+                last_bridge_ua: previous.into(), ..Default::default()
+            });
+            engine.refresh_clearance_once(async { observed.into() },
+                || async { panic!("no known UA change") }, |_| {}).await;
+            assert_eq!(engine.state.lock().unwrap().last_bridge_ua, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_or_incomplete_clearance_sweep_retries_only_after_restart() {
+        for result in [
+            Err("unavailable".to_string()),
+            Ok(json!({})),
+            Ok(json!({"cookies": [{"name":"cf_clearance", "domain":".linux.do"}]})),
+            Ok(json!({"cookies": [{"name":"cf_clearance", "domain":"linux.do"}]})),
+        ] {
+            let engine = BridgeEngine::new(PersistedState {
+                last_clearance_version: "previous".into(), last_bridge_ua: "previous ua".into(), ..Default::default()
+            });
+            engine.refresh_clearance_once(async { "ua".into() }, || async { result.clone() }, |_| panic!("incomplete")).await;
+            engine.refresh_clearance_once(async { "ua".into() }, || async { panic!("must not sweep during login") }, |_| {}).await;
+            let state = engine.state.lock().unwrap().clone();
+            assert_eq!(state.last_clearance_version, "previous");
+            assert_eq!(state.last_bridge_ua, "previous ua");
+            let restarted = BridgeEngine::new(state);
+            restarted.refresh_clearance_once(async { "ua".into() }, || async { Ok(json!({"cookies": []})) }, |_| {}).await;
+            assert_eq!(restarted.state.lock().unwrap().last_clearance_version, crate::network_memory::build_id());
+        }
+    }
+
     #[test]
     fn server_wait_uses_only_durations_from_a_429_response() {
         let now = 1_700_000_000;
@@ -8995,6 +9173,23 @@ mod tests {
         }
     }
     use super::*;
+
+    #[tokio::test]
+    async fn cdn_attachment_does_not_bootstrap_or_inherit_the_forum_challenge() {
+        let engine = BridgeEngine::new(PersistedState {
+            raw_cookies: "_t=fixture".into(),
+            last_bridge_ua: "test-browser".into(),
+            ..Default::default()
+        });
+        engine.inner.lock().unwrap().bootstrap_challenged = true;
+        let url = url::Url::parse("https://linuxdo-uploads.s3.ldstatic.com/original/4X/report.txt").unwrap();
+        let snapshot = engine.attachment_session_snapshot(&url).await.unwrap();
+        assert_eq!(snapshot.user_agent, "test-browser");
+        assert!(snapshot.cookie_header.is_empty());
+        assert!(!snapshot.bootstrap_challenged && !snapshot.origin_ready);
+        let rt = engine.inner.lock().unwrap();
+        assert!(rt.bootstrap_challenged && !rt.initialized);
+    }
 
     #[test]
     fn attachment_lookup_matches_key_and_only_accepts_trusted_uploads() {

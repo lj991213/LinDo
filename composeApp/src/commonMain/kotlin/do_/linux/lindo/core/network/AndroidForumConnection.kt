@@ -51,6 +51,33 @@ internal class AndroidForumRead private constructor(val url: String, val headers
     }
 }
 
+/** Only a foreground forum GET challenged with 403 can carry a prior route into its modal. */
+internal data class AndroidVerificationPage(
+    val account: Long,
+    val url: String,
+    val read403ViaVpn: Boolean? = null
+) {
+    fun shouldRecheckRead(
+        currentAccount: Long, target: String, network: String, writePending: Boolean, rateLimited: Boolean
+    ): Boolean {
+        if (read403ViaVpn == null || account != currentAccount || url != target || writePending || rateLimited) return false
+        val currentVpn = vpnState(network) ?: return false
+        return read403ViaVpn != currentVpn
+    }
+
+    companion object {
+        // Never keep the interface or DNS addresses in the verification request.
+        fun vpnState(signature: String): Boolean? {
+            val transports = signature.substringBefore('|', "").split(',')
+            return when {
+                "vpn" in transports -> true
+                transports.any { it == "cell" || it == "wifi" || it == "eth" } -> false
+                else -> null
+            }
+        }
+    }
+}
+
 /** The first foreground reader joining a verification round owns the reusable GET response. */
 internal class AndroidVerificationTarget {
     private var round = -1L

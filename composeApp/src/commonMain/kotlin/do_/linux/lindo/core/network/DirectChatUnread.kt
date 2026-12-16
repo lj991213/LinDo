@@ -1,6 +1,5 @@
 package do_.linux.lindo.core.network
 
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -221,15 +220,19 @@ internal fun chatEventMessage(channel: Int, data: JsonElement?): ChatMessage? {
     return parseChatMessage(message, channel)
 }
 
+internal const val CHAT_SNAPSHOT_INTERVAL_MS = 60_000L
+internal const val CHAT_RESUME_AGE_MS = 30_000L
+
 internal fun directChatUnreadUpdates(
     fetch: suspend () -> DirectChatSnapshot?,
     bus: DiscourseMessageBusClient = discourseMessageBus,
     onMessage: (Int, Long, ChatMessage?) -> Unit = { _, _, _ -> },
     initialSnapshot: DirectChatSnapshot? = null,
+    initialAgeMs: Long = 0L,
+    locallyDeferred: () -> Boolean = { false },
     bindWake: ((() -> Unit)?) -> Unit = {}
 ) = flow {
     val changes = Channel<Unit>(Channel.CONFLATED)
-    val alreadyUnread = AtomicBoolean(false)
     val subscriptions = mutableMapOf<String, () -> Unit>()
     bindWake { changes.trySend(Unit) }
     fun applySnapshot(snapshot: DirectChatSnapshot) {
@@ -240,23 +243,36 @@ internal fun directChatUnreadUpdates(
                 val id = if (incoming) channel.removePrefix("/chat/").substringBefore("/").toIntOrNull() else null
                 bus.subscribe(channel, cursor) { data, seq ->
                     if (id != null) onMessage(id, seq, chatEventMessage(id, data))
-                    if (!incoming || !alreadyUnread.get()) changes.trySend(Unit)
+                    // Counts and previews still change when another conversation is already unread.
+                    changes.trySend(Unit)
                 }
             }
         }
-        alreadyUnread.set(snapshot.unread)
+    }
+    suspend fun awaitNext(ageMs: Long = 0L) {
+        // The event coalescing window is part of the interval. Resuming the app
+        // must not restart the entire clock on an already-aged snapshot.
+        val age = ageMs.coerceIn(0, CHAT_SNAPSHOT_INTERVAL_MS)
+        delay((8_000L - age).coerceAtLeast(0L))
+        withTimeoutOrNull(CHAT_SNAPSHOT_INTERVAL_MS - maxOf(8_000L, age)) { changes.receive() }
     }
     try {
         if (initialSnapshot != null) {
             applySnapshot(initialSnapshot)
             emit(initialSnapshot.unread)
-            delay(8_000L)
-            withTimeoutOrNull(180_000L) { changes.receive() }
+            awaitNext(initialAgeMs)
         } else {
             delay(1500)
         }
+        var failures = 0
         while (true) {
-            alreadyUnread.set(false)
+            // A local post-verification hold is not a failed request. Recheck the
+            // gate without sending HTTP or showing an error during the quiet window.
+            if (locallyDeferred()) {
+                delay(5_000L)
+                continue
+            }
+            changes.tryReceive()
             val snapshot = try {
                 fetch()
             } catch (cancelled: CancellationException) {
@@ -265,12 +281,14 @@ internal fun directChatUnreadUpdates(
                 null
             }
             if (snapshot != null) {
+                failures = 0
                 applySnapshot(snapshot)
                 emit(snapshot.unread)
+                awaitNext()
+            } else {
+                failures = (failures + 1).coerceAtMost(3)
+                delay((60_000L shl (failures - 1)).coerceAtMost(180_000L))
             }
-            // In-flight events stay conflated until the next permitted read.
-            delay(if (snapshot == null) 60_000L else 8_000L)
-            withTimeoutOrNull(180_000L) { changes.receive() }
         }
     } finally {
         bindWake(null)

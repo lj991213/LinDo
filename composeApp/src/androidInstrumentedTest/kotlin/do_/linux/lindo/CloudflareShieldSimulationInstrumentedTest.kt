@@ -370,8 +370,8 @@ class CloudflareShieldSimulationInstrumentedTest {
                     release?.await(10, TimeUnit.SECONDS)
                     if (delayMs > 0) Thread.sleep(delayMs)
                     htmlResp(200, "OK", """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-                        <style>body{overflow:hidden;margin:0}main{width:360px;height:660px;position:fixed;left:50%;top:50%;
-                        transform:translate(-50%,-50%);background:#ddd;color:#222}div{height:565px;background:#678}input{height:24px}</style>
+                        <style>body{overflow:hidden;margin:0}main{width:360px;height:800px;position:fixed;left:50%;top:50%;
+                        transform:translate(-50%,-50%);background:#ddd;color:#222}div{height:705px;background:#678}input{height:24px}</style>
                         <main id="panel"><b>示例图片说明</b><div></div><input placeholder="示例"><button>确认</button></main>""")
                 }
                 req.isForMainFrame -> bridgeBootstrap200Resp()

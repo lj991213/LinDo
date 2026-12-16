@@ -891,15 +891,22 @@ const MemoizedPostSignature = React.memo<{
   ({ rawSignature, playAnimated, currentTopicId, onCookedClick }) => {
     const sigRef = useRef<HTMLDivElement | null>(null);
     const [inViewport, setInViewport] = useState(true);
-    const sanitized = useMemo(() => {
+    const markup = useMemo(() => {
       const normalized = normalizeUserSignatureHtml(rawSignature);
-      if (!normalized) return "";
-      return prepareCookedHtml(normalized, { currentTopicId }).trim();
+      const html = normalized && prepareCookedHtml(normalized, { currentTopicId }).trim();
+      return html ? { __html: html } : null;
     }, [rawSignature, currentTopicId]);
+
+    // Changing playback/visibility must not recreate the image or retry a dead host.
+    useEffect(() => {
+      const el = sigRef.current;
+      if (!el || !markup) return;
+      return observeCookedForumImages(el);
+    }, [markup]);
 
     useEffect(() => {
       const el = sigRef.current;
-      if (!el || !sanitized || typeof IntersectionObserver === "undefined") return;
+      if (!el || !markup || typeof IntersectionObserver === "undefined") return;
       const io = new IntersectionObserver(
         (entries) => {
           const entry = entries[0];
@@ -911,12 +918,11 @@ const MemoizedPostSignature = React.memo<{
       );
       io.observe(el);
       return () => io.disconnect();
-    }, [sanitized]);
+    }, [markup]);
 
     useEffect(() => {
       const el = sigRef.current;
-      if (!el || !sanitized) return;
-      const cleanupImgs = observeCookedForumImages(el);
+      if (!el || !markup) return;
       const syncSvgPlayback = () => {
         const docVisible = typeof document === "undefined" || !document.hidden;
         const shouldRun = playAnimated && inViewport && docVisible;
@@ -940,11 +946,10 @@ const MemoizedPostSignature = React.memo<{
       document.addEventListener("visibilitychange", syncSvgPlayback);
       return () => {
         document.removeEventListener("visibilitychange", syncSvgPlayback);
-        cleanupImgs();
       };
-    }, [sanitized, playAnimated, inViewport]);
+    }, [markup, playAnimated, inViewport]);
 
-    if (!sanitized) return null;
+    if (!markup) return null;
     const effectivePlay = playAnimated && inViewport;
     return (
       <div
@@ -953,7 +958,7 @@ const MemoizedPostSignature = React.memo<{
         data-sig-offscreen={inViewport ? undefined : "1"}
         onClick={onCookedClick}
         className={`lindo-post-signature${effectivePlay ? "" : " lindo-post-signature--static"}`}
-        dangerouslySetInnerHTML={{ __html: sanitized }}
+        dangerouslySetInnerHTML={markup}
       />
     );
   },
@@ -2139,6 +2144,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         !target.classList.contains("avatar") &&
         !target.classList.contains("site-icon")
       ) {
+        const isSignatureImg = Boolean(target.closest("[data-post-signature]"));
         const wrappingAnchor = target.closest<HTMLAnchorElement>("a[href]");
         const wrappingHref = (wrappingAnchor?.getAttribute("href") || "").trim();
         const isWebpageImageLink = Boolean(
@@ -2148,56 +2154,68 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             (wrappingAnchor.getAttribute("data-image-link") === "1" ||
               (wrappingHref && !isDirectImageAssetHref(wrappingHref)))
         );
-        const wrappingOnebox = target.closest<HTMLElement>("aside.onebox");
-        const isOneboxThumbnail = Boolean(
-          wrappingOnebox &&
-            (wrappingOnebox.hasAttribute("data-internal-onebox-href") ||
-              wrappingOnebox.hasAttribute("data-onebox-href"))
-        );
-
-        // Webpage-linked images (e.g. red-envelope cover posters `[![](img)](url)`) and
-        // Onebox thumbnails must navigate to their link rather than hijacking into the image lightbox.
-        // Holding Alt/Option still lets power users inspect the raw image in the lightbox.
-        if (e.altKey || (!isWebpageImageLink && !isOneboxThumbnail)) {
-          e.preventDefault();
-          const fullSrc =
-            target.getAttribute("data-full-src") ||
-            target.getAttribute("data-canonical-src") ||
-            target.src;
-          if (fullSrc) {
-            // Collect all gallery images from the current post (or entire loaded topic if post has only 1 image)
-            const postScope = target.closest<HTMLElement>("[data-floor]") || scrollContainerRef.current;
-            const collectFrom = (scope: HTMLElement | null) => {
-              if (!scope) return [] as string[];
-              const list: string[] = [];
-              scope
-                .querySelectorAll<HTMLImageElement>(
-                  ".lindo-cooked img:not(.emoji):not(.avatar):not(.site-icon)"
-                )
-                .forEach((im) => {
-                  if (im !== target && im.closest('a[data-image-link="1"], aside.onebox')) return;
-                  const s =
-                    im.getAttribute("data-full-src") ||
-                    im.getAttribute("data-canonical-src") ||
-                    im.src;
-                  if (s && !list.includes(s)) list.push(s);
-                });
-              return list;
-            };
-            let galleryImages = collectFrom(postScope);
-            if (galleryImages.length <= 1 && scrollContainerRef.current) {
-              const topicImages = collectFrom(scrollContainerRef.current);
-              if (topicImages.length > galleryImages.length) {
-                galleryImages = topicImages;
-              }
-            }
-            const idx = Math.max(0, galleryImages.indexOf(fullSrc));
-            openLightbox(
-              fullSrc,
-              galleryImages.length > 1 ? { images: galleryImages, index: idx } : undefined
-            );
+        // Official Discourse `discourse-signatures` never opens post image lightboxes on signatures:
+        // unlinked signature images are inert on click, while webpage-linked signature badges fall through to `<a>` routing.
+        if (isSignatureImg) {
+          if (!isWebpageImageLink) {
+            return;
           }
-          return;
+        } else {
+          const wrappingOnebox = target.closest<HTMLElement>("aside.onebox");
+          const isOneboxThumbnail = Boolean(
+            wrappingOnebox &&
+              (wrappingOnebox.hasAttribute("data-internal-onebox-href") ||
+                wrappingOnebox.hasAttribute("data-onebox-href"))
+          );
+
+          // Webpage-linked images (e.g. red-envelope cover posters `[![](img)](url)`) and
+          // Onebox thumbnails must navigate to their link rather than hijacking into the image lightbox.
+          // Holding Alt/Option still lets power users inspect the raw image in the lightbox.
+          if (e.altKey || (!isWebpageImageLink && !isOneboxThumbnail)) {
+            e.preventDefault();
+            const fullSrc =
+              target.getAttribute("data-full-src") ||
+              target.getAttribute("data-canonical-src") ||
+              target.src;
+            if (fullSrc) {
+              // Collect all gallery images from the current post (or entire loaded topic if post has only 1 image)
+              const postScope = target.closest<HTMLElement>("[data-floor]") || scrollContainerRef.current;
+              const collectFrom = (scope: HTMLElement | null) => {
+                if (!scope) return [] as string[];
+                const list: string[] = [];
+                scope
+                  .querySelectorAll<HTMLImageElement>(
+                    ".lindo-cooked img:not(.emoji):not(.avatar):not(.site-icon)"
+                  )
+                  .forEach((im) => {
+                    if (im !== target && im.closest('a[data-image-link="1"], aside.onebox')) return;
+                    const s =
+                      im.getAttribute("data-full-src") ||
+                      im.getAttribute("data-canonical-src") ||
+                      im.src;
+                    if (s && !list.includes(s)) list.push(s);
+                  });
+                return list;
+              };
+              let galleryImages = collectFrom(postScope);
+              if (galleryImages.length <= 1 && scrollContainerRef.current) {
+                const topicImages = collectFrom(scrollContainerRef.current);
+                if (topicImages.length > galleryImages.length) {
+                  galleryImages = topicImages;
+                }
+              }
+              const foundIdx = galleryImages.indexOf(fullSrc);
+              if (foundIdx === -1) {
+                galleryImages = [fullSrc];
+              }
+              const idx = foundIdx >= 0 ? foundIdx : 0;
+              openLightbox(
+                fullSrc,
+                galleryImages.length > 1 ? { images: galleryImages, index: idx } : undefined
+              );
+            }
+            return;
+          }
         }
       }
       if (target.classList.contains("spoiled")) {

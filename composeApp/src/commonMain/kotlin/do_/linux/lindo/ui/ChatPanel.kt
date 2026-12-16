@@ -26,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -311,10 +312,10 @@ private fun ChatChannelRow(state: CommunityPanelState, row: ChatChannel) {
                         else -> p.inkSecondary
                     })
                 if (unread) Text(if (remaining > 99) "99+" else remaining.toString(),
-                    color = p.inkPrimary, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
+                    color = Color.White, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     modifier = Modifier.padding(start = 6.dp)
-                        .background(p.inkPrimary.copy(alpha = .09f), if (p.isLightweight) RoundedCornerShape(2.dp) else CircleShape)
+                        .background(MessageBadgeRed, if (p.isLightweight) RoundedCornerShape(2.dp) else CircleShape)
                         .widthIn(min = 18.dp).padding(horizontal = 4.dp, vertical = 1.dp)
                         .semantics { contentDescription = "$remaining 条未读" })
             }

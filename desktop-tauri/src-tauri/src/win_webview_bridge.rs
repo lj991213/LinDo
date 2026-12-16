@@ -901,6 +901,11 @@ where
                         }
                     }
                 }
+                // A slow GetCookies can finish after the caller's deadline. Do not perform a
+                // delayed deletion after the bridge has moved on to a new login or challenge.
+                if !tx_for_cb.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|tx| !tx.is_closed())) {
+                    return Err("WebView2 Cookie 操作已取消".to_string());
+                }
                 let Some(cb) = op_for_cb.lock().ok().and_then(|mut g| g.take()) else {
                     return Err("WebView2 Cookie 回调已消耗".to_string());
                 };
@@ -922,7 +927,7 @@ where
     })
     .map_err(|e| format!("调度 WebView2 Cookie 操作失败: {e}"))?;
 
-    tokio::time::timeout(Duration::from_secs(6), rx)
+    tokio::time::timeout(Duration::from_secs(crate::platform_bridge::COOKIE_OPERATION_SECS), rx)
         .await
         .map_err(|_| "WebView2 Cookie 操作超时".to_string())?
         .map_err(|_| "WebView2 Cookie 回调通道已关闭".to_string())?
@@ -953,12 +958,18 @@ unsafe fn add_host_only_forum_cookie_win32(
         .map_err(|e| format!("写入 WebView2 Cookie 失败: {e}"))
 }
 
-async fn read_forum_cookies_native(wv: &WebviewWindow) -> Result<Vec<WinForumCookie>, String> {
-    with_cookie_manager_cookies(wv, Some("https://linux.do/"), |_cm, items| {
+async fn read_forum_cookies_native(wv: &WebviewWindow, check_clearance: bool) -> Result<Vec<WinForumCookie>, String> {
+    // Verify deletion across the same paths as the sweep. Regular session sync remains root-only.
+    let uri = (!check_clearance).then_some("https://linux.do/");
+    with_cookie_manager_cookies(wv, uri, move |_cm, items| {
         Ok(items
             .into_iter()
             .map(|(meta, _)| meta)
-            .filter(|c| is_forum_host(Some(c.clean_domain())))
+            .filter(|c| if check_clearance {
+                crate::platform_bridge::is_forum_clearance(&c.name, &c.domain)
+            } else {
+                is_forum_host(Some(c.clean_domain()))
+            })
             .collect())
     })
     .await
@@ -1200,7 +1211,7 @@ pub async fn native_call(
         }
         "cookies" => {
             let wv = ensure_bridge_window(&app)?;
-            let list = read_forum_cookies_native(&wv).await?;
+            let list = read_forum_cookies_native(&wv, params["checkClearance"] == true).await?;
             let out: Vec<Value> = list
                 .into_iter()
                 .map(|c| {
@@ -1401,9 +1412,10 @@ pub async fn native_call(
             .await?;
             Ok(json!({ "swept": !swept_marker.is_empty() }))
         }
-        "clearCookies" | "deleteCookie" => {
+        "clearCookies" | "deleteCookie" | "clearForumClearance" => {
             let wv = ensure_bridge_window(&app)?;
             let is_clear_all = method == "clearCookies";
+            let clearance_only = method == "clearForumClearance";
             let target_name = params
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -1414,7 +1426,11 @@ pub async fn native_call(
             // `.linux.do`, `.connect.linux.do`, `connect.linux.do`, and non-root paths are all deleted cleanly.
             with_cookie_manager_cookies(&wv, None, move |cm, items| {
                 for (meta, raw) in items {
-                    if is_forum_host(Some(meta.clean_domain()))
+                    if clearance_only {
+                        if crate::platform_bridge::is_forum_clearance(&meta.name, &meta.domain) {
+                            unsafe { cm.DeleteCookie(&raw).map_err(|e| format!("清理旧版验证 Cookie 失败: {e}"))?; }
+                        }
+                    } else if is_forum_host(Some(meta.clean_domain()))
                         && (is_clear_all || meta.name == target_name)
                     {
                         unsafe {

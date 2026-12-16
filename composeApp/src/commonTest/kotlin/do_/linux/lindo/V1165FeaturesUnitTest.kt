@@ -559,7 +559,33 @@ class V1165FeaturesUnitTest {
         assertEquals(SignatureRenderKind.STATIC_OR_RASTER, originSig.kind)
         val publicSvgSig = normalizeAndClassifySignature("""<img src="https://readme-typing-svg.demolab.com/?lines=Lindo" />""")
         assertEquals(SignatureRenderKind.ANIMATED_SVG, publicSvgSig.kind)
-        assertTrue(buildSignatureWebViewDocument(publicSvgSig.sanitizedHtml, isDark = true).contains("""name="referrer" content="no-referrer""""))
+        val darkWebDoc = buildSignatureWebViewDocument(publicSvgSig.sanitizedHtml, isDark = true)
+        assertTrue(darkWebDoc.contains("""name="referrer" content="no-referrer""""))
+        assertTrue(darkWebDoc.contains("""name="color-scheme" content="dark""""))
+        assertTrue(darkWebDoc.contains("color-scheme: dark;"))
+
+        val pictureSig = normalizeAndClassifySignature(
+            """<picture><source media="(prefers-color-scheme: dark)" srcset="//cards.example.com/sig-dark.svg"><img src="https://cards.example.com/sig-light.svg" alt="sig"></picture>"""
+        )
+        assertEquals(SignatureRenderKind.ANIMATED_SVG, pictureSig.kind)
+        assertEquals("https://cards.example.com/sig-dark.svg", pictureSig.resolveStaticImageUrl(isDark = true))
+        assertEquals("https://cards.example.com/sig-light.svg", pictureSig.resolveStaticImageUrl(isDark = false))
+        val pinnedDarkDoc = buildSignatureWebViewDocument(pictureSig.sanitizedHtml, isDark = true)
+        assertTrue(pinnedDarkDoc.contains("""media="all""""))
+        val pinnedLightDoc = buildSignatureWebViewDocument(pictureSig.sanitizedHtml, isDark = false)
+        assertTrue(pinnedLightDoc.contains("""media="not all""""))
+        assertTrue(pinnedLightDoc.contains("""name="color-scheme" content="light""""))
+
+        // Self-image / lightbox anchors on image-only signatures must stay inert (null primaryLinkUrl),
+        // while genuine webpage links remain clickable.
+        val selfLinkedImgSig = normalizeAndClassifySignature(
+            """<a class="lightbox" href="https://cards.example.com/bodada.svg"><img src="https://cards.example.com/bodada.svg" /></a>"""
+        )
+        assertNull(selfLinkedImgSig.primaryLinkUrl)
+        val webpageLinkedSig = normalizeAndClassifySignature(
+            """<a href="https://github.com/lucaslus"><img src="https://cards.example.com/bodada.svg" /></a>"""
+        )
+        assertEquals("https://github.com/lucaslus", webpageLinkedSig.primaryLinkUrl)
 
         // Print HTML export strips responsive `srcset`, `sizes`, `data-srcset`, and `<picture><source>` elements
         val posts = listOf(
@@ -586,5 +612,69 @@ class V1165FeaturesUnitTest {
         assertFalse(printHtml.contains("sizes=", ignoreCase = true))
         assertFalse(printHtml.contains("<source", ignoreCase = true))
         assertTrue(printHtml.contains("https://cdn3.ldstatic.com/optimized/example.png"))
+    }
+
+    @Test
+    fun uploadShortUrlResolutionImageRetryParamAndMutationSessionGuardsStayCrashSafe() = runTest {
+        // 1. LinuxDoSiteRules resolves upload://, preserves data:/blob:, and blocks unknown schemes
+        assertEquals(
+            "https://linux.do/uploads/short-url/abc123XYZ.png",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.resolveUrl("upload://abc123XYZ.png")
+        )
+        assertEquals(
+            "data:image/png;base64,AAAA",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.resolveUrl("data:image/png;base64,AAAA")
+        )
+        assertEquals(
+            "",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.resolveUrl("tauri://localhost/")
+        )
+        assertEquals(
+            "https://cdn3.ldstatic.com/a.png?v=1&_r=2#top",
+            do_.linux.lindo.core.site.LinuxDoSiteRules.withImageRetryParam("https://cdn3.ldstatic.com/a.png?v=1#top", 2)
+        )
+
+        // 2. resolveUploadShortUrlSingleFlight caches lookup-urls with Discourse-Background: true and refreshes on manual retry
+        authorizeTestSession()
+        var lookupCalls = 0
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, headers ->
+            if (url == "https://linux.do/uploads/lookup-urls" && method == "POST") {
+                lookupCalls++
+                assertEquals("true", headers["Discourse-Background"])
+                assertEquals("upload://demoShort99.png", form?.get("short_urls[0]"))
+                200 to """[{"short_url":"upload://demoShort99.png","url":"https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v$lookupCalls.png"}]"""
+            } else {
+                404 to "{}"
+            }
+        }
+        assertEquals(
+            "upload://demoShort99.png",
+            LinuxDoRepository.normalizeShortUploadKey("https://linux.do/uploads/short-url/demoShort99.png")
+        )
+        assertEquals(
+            "https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v1.png",
+            LinuxDoRepository.resolveUploadShortUrlSingleFlight("upload://demoShort99.png", bypassCache = false)
+        )
+        assertEquals(
+            "https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v1.png",
+            LinuxDoRepository.resolveUploadShortUrlSingleFlight("upload://demoShort99.png", bypassCache = false)
+        )
+        assertEquals(1, lookupCalls)
+        assertEquals(
+            "https://linuxdo-uploads.s3.ldstatic.com/original/4X/demoShort99_v2.png",
+            LinuxDoRepository.resolveUploadShortUrlSingleFlight("upload://demoShort99.png", bypassCache = true)
+        )
+        assertEquals(2, lookupCalls)
+
+        // 3. Boolean/nullable repository mutators catch ApiMutationException cleanly instead of crashing Main thread
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+            throw do_.linux.lindo.core.network.ApiMutationException("浏览器登录状态已丢失，本次操作未发送。请重新登录后重试")
+        }
+        assertFalse(LinuxDoRepository.setTopicBookmark(topicId = 1001, bookmarked = true))
+        assertTrue(LinuxDoRepository.lastMutationErrorOr("").contains("浏览器登录状态已丢失"))
+        assertFalse(LinuxDoRepository.voteInPoll(postId = 77, pollName = "poll", options = listOf("a")))
+        assertNull(LinuxDoRepository.removePollVote(postId = 77, pollName = "poll"))
+        LinuxDoRepository.recordForumTemplateUse(12)
     }
 }

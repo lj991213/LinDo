@@ -47,6 +47,10 @@ class EchRoutingAndVerifyFixTest {
     @BeforeTest
     fun reset() {
         EchRoutingPolicy.resetForTest()
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.enabled = false
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.verifying = false
+        NetworkRecoveryPolicy.androidEnabled = false
+        NetworkRecoveryPolicy.androidVerifying = false
         CookieSentinel.clearAll()
         CfClearanceAuthority.reset()
         NetworkPolicyEngine.resetForTesting()
@@ -58,6 +62,9 @@ class EchRoutingAndVerifyFixTest {
         UserApiKeyAuthManager.requireBrowserTransportOnly = false
         LinDoDiagnosticLogger.resetForTest()
     }
+
+    @AfterTest
+    fun tearDown() = reset()
 
     @AfterTest
     fun teardown() = reset()
@@ -795,6 +802,67 @@ class EchRoutingAndVerifyFixTest {
             UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = false
             LinuxDoRepository.clearTransientRateLimit()
         }
+    }
+
+    @Test
+    fun challengeWidgetSplitTunnelAndSystemDefaultSmartEchRecoveryPolicies() {
+        val policy = do_.linux.lindo.core.network.AndroidVerificationEnginePolicy
+        assertTrue(
+            policy.isCriticalChallengeWidgetSubresourceFailure(
+                host = "brunhild.challenges.cloudflare.com",
+                description = "net::ERR_CONNECTION_CLOSED"
+            )
+        )
+        assertTrue(
+            policy.isCriticalChallengeWidgetSubresourceFailure(
+                host = "challenges.cloudflare.com.",
+                description = "net::ERR_TIMED_OUT"
+            )
+        )
+        assertFalse(
+            policy.isCriticalChallengeWidgetSubresourceFailure(
+                host = "static.cloudflareinsights.com",
+                description = "net::ERR_BLOCKED_BY_CLIENT"
+            ),
+            "Analytics subresource blocks must not trigger split-tunnel challenge warnings"
+        )
+        assertFalse(
+            policy.isCriticalChallengeWidgetSubresourceFailure(
+                host = "brunhild.challenges.cloudflare.com",
+                description = "net::ERR_ABORTED"
+            ),
+            "Navigation cancellation ERR_ABORTED must not trigger split-tunnel challenge warnings"
+        )
+
+        assertTrue(
+            policy.isChallengeFramePageLoopingConsoleMessage(
+                "Unsafe attempt to initiate navigation for frame with URL 'https://linux.do/login' from frame with URL 'https://linux.do/cdn-cgi/challenge-platform/h/g/fr/page/zh-cn/light/page-looping#host-origin=https://linux.do'"
+            )
+        )
+        assertFalse(policy.isChallengeFramePageLoopingConsoleMessage("Uncaught ReferenceError: foo is not defined"))
+
+        val recoverableSnap = EchRuntimeSnapshot(
+            supported = true,
+            active = false,
+            mode = EchRoutingMode.SYSTEM_DEFAULT,
+            vpnActive = false,
+            upstreamFakeIpDetected = false,
+            hasIpv4Route = true
+        )
+        assertTrue(policy.canOfferSmartAutoRecovery(recoverableSnap))
+        assertFalse(policy.canOfferSmartAutoRecovery(recoverableSnap.copy(vpnActive = true)))
+        assertFalse(policy.canOfferSmartAutoRecovery(recoverableSnap.copy(upstreamFakeIpDetected = true)))
+        assertFalse(policy.canOfferSmartAutoRecovery(recoverableSnap.copy(hasIpv4Route = false)))
+        assertFalse(policy.canOfferSmartAutoRecovery(recoverableSnap.copy(lastError = "native library load failed")))
+        assertFalse(policy.canOfferSmartAutoRecovery(recoverableSnap.copy(mode = EchRoutingMode.SMART_AUTO)))
+
+        assertTrue(
+            policy.describeChallengeWidgetSubresourceBlocked(vpnOrProxyActive = true, canEnableSmartEch = false)
+                .contains("challenges.cloudflare.com")
+        )
+        assertTrue(
+            policy.describeDirectFailedWithEchDisabled().contains("智能推荐")
+        )
     }
 }
 class Issue9RoutingPolicyTest {

@@ -67,6 +67,7 @@ class LotteryReplyCostUiTest {
         LinuxDoRepository.clearAllLocalCaches()
         LinuxDoRepository.clearChallengeCooldown()
         LinuxDoRepository.clearTransientRateLimit()
+        edt { BackNavigationBridge.resetForTest() }
     }
 
     private fun <T> edt(block: () -> T): T {
@@ -217,5 +218,6 @@ class LotteryReplyCostUiTest {
                         onAllNodesWithText("✓ 已参与 · 继续回复 (-24 点)").fetchSemanticsNodes().isNotEmpty()
                 }
             }
+            waitForIdle()
         }
 }

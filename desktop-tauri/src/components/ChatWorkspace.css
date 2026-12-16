@@ -122,13 +122,13 @@ html.dark .lindo-chat { --chat-unread: rgb(14 116 144 / 22%); }
 .chat-overview strong { color: var(--ink-primary); font-size: .99em; line-height: 1.35; font-weight: 700; }
 .chat-room[data-unread=true] .chat-overview>span+span { color: var(--ink-primary); font-weight: 500; }
 .chat-overview b {
-  background: color-mix(in srgb, var(--ink-primary) 9%, transparent); color: var(--ink-primary); flex: none; font-weight: 600;
+  background: #d92d3f; color: #fff; flex: none; font-weight: 600;
   font-size: 11px; border-radius: 14px; min-width: 18px; padding: 0 5px; line-height: 18px; text-align: center;
 }
 .lindo-chat :is(time,small,.chat-stale) { color: var(--ink-tertiary); flex-shrink: 0; font-size: .86em; }
 .lindo-chat .chat-stale { padding: 9px; }
 .chat-draft { color: var(--brand-gold); }
-.chat-history>header { gap: 10px; padding: 10px calc(15px + var(--win-caption-width, 0px)) 10px 15px; border-bottom: 1px solid var(--hairline); }
+.chat-history>header { gap: 10px; padding: 10px calc(15px + var(--win-caption-width, 0px)) 10px max(15px, var(--lindo-right-pane-left-inset, 0px)); border-bottom: 1px solid var(--hairline); }
 .chat-history h3 { min-width: 0; font-size: 1.13em; font-weight: 640; }
 .chat-history header small { max-width: 24%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-history .chat-refresh { margin-left: auto; }

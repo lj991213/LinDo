@@ -91,6 +91,7 @@ import {
   savePreferencesToRust,
   setApiDarkTheme,
   setUnreadBadgeInRust,
+  setChatBadgeInRust,
   siteVerify,
   SiteError,
   serverRetryDeadline,
@@ -192,6 +193,8 @@ const DEFAULT_PREFS: UserPreferences = {
   showExactPostTime: false,
   compactAdjacentReplyQuote: true,
   floatingRefreshButton: false,
+  showSidebarToggleButton: false,
+  showTopHeaderToggleButton: false,
   floatingRefreshEdge: FLOATING_REFRESH_DEFAULT_EDGE,
   floatingRefreshYRatio: FLOATING_REFRESH_DEFAULT_Y_RATIO,
   multiTabBrowserClickMode: false,
@@ -268,7 +271,7 @@ export function mergePostPreservingBadges(
   };
 }
 
-export const DESKTOP_UNREAD_POLL_INTERVAL_MS = 90_000;
+export const DESKTOP_UNREAD_POLL_INTERVAL_MS = 60_000;
 export const DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS = 30_000;
 export const DESKTOP_UNREAD_FOCUS_DELAY_MS = 1_500;
 export const DESKTOP_UNREAD_BACKOFF_BASE_MS = 60_000;
@@ -550,6 +553,14 @@ export const App: React.FC = () => {
     activityFilter: "pending";
     nonce: number;
   } | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((v) => !v);
+  }, []);
+  const [homeTopHeaderCollapsed, setHomeTopHeaderCollapsed] = useState(false);
+  const toggleHomeTopHeader = useCallback(() => {
+    setHomeTopHeaderCollapsed((v) => !v);
+  }, []);
   const [profileWorkbench, setProfileWorkbench] = useState<ProfileWorkbenchSection | null>(null);
   const [profileWorkbenchActivityFilter, setProfileWorkbenchActivityFilter] =
     useState<ActivitySubFilter | undefined>(undefined);
@@ -683,13 +694,20 @@ export const App: React.FC = () => {
     setPanel(route ? { owner: communityOwner, route } : null);
   }, [communityOwner]);
   useEffect(() => { setPanel(null); }, [communityOwner, switchingBusy]);
-  const { unread: chatUnread, channels, updates: chatUpdates, chatList, upsertChannel } = useDirectChatUnread(
+  const pauseMessageSync = pauseTimings || switchingBusy || authCompleting || showAuthModal || showQrLoginModal;
+  const { unread: chatUnread, unreadCount: chatUnreadCount, channels, updates: chatUpdates, chatList, upsertChannel } = useDirectChatUnread(
     isAuthorized && homeReady ? currentUser?.userId : undefined,
     currentUser?.username,
-    pauseTimings || switchingBusy,
+    pauseMessageSync,
     notifRefreshNonce,
-    viewingChat
+    viewingChat,
+    currentTab === "MESSAGES"
   );
+  const messageBadgeCount = isAuthorized ? Math.max(0, unreadCount) + chatUnreadCount : 0;
+  useEffect(() => {
+    if (!communityOwner || switchingBusy) return;
+    void setChatBadgeInRust(communityOwner, chatUnreadCount).catch(() => {});
+  }, [communityOwner, chatUnreadCount, switchingBusy]);
   const [cfAttentionDismissed, setCfAttentionDismissed] = useState(false);
   const [challengeLoopHint, setChallengeLoopHint] = useState<ChallengeLoopHintEvent | null>(null);
   const [lastVerifiedAtMs, setLastVerifiedAtMs] = useState<number | null>(null);
@@ -2361,7 +2379,7 @@ export const App: React.FC = () => {
 
   const getPinnedDrawerAnchorRect = useCallback(() => {
     if (typeof window === "undefined") return null;
-    const railW = platform === "macos" ? 76 : 72;
+    const railW = sidebarCollapsed ? 0 : platform === "macos" ? 76 : 72;
     const vw = window.innerWidth || 1080;
     const el = leftPaneRef.current;
     if (el && splitWorkspace && !feedCollapsed) {
@@ -2379,7 +2397,7 @@ export const App: React.FC = () => {
       return { left: railW, width: avail };
     }
     return { left: railW, width: Math.min(440, avail) };
-  }, [platform, isWideLayout, splitWorkspace, feedCollapsed, readerCollapsed]);
+  }, [platform, sidebarCollapsed, isWideLayout, splitWorkspace, feedCollapsed, readerCollapsed]);
 
   const unpinTopic = useCallback(
     (topicId: number) => {
@@ -2860,7 +2878,7 @@ export const App: React.FC = () => {
     lastUnreadSyncAtRef.current = Date.now();
     if (performance.now() < browserLoginUntil.current) return;
     let cancelled = false;
-    refreshCurrentUserSession()
+    refreshCurrentUserSession(() => !cancelled)
       .then(({ profile, unread }) => {
         if (cancelled) return;
         lastUnreadSyncAtRef.current = Date.now();
@@ -3062,14 +3080,17 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const messageSyncOwner = useRef("");
+  messageSyncOwner.current = !pauseMessageSync && homeReady ? communityOwner : "";
   const syncUnreadNotificationsSilently = useCallback(
     async (opts?: { minIntervalMs?: number; force?: boolean }) => {
-      if (!inMainApp || !feedPollCtxRef.current.isAuthorized) return;
+      const owner = messageSyncOwner.current;
+      if (!owner || !inMainApp || !feedPollCtxRef.current.isAuthorized) return;
       if (typeof document !== "undefined" && document.hidden) return;
       if (unreadSyncInFlightRef.current) return;
       const minIntervalMs = opts?.minIntervalMs ?? DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS;
       const now = Date.now();
-      if (!opts?.force && unreadSyncRetryAtRef.current > now) {
+      if (unreadSyncRetryAtRef.current > now) {
         return;
       }
       if (!opts?.force && lastUnreadSyncAtRef.current > 0 && now - lastUnreadSyncAtRef.current < minIntervalMs) {
@@ -3077,7 +3098,8 @@ export const App: React.FC = () => {
       }
       unreadSyncInFlightRef.current = true;
       try {
-        const me = await refreshCurrentUserSession();
+        const me = await refreshCurrentUserSession(() => owner === messageSyncOwner.current);
+        if (owner !== messageSyncOwner.current) return;
         lastUnreadSyncAtRef.current = Date.now();
         unreadSyncConsecutiveFailuresRef.current = 0;
         unreadSyncRetryAtRef.current = 0;
@@ -3087,6 +3109,7 @@ export const App: React.FC = () => {
           signalUnreadNotificationsRefresh(prevUnread, me.unread);
         }
       } catch (err) {
+        if (owner !== messageSyncOwner.current) return;
         const failedAt = Date.now();
         lastUnreadSyncAtRef.current = failedAt;
         const failures = Math.min(unreadSyncConsecutiveFailuresRef.current + 1, 4);
@@ -3104,19 +3127,30 @@ export const App: React.FC = () => {
     [inMainApp, signalUnreadNotificationsRefresh]
   );
 
-  // Disciplined lightweight foreground unread-notification sync across ALL tabs (90s steady cadence, paused when hidden)
+  // Disciplined lightweight foreground unread-notification sync across ALL tabs (60s steady cadence, paused when hidden)
   // plus a 1.5s-deferred window focus/visibility check (30s dedupe) to avoid foreground burst collisions and 429s.
   useEffect(() => {
     if (!inMainApp || !isAuthorized || !homeReady) return;
     unreadSyncConsecutiveFailuresRef.current = 0;
     unreadSyncRetryAtRef.current = 0;
     let focusDelayTimer: ReturnType<typeof setTimeout> | null = null;
-    const timer = setInterval(() => {
-      void syncUnreadNotificationsSilently({ minIntervalMs: DESKTOP_UNREAD_POLL_INTERVAL_MS - 5_000 });
-    }, DESKTOP_UNREAD_POLL_INTERVAL_MS);
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      if (disposed || document.hidden) return;
+      clearTimeout(timer);
+      const due = Math.max(lastUnreadSyncAtRef.current + DESKTOP_UNREAD_POLL_INTERVAL_MS, unreadSyncRetryAtRef.current);
+      timer = setTimeout(async () => {
+        await syncUnreadNotificationsSilently({ minIntervalMs: DESKTOP_UNREAD_POLL_INTERVAL_MS });
+        schedule();
+      }, Math.max(5_000, due - Date.now()));
+    };
+    schedule();
     const onForeground = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      clearTimeout(timer);
       if (focusDelayTimer) clearTimeout(focusDelayTimer);
+      if (document.hidden) return;
+      schedule();
       focusDelayTimer = setTimeout(() => {
         focusDelayTimer = null;
         void syncUnreadNotificationsSilently({ minIntervalMs: DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS });
@@ -3125,7 +3159,8 @@ export const App: React.FC = () => {
     window.addEventListener("focus", onForeground);
     document.addEventListener("visibilitychange", onForeground);
     return () => {
-      clearInterval(timer);
+      disposed = true;
+      clearTimeout(timer);
       if (focusDelayTimer) clearTimeout(focusDelayTimer);
       window.removeEventListener("focus", onForeground);
       document.removeEventListener("visibilitychange", onForeground);
@@ -3361,6 +3396,19 @@ export const App: React.FC = () => {
       "自定义时间段热门排行依赖站内高级检索，登录 LINUX DO 账号后即可使用"
     );
   }, [requestGuestLogin]);
+
+  const showSidebarToggleButton = preferences.showSidebarToggleButton === true;
+  const showTopHeaderToggleButton = preferences.showTopHeaderToggleButton === true;
+  useEffect(() => {
+    if (!showSidebarToggleButton && sidebarCollapsed) {
+      setSidebarCollapsed(false);
+    }
+  }, [showSidebarToggleButton, sidebarCollapsed]);
+  useEffect(() => {
+    if (!showTopHeaderToggleButton && homeTopHeaderCollapsed) {
+      setHomeTopHeaderCollapsed(false);
+    }
+  }, [showTopHeaderToggleButton, homeTopHeaderCollapsed]);
 
   const hasDetail = viewingChat
     ? !!chatChannel
@@ -4591,11 +4639,47 @@ export const App: React.FC = () => {
     );
   };
 
+  const isMacos = platform === "macos";
+  const activeRailWidthPx = sidebarCollapsed ? 0 : isMacos ? 76 : 72;
+  const activeWorkspaceWidthPx = Math.max(320, windowWidth - activeRailWidthPx);
+  // Only show the toggle buttons when enabled in 佬友定制.
+  // On HOME feed, the sidebar toggle sits directly before the "动态" sort tab.
+  // On other views (Discover / Messages / Profile / collapsed-feed Reader), keep a top-left toggle
+  // anchored beside macOS close/minimize/zoom controls so the sidebar can always be restored.
+  const showFloatingSidebarToggle = showSidebarToggleButton && !homeFeedVisible;
+  const sidebarToggleLeftPx = isMacos ? 82 : sidebarCollapsed ? 10 : 80;
+  const topbarLeftInsetPx = showFloatingSidebarToggle
+    ? Math.max(0, sidebarToggleLeftPx + 28 + 10 - activeRailWidthPx)
+    : isMacos && sidebarCollapsed
+      ? 80
+      : 0;
+  const feedCenteredMarginPx =
+    isWideLayout && readerCollapsed ? Math.max(0, (activeWorkspaceWidthPx - 820) / 2) : 0;
+  const feedTopbarExtraLeftPx = Math.max(0, Math.round(topbarLeftInsetPx - 16 - feedCenteredMarginPx));
+  const readerAtLeftEdge =
+    (!isWideLayout && narrowShowingReader) ||
+    ((splitWorkspace || viewingChat) && feedCollapsed);
+  const hasTopOpenTopicBar =
+    readerAtLeftEdge &&
+    !viewingChat &&
+    !(profileWorkbenchActive && Boolean(profilePreviewDraft)) &&
+    hasOpenTopicBar;
+  const readerCenteredMarginPx =
+    readerAtLeftEdge && !hasTopOpenTopicBar
+      ? Math.max(0, (activeWorkspaceWidthPx - 940) / 2)
+      : 0;
+  const readerTopbarExtraLeftPx =
+    readerAtLeftEdge && !hasTopOpenTopicBar
+      ? Math.max(0, Math.round(topbarLeftInsetPx - 12 - readerCenteredMarginPx))
+      : 0;
+  const openTopicsLeftInsetPx = hasTopOpenTopicBar ? topbarLeftInsetPx : 0;
+  const rightPaneLeftInsetPx = readerAtLeftEdge ? topbarLeftInsetPx : 0;
+
   return (
     <UiVisualModeProvider value={uiVisualMode}>
     <WindowsWindowControls enabled={platform === "windows"} />
     <div
-      className="flex h-screen w-screen overflow-hidden"
+      className="relative flex h-screen w-screen overflow-hidden"
       style={{ backgroundColor: "var(--canvas)", color: "var(--ink-primary)" }}
     >
       {!inMainApp ? (
@@ -4621,14 +4705,36 @@ export const App: React.FC = () => {
         />
       ) : (
         <>
+          {/* 非首页视图（发现/消息/我的/全屏阅读）保留左上角边栏控制按钮，避免隐藏边栏后无法恢复 */}
+          {showFloatingSidebarToggle && (
+            <button
+              type="button"
+              data-testid="sidebar-toggle-btn"
+              onClick={toggleSidebar}
+              title={sidebarCollapsed ? "显示左侧导航栏" : "隐藏左侧导航栏"}
+              aria-label={sidebarCollapsed ? "显示左侧导航栏" : "隐藏左侧导航栏"}
+              aria-expanded={!sidebarCollapsed}
+              aria-controls="lindo-side-rail"
+              className="lindo-no-drag lindo-interactive lindo-sidebar-toggle-btn absolute z-40 flex h-7 w-7 items-center justify-center rounded-[7px] cursor-pointer select-none"
+              style={{
+                top: 11,
+                left: sidebarToggleLeftPx,
+                color: sidebarCollapsed ? "var(--ink-secondary)" : "var(--ink-primary)",
+              }}
+            >
+              <LinDoIcons.Sidebar size={17} />
+            </button>
+          )}
+
           {/* 左侧导航栏 */}
           <SideRail
+            collapsed={sidebarCollapsed}
             onOpenSearch={() => setShowGlobalSearch(true)}
             navOrder={preferences.navOrder}
             currentTab={currentTab}
             isDark={isDark}
             chatUnread={chatUnread}
-            unreadCount={unreadCount}
+            unreadCount={messageBadgeCount}
             hasUpdate={Boolean(updateInfo?.hasUpdate)}
             isMacos={platform === "macos"}
             cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
@@ -4734,7 +4840,19 @@ export const App: React.FC = () => {
             onWeb={openCommunityWeb} onVerify={handleReactiveVerify}
             verifyNeeded={cfAttentionNeeded} lastVerifiedAtMs={lastVerifiedAtMs}
           >
-          <div ref={splitContainerRef} className="relative flex flex-1 min-w-0 h-full">
+          <div
+            ref={splitContainerRef}
+            className="relative flex flex-1 min-w-0 h-full"
+            style={
+              {
+                "--lindo-topbar-left-inset": `${topbarLeftInsetPx}px`,
+                "--lindo-feed-topbar-extra-left": `${feedTopbarExtraLeftPx}px`,
+                "--lindo-reader-topbar-extra-left": `${readerTopbarExtraLeftPx}px`,
+                "--lindo-open-topics-left-inset": `${openTopicsLeftInsetPx}px`,
+                "--lindo-right-pane-left-inset": `${rightPaneLeftInsetPx}px`,
+              } as React.CSSProperties
+            }
+          >
             {currentTab === "PROFILE" && !profileWorkbenchActive ? (
               <ProfileSettingsView
                 onDiagnosticChat={openChat}
@@ -4818,8 +4936,8 @@ export const App: React.FC = () => {
               />
             ) : isWideLayout || currentTab === "DISCOVER" || viewingChat ? (
               (() => {
-                const railWidthPx = platform === "macos" ? 76 : 72;
-                const workspaceWidthPx = Math.max(320, windowWidth - railWidthPx);
+                const railWidthPx = activeRailWidthPx;
+                const workspaceWidthPx = activeWorkspaceWidthPx;
                 const safeSplitFraction = sanitizeSplitFraction(preferences.splitFraction);
                 const splitFractionPct = Math.round(safeSplitFraction * 1000) / 10;
                 const leftSplitPx = Math.max(320, Math.round(workspaceWidthPx * safeSplitFraction));
@@ -5033,7 +5151,7 @@ export const App: React.FC = () => {
                       selectedTopicId={activeSummary?.id ?? null}
                       isAuthorized={isAuthorized}
                       currentUser={currentUser}
-                      unreadNotificationCount={unreadCount}
+                      unreadNotificationCount={messageBadgeCount}
                       pendingNewCount={pendingNewCount}
                       isLoading={feedLoading}
                       isLoadingMore={loadingMoreTopics}
@@ -5083,6 +5201,10 @@ export const App: React.FC = () => {
                       onToggleCustomTopMode={handleToggleCustomTopMode}
                       onApplyCustomTopRange={handleApplyCustomTopRange}
                       onRequestCustomTopGuestLogin={handleRequestCustomTopGuestLogin}
+                      sidebarCollapsed={sidebarCollapsed}
+                      onToggleSidebar={showSidebarToggleButton ? toggleSidebar : undefined}
+                      topHeaderCollapsed={homeTopHeaderCollapsed}
+                      onToggleTopHeader={showTopHeaderToggleButton ? toggleHomeTopHeader : undefined}
                     />
                   )}
                   </div>
@@ -5459,7 +5581,7 @@ export const App: React.FC = () => {
                 selectedTopicId={activeSummary?.id ?? null}
                 isAuthorized={isAuthorized}
                 currentUser={currentUser}
-                unreadNotificationCount={unreadCount}
+                unreadNotificationCount={messageBadgeCount}
                 pendingNewCount={pendingNewCount}
                 isLoading={feedLoading}
                 isLoadingMore={loadingMoreTopics}
@@ -5502,6 +5624,10 @@ export const App: React.FC = () => {
                 onApplyCustomTopRange={handleApplyCustomTopRange}
                 onRequestCustomTopGuestLogin={handleRequestCustomTopGuestLogin}
                 winCaptionInset
+                sidebarCollapsed={sidebarCollapsed}
+                onToggleSidebar={showSidebarToggleButton ? toggleSidebar : undefined}
+                topHeaderCollapsed={homeTopHeaderCollapsed}
+                onToggleTopHeader={showTopHeaderToggleButton ? toggleHomeTopHeader : undefined}
               />
             )}
             {!isWideLayout && narrowShowingReader && profileWorkbenchActive && profilePreviewDraft ? (

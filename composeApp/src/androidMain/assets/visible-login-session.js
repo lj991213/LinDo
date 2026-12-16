@@ -20,15 +20,16 @@
     }
     function ready(u) {
         // On Android, returning ready destroys this WebView. Let the forum finish its
-        // own bootstrap first. Never poll the server or require an optional cookie.
-        if (settleLogin && (document.readyState !== 'complete' || splashVisible())) {
+        // initial post-login bootstrap and commit rotated `_rt` / `_t` cookies first.
+        var splash = splashVisible();
+        if (settleLogin && (document.readyState !== 'complete' || splash)) {
             var seen = window.__lindoLoginHandoff;
             if (!seen || seen.owner !== owner || seen.id !== u.id || seen.username !== u.username) {
                 seen = {owner:owner, id:u.id, username:u.username, since:Date.now()};
                 window.__lindoLoginHandoff = seen;
             }
-            // A slow image must not prevent sign-in. Every poll still requires a live identity.
-            if (Date.now() - seen.since < 2000) return JSON.stringify({state:'settling'});
+            // Allow up to 5.5s while Discourse #d-splash bootstrap is active; cap lone stuck subresources at 2s.
+            if (Date.now() - seen.since < (splash ? 5500 : 2000)) return JSON.stringify({state:'settling'});
         }
         return JSON.stringify({state:'ready', user:u, csrf:csrf});
     }

@@ -17,9 +17,12 @@ import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.SavedAccounts
+import do_.linux.lindo.core.network.StartupClearance
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -42,9 +45,43 @@ import kotlin.coroutines.resume
 internal object BrowserEnvironmentReset {
     private const val ENV_PREF_NAME = "lindo_webview_env"
     private const val KEY_DATA_SUFFIX_GEN = "data_suffix_gen"
+    private const val KEY_CLEARANCE_ENV = "last_clearance_env"
     private const val SUFFIX_PREFIX = "env"
 
     private val resetMutex = Mutex()
+    private val startupClearance = StartupClearance()
+
+    // Independent of account persistence: saving a new user_agent during onPause must
+    // not acknowledge an interrupted WebView cleanup. Only expire the forum clearance.
+    fun prepareStartupCookies(
+        context: Context, raw: String, userAgent: String, legacyUserAgent: String?, readInfos: () -> List<String>
+    ): String {
+        if (userAgent.isBlank()) return raw
+        val env = context.getSharedPreferences(ENV_PREF_NAME, Context.MODE_PRIVATE)
+        val current = "${LinDoDiagnosticLogger.APP_BUILD}|$userAgent"
+        val stored = env.getString(KEY_CLEARANCE_ENV, null)
+        val previous = stored ?: legacyUserAgent?.let { "legacy|$it" }
+        // Preserve the old UA until a real UA migration is confirmed, even if onPause saves the new one.
+        val baseline = if (startupClearance.userAgentChanged(previous, current)) previous else current
+        if (stored != baseline) env.edit().putString(KEY_CLEARANCE_ENV, baseline).apply()
+        return startupClearance.prepare(raw, previous, current, readInfos) {
+            CoroutineScope(MainActivity.cookieIoDispatcher).launch {
+                val completed = runCatching {
+                    MainActivity.sanitizeStaleClearanceCookiesBeforeVerify(upgrading = true)
+                    MainActivity.currentWebViewCookieManager().flush()
+                    MainActivity.readCurrentClearanceValues(strict = true).isEmpty() &&
+                        env.edit().putString(KEY_CLEARANCE_ENV, current).commit()
+                }.getOrDefault(false)
+                if (completed) {
+                    LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "BrowserEnv", "Startup clearance refresh complete")
+                } else {
+                    LinDoDiagnosticLogger.warn(DiagnosticCategory.NETWORK, "BrowserEnv", "Clearance refresh incomplete, retrying next launch")
+                }
+            }
+        }
+    }
+
+    suspend fun awaitStartupCookies() = startupClearance.await()
 
     @Volatile
     var activeDataDirectorySuffix: String = "default"

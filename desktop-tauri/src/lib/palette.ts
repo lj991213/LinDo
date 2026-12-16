@@ -593,9 +593,16 @@ export function resolveForumAssetUrl(raw?: string | null): string {
   }
 
   let normalized = trimmed;
-  if (normalized.startsWith("//")) {
+  if (/^upload:\/\//i.test(normalized)) {
+    const token = normalized.slice("upload://".length).replace(/^\/+/, "");
+    if (!token) return "";
+    normalized = `https://linux.do/uploads/short-url/${token}`;
+  } else if (normalized.startsWith("//")) {
     normalized = `https:${normalized}`;
   } else if (!normalized.startsWith("http://") && !normalized.startsWith("https://")) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+      return "";
+    }
     normalized = `https://linux.do${normalized.startsWith("/") ? "" : "/"}${normalized}`;
   }
 

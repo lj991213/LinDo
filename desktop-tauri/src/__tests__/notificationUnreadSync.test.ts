@@ -160,14 +160,14 @@ describe("Foreground unread notification parsing and live badge sync", () => {
     expect(nextPage.items[0].read).toBe(false);
   });
 
-  it("App syncs high-priority unread badge on 90s cadence + 1.5s-deferred focus with 0 MessageBus probes, no tab-switch spam, and 429 backoff", async () => {
+  it("App syncs high-priority unread badge on 60s cadence + 1.5s-deferred focus with 0 MessageBus probes, no tab-switch spam, and 429 backoff", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
     mockWindows("main");
 
     expect(discourseMessageBus.topicFallbackNeeded).toBe(true);
-    expect(DESKTOP_UNREAD_POLL_INTERVAL_MS).toBe(90_000);
+    expect(DESKTOP_UNREAD_POLL_INTERVAL_MS).toBe(60_000);
     expect(DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS).toBe(30_000);
     expect(DESKTOP_UNREAD_FOCUS_DELAY_MS).toBe(1_500);
     expect(DESKTOP_UNREAD_BACKOFF_BASE_MS).toBe(60_000);
@@ -251,9 +251,9 @@ describe("Foreground unread notification parsing and live badge sync", () => {
     // Simulate a new high-priority reply arriving on server
     highPriorityUnread = 1;
 
-    // 1. Advancing the calm 90s foreground interval refreshes unread badge even on DISCOVER tab
+    // 1. Advancing the 60s foreground interval refreshes unread badge even on DISCOVER tab
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(90_100);
+      await vi.advanceTimersByTimeAsync(60_100);
     });
     expect(sessionPollCount).toBe(2);
     const messagesRailBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("aside button")).find(

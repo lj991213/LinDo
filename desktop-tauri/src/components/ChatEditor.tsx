@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState, useLayoutEffect, type Clipboa
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { downloadAndOpenSiteAttachment, fetchForumTemplates, isSiteAttachmentUrl, SiteError, uploadMediaToSite } from "../lib/api";
 import { chatFile, isChatImageFile, type ChatFile } from "../lib/communityTools";
-import { useForumImageSrc } from "../lib/forumMedia";
+import { discardFailedBlob, reloadDirectImageCache, useForumImageSrc } from "../lib/forumMedia";
 import { fileToPreparedUpload, handleComposerTextareaPaste, type PreparedUploadFile } from "../lib/composerMedia";
 import { dateMarkup } from "../lib/forumComposerTools";
 import { expandForumTemplate, type ForumTemplate } from "../lib/composerTemplates";
@@ -71,10 +71,15 @@ export function FileLink({
   const [attempt, setAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const handleFail = useCallback(() => setFailed(true), []);
-  const previewSrc = useForumImageSrc(isImage ? (file.thumbnailUrl || file.url) : null, "", attempt, handleFail);
+  const rawPreviewUrl = isImage ? (file.thumbnailUrl || file.url) : null;
+  const previewSrc = useForumImageSrc(rawPreviewUrl, "", attempt, handleFail);
   useEffect(() => { setFailed(false); setAttempt(0); }, [file.url, file.thumbnailUrl]);
   const openAttachment = () => {
     if (isImage && failed) {
+      if (rawPreviewUrl) {
+        discardFailedBlob(rawPreviewUrl, previewSrc || undefined);
+        reloadDirectImageCache(previewSrc || rawPreviewUrl);
+      }
       setFailed(false);
       setAttempt(n => n + 1);
       return;
@@ -115,7 +120,7 @@ export function FileLink({
     {isImage && (failed ? (
       <span className="chat-file-fallback"><I.Refresh size={14}/> 图片加载失败，点击重试</span>
     ) : previewSrc ? (
-      <img width="180" loading="lazy" referrerPolicy="no-referrer" src={previewSrc} alt={file.name} onError={handleFail} />
+      <img key={`${rawPreviewUrl || file.url}:${attempt}`} width="180" loading="lazy" src={previewSrc} alt={file.name} onError={handleFail} />
     ) : (
       <span className="chat-file-fallback">正在加载图片…</span>
     ))}

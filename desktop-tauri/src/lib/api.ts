@@ -725,7 +725,7 @@ export function isSiteAttachmentUrl(rawUrl: string): boolean {
 export interface SiteAttachmentDownloadOutcome {
   ok: boolean;
   status: number;
-  errorKind?: "challenge" | "auth_required" | "cancelled" | "not_found" | "too_large" | "invalid_url" | "error" | string | null;
+  errorKind?: "challenge" | "cdn_challenge" | "auth_required" | "cancelled" | "not_found" | "too_large" | "invalid_url" | "error" | string | null;
   errorMessage?: string | null;
   fileName?: string | null;
   savedPath?: string | null;
@@ -743,6 +743,12 @@ export interface DownloadedSiteAttachment {
 }
 
 const inflightSiteAttachmentDownloads = new Map<string, Promise<DownloadedSiteAttachment>>();
+const recentAttachmentChallengeAtByUrl = new Map<string, number>();
+const ATTACHMENT_VERIFY_LOOP_GUARD_MS = 15_000;
+
+export function resetAttachmentVerifyLoopGuardForTest(): void {
+  recentAttachmentChallengeAtByUrl.clear();
+}
 
 export async function downloadAndOpenSiteAttachment(
   rawUrl: string,
@@ -782,6 +788,15 @@ export async function downloadAndOpenSiteAttachment(
           { method: "GET", path: diagPath, status: res?.status ?? 0, durationMs: ms, note: msg }
         );
         if (kind === "challenge") {
+          const now = Date.now();
+          const prevChallengeAt = recentAttachmentChallengeAtByUrl.get(normalizedUrl) ?? 0;
+          recentAttachmentChallengeAtByUrl.set(normalizedUrl, now);
+          if (prevChallengeAt > 0 && now - prevChallengeAt < ATTACHMENT_VERIFY_LOOP_GUARD_MS) {
+            throw new SiteError(
+              "站点验证刚刚通过，但附件下载通道仍被拦截，请稍候重试或在浏览器中打开原链接下载",
+              { status: res?.status || 403 }
+            );
+          }
           throw new SiteError(msg, { isVerification: true, status: res?.status || 403 });
         }
         if (kind === "auth_required") {
@@ -789,6 +804,7 @@ export async function downloadAndOpenSiteAttachment(
         }
         throw new SiteError(msg, { status: res?.status || 0 });
       }
+      recentAttachmentChallengeAtByUrl.delete(normalizedUrl);
       const fileName = String(res.fileName || "attachment");
       const savedPath = String(res.savedPath || "");
       const safeBasename = savedPath.split(/[\\/]/).filter(Boolean).pop() || fileName;
@@ -856,6 +872,7 @@ export async function savePreferencesToRust(preferences: UserPreferences): Promi
 }
 
 export async function clearNetworkMemory(): Promise<void> {
+  recentAttachmentChallengeAtByUrl.clear();
   return invoke("clear_network_memory");
 }
 
@@ -997,6 +1014,10 @@ export function parsePinnedTopicInput(raw: string): { topicId: number; slug?: st
 
 export async function savePinnedTopicsInRust(topics: PinnedTopicRecord[]): Promise<void> {
   await invoke("save_pinned_topics", { topics: normalizePinnedTopicList(topics) });
+}
+
+export async function setChatBadgeInRust(chatOwner: string, chatCount: number): Promise<void> {
+  return invoke("set_unread_badge", { chatOwner, chatCount: Math.min(100, chatCount) });
 }
 
 export async function setUnreadBadgeInRust(count: number): Promise<void> {
@@ -1762,7 +1783,7 @@ export function parseSessionUnreadCount(cu: any): number {
   );
 }
 
-export async function refreshCurrentUserSession(): Promise<{ profile: UserProfile | null; unread: number }> {
+export async function refreshCurrentUserSession(stillCurrent: () => boolean = () => true): Promise<{ profile: UserProfile | null; unread: number }> {
   const res = await siteRequest("https://linux.do/session/current.json", "GET", undefined, {
     "Discourse-Background": "true",
   });
@@ -1778,7 +1799,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
   }
   const data = safeJson(res.body);
   const cu = data?.current_user;
-  if (!cu?.username) {
+  if (!stillCurrent() || !cu?.username) {
     return { profile: null, unread: 0 };
   }
   const profile: UserProfile = {
@@ -1811,7 +1832,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
     }
   }
   await updateCurrentUserInRust(profile);
-  await setUnreadBadgeInRust(unread);
+  if (stillCurrent()) await setUnreadBadgeInRust(unread);
   return { profile, unread };
 }
 
