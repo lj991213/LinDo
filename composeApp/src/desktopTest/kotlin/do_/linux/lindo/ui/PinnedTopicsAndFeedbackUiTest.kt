@@ -484,7 +484,7 @@ class PinnedTopicsAndFeedbackUiTest {
         }
 
     @Test
-    fun mobileHomeTopHeaderShowsPinnedTopicsButtonWhileWideFeedHidesIt() =
+    fun homeHeaderShowsPinnedTopicsButtonUnlessDesktopRailProvidesIt() =
         runDesktopComposeUiTest(width = 430, height = 760) {
             val openCount = AtomicInteger(0)
             var wideMode by mutableStateOf(false)

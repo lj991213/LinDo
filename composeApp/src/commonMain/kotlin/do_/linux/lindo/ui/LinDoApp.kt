@@ -9203,7 +9203,8 @@ internal fun CommunityHomeFeedPane(
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                if (!useWideFeedSurface) {
+                // Android tablets and foldables keep the bottom dock, which has no pinned list.
+                if (!useWideFeedSurface || isAndroidRuntime) {
                     HomeTopPinnedTopicsButton(onClick = onOpenPinnedTopics)
                     Spacer(modifier = Modifier.width(4.dp))
                 }

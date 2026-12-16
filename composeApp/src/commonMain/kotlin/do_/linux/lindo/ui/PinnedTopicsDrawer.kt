@@ -12,6 +12,13 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -92,35 +99,26 @@ internal fun PinnedTopicsSheet(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    // Match the split container, including landscape cutouts. Android has no desktop rail.
+    val mobileSplit = isWideLayout && isAndroidRuntime
+    val bounds = if (mobileSplit) {
+        Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal))
+    } else Modifier
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().then(bounds)) {
         val railOffset = when {
-            !isWideLayout -> 0.dp
+            !isWideLayout || mobileSplit -> 0.dp
             macTitleBarInset > 0.dp -> 76.dp
             maxWidth < 760.dp -> 64.dp
             else -> 72.dp
         }
-        val availableWide = (maxWidth - railOffset).coerceAtLeast(300.dp)
-        val drawerStartOffset: Dp
-        val drawerWidth: Dp
-        if (isWideLayout) {
-            if (isReaderPaneCollapsed && availableWide > 820.dp) {
-                drawerWidth = 820.dp
-                drawerStartOffset = railOffset + (availableWide - drawerWidth) / 2
-            } else if (isReaderPaneCollapsed) {
-                drawerWidth = availableWide
-                drawerStartOffset = railOffset
-            } else {
-                val computedLeftDp = computeSplitPaneLeftWidthDp(
-                    availableContentWidthDp = availableWide.value,
-                    fraction = splitFraction
-                ).dp
-                drawerWidth = computedLeftDp.coerceIn(300.dp, availableWide)
-                drawerStartOffset = railOffset
-            }
-        } else {
-            drawerStartOffset = 0.dp
-            drawerWidth = maxWidth
-        }
+        val pane = if (isWideLayout) computeWidePaneLayoutTargets(
+            containerWidthDp = (maxWidth - railOffset).value,
+            splitFraction = splitFraction,
+            isFeedCollapsed = false,
+            isReaderCollapsed = isReaderPaneCollapsed
+        ) else null
+        val drawerStartOffset = railOffset + (pane?.feedLeadingPadDp ?: 0f).dp
+        val drawerWidth = pane?.feedWidthDp?.dp ?: maxWidth
 
         // 点击遮罩或右侧区域空白处关闭抽屉
         Box(
