@@ -252,15 +252,59 @@ object CookieSentinel {
         }
     }
 
+    private val ephemeralRuntimeCookieNames = setOf("_rt")
+    private val subresourceForbiddenSessionCookieNames = setOf("_rt", "_forum_session", "authentication_data")
+    private val publicAnonymousSubresourcePrefixes = listOf(
+        "/user_avatar/",
+        "/letter_avatar",
+        "/images/",
+        "/stylesheets/",
+        "/svg-sprite/",
+        "/extra-locales/",
+        "/favicon",
+        "/manifest.webmanifest"
+    )
+
+    internal fun isPublicAnonymousSubresourcePath(urlPath: String?): Boolean {
+        val cleanPath = urlPath?.trim()?.substringBefore('?')?.substringBefore('#')?.lowercase().orEmpty()
+        if (cleanPath.isEmpty()) return false
+        return publicAnonymousSubresourcePrefixes.any { cleanPath.startsWith(it) }
+    }
+
     fun buildCookieHeader(
+        nowMs: Long = System.currentTimeMillis(),
+        targetHost: String = "linux.do",
+        includeCloudflareCookies: Boolean = UserApiKeyAuthManager.webViewHttpExecutor == null &&
+            !UserApiKeyAuthManager.requireBrowserTransportOnly,
+        includeEphemeralRuntimeCookies: Boolean = false
+    ): String {
+        return resolveWinningCookies(nowMs, targetHost)
+            .entries
+            .filterNot { it.key == "_t" && it.value.value == "demo_session_token" }
+            .filter { includeEphemeralRuntimeCookies || it.key !in ephemeralRuntimeCookieNames }
+            .filter { includeCloudflareCookies || it.key !in cfTrustCookieNames }
+            .joinToString("; ") { "${it.key}=${it.value.value}" }
+    }
+
+    /**
+     * Builds a strictly read-only cookie header for native subresource loaders (OkHttp image/save-image,
+     * redirect resolvers, Stagefright `VideoView`) that do NOT share WebView's TLS stack or consume `Set-Cookie`:
+     * - Never exports ephemeral/mutable session rotation cookies (`_rt`, `_forum_session`, `authentication_data`);
+     * - Never exports `_t` on public static subresources (`/user_avatar/`, `/letter_avatar*`, `/images/`, etc.);
+     * - Exports read-only `_t` only on potentially access-controlled origin attachments (`/uploads/`, `/secure-uploads/`, etc.).
+     */
+    fun buildSubresourceCookieHeader(
+        urlPath: String?,
         nowMs: Long = System.currentTimeMillis(),
         targetHost: String = "linux.do",
         includeCloudflareCookies: Boolean = UserApiKeyAuthManager.webViewHttpExecutor == null &&
             !UserApiKeyAuthManager.requireBrowserTransportOnly
     ): String {
+        val omitAccountToken = isPublicAnonymousSubresourcePath(urlPath)
         return resolveWinningCookies(nowMs, targetHost)
             .entries
-            .filterNot { it.key == "_t" && it.value.value == "demo_session_token" }
+            .filterNot { it.key == "_t" && (omitAccountToken || it.value.value == "demo_session_token") }
+            .filterNot { it.key in subresourceForbiddenSessionCookieNames }
             .filter { includeCloudflareCookies || it.key !in cfTrustCookieNames }
             .joinToString("; ") { "${it.key}=${it.value.value}" }
     }
@@ -383,9 +427,14 @@ object CookieSentinel {
                 presentCookies.remove("cf_clearance")
             }
         }
-        // 当完整浏览器快照携带有效 `_t` 会话时，同步淘汰浏览器侧已过期的 Cloudflare 信任 Cookie，防止旧 cf_clearance 被持久化并在冷启动时回灌
+        // 当完整浏览器快照携带有效 `_t` 会话时：
+        // 1) 同步淘汰浏览器侧已过期的 Cloudflare 信任 Cookie，防止旧 cf_clearance 被持久化并在冷启动时回灌；
+        // 2) 同步淘汰浏览器侧已被服务端单次消费并清除的瞬态运行时 Cookie `_rt`，彻底杜绝内存中残留“僵尸 `_rt`”。
         val tVal = presentCookies["_t"]
         if (!tVal.isNullOrBlank() && tVal != "demo_session_token") {
+            if ("_rt" !in presentCookies) {
+                removeCookieByName("_rt", domain = domain)
+            }
             for (cfName in cfTrustCookieNames) {
                 if (cfName !in presentCookies) {
                     removeCookieByName(cfName, domain = domain)
@@ -3993,11 +4042,17 @@ object LinuxDoRepository {
                             builder.header("Sec-Fetch-Site", if (isLinuxDoHost) "same-origin" else "cross-site")
                         }
                         if (host == "linux.do" || host.endsWith(".linux.do")) {
-                            val imgCookie = CookieSentinel.buildCookieHeader(targetHost = host)
+                            val subPath = runCatching { java.net.URI(cleanUrl).rawPath }.getOrNull() ?: orig.url.encodedPath
+                            val imgCookie = CookieSentinel.buildSubresourceCookieHeader(
+                                urlPath = subPath,
+                                targetHost = host
+                            )
                             if (imgCookie.isNotEmpty()) {
                                 builder.header("Cookie", imgCookie)
                             }
-                            if (!UserApiKeyAuthManager.hasValidWebSessionCookie()) {
+                            if (!CookieSentinel.isPublicAnonymousSubresourcePath(subPath) &&
+                                !UserApiKeyAuthManager.hasValidWebSessionCookie()
+                            ) {
                                 UserApiKeyAuthManager.getApiKey()?.takeIf { it.isNotBlank() }?.let { key ->
                                     builder.header("User-Api-Key", key)
                                     builder.header("User-Api-Client-Id", UserApiKeyAuthManager.getClientId())
@@ -4333,6 +4388,8 @@ object LinuxDoRepository {
         if (now - last >= 30_000L && lastBackgroundChallengeLogAtMs.compareAndSet(last, now)) {
             val cfTag = diagSink?.cfTag?.takeIf { it.isNotBlank() }
                 ?: LinDoDiagnosticLogger.secretTag("cf", carriedCf)
+            val tTag = diagSink?.tTag?.takeIf { it.isNotBlank() }
+                ?: LinDoDiagnosticLogger.secretTag("t", winCookies["_t"]?.value?.takeUnless { it == "demo_session_token" })
             val hasRt = diagSink?.hasRt ?: (winCookies["_rt"]?.value?.isNotBlank() == true)
             val csrfMode = diagSink?.csrfMode?.takeIf { it.isNotBlank() }
                 ?: if (!cachedCsrfToken.isNullOrBlank()) "cached" else "none"
@@ -4345,7 +4402,7 @@ object LinuxDoRepository {
                 DiagnosticCategory.NETWORK,
                 "BackgroundChallenge",
                 "request=$request operation=${method.uppercase()} ${LinDoDiagnosticLogger.normalizePathForTelemetry(url)} " +
-                    "status=$status $evidence bg=true cf=$cfTag rt=$hasRt csrf=$csrfMode ref=$ref " +
+                    "status=$status $evidence bg=true cf=$cfTag t=$tTag rt=$hasRt csrf=$csrfMode ref=$ref " +
                     "hasCf=$hasHealthyCf streak=${decision.streak} writeStreak=${decision.writeStreak} " +
                     "prewarmRequested=${decision.requestPrewarm && status != 429}"
             )
@@ -4917,6 +4974,12 @@ object LinuxDoRepository {
                         val latestWin = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
                         if (diagSink.cfTag.isNullOrBlank()) {
                             diagSink.cfTag = LinDoDiagnosticLogger.secretTag("cf", latestWin["cf_clearance"]?.value)
+                        }
+                        if (diagSink.tTag.isNullOrBlank()) {
+                            diagSink.tTag = LinDoDiagnosticLogger.secretTag(
+                                "t",
+                                latestWin["_t"]?.value?.takeUnless { it == "demo_session_token" }
+                            )
                         }
                         if (diagSink.hasRt == null) {
                             diagSink.hasRt = latestWin["_rt"]?.value?.isNotBlank() == true
@@ -6738,14 +6801,12 @@ object LinuxDoRepository {
             !(NetworkRecoveryPolicy.enabled && NetworkRecoveryPolicy.verifying) &&
             latestPrivateRead.get()?.let { it.key == probe.key && it.at > probe.at } != true
         val headers = if (background) mapOf("Discourse-Background" to "true") else emptyMap()
-        val directEchBackgroundCheck = background &&
-            EchRoutingPolicy.snapshot.active &&
-            !EchRoutingPolicy.snapshot.vpnActive
+        // 所有网络模式（直连 ECH、VPN、系统代理、智能推荐）下的后台会话核验统一启用节流间隔，
+        // 避免刚收到后台 403 时在 2 秒内连发 `403 -> /session/current.json -> confirm -> GET /` 4 连发触发 Cloudflare 边缘节点按 IP 突发质询（HTTP 429 challenge）。
+        val pacedBackgroundCheck = background
         val cachedAccount = UserApiKeyAuthManager.currentUser
 
-        // 直连 ECH 场景下刚收到后台 403 时，与前一笔请求拉开 1.2s 间隔再探 /session/current.json，
-        // 避免 `403 -> 404 -> 404 -> GET /` 2 秒内 4 连发触发 Cloudflare 边缘节点按 IP 突发质询（HTTP 429 challenge）。
-        if (directEchBackgroundCheck && authFailure) {
+        if (pacedBackgroundCheck && authFailure) {
             kotlinx.coroutines.delay(1_200L)
             if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
         }
@@ -6796,7 +6857,7 @@ object LinuxDoRepository {
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { return@withContext UserApiKeyAuthManager.fullProfileCache }
             if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
-            kotlinx.coroutines.delay(if (directEchBackgroundCheck) 1_600L else 1_000L)
+            kotlinx.coroutines.delay(if (pacedBackgroundCheck) 1_600L else 1_000L)
             if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
             val confirmRes = executeHttp(
                 url = "https://linux.do/session/current.json",
@@ -6817,7 +6878,7 @@ object LinuxDoRepository {
                 LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "SessionCheck",
                     "Session denied twice, waiting for independent confirmation (writeHoldMs=30000)")
                 onConfirmation(false)
-                if (directEchBackgroundCheck) {
+                if (pacedBackgroundCheck) {
                     kotlinx.coroutines.delay(1_800L)
                     if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
                 }

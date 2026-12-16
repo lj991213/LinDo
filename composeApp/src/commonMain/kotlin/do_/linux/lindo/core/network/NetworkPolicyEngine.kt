@@ -847,7 +847,10 @@ class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
     @Volatile var server: String? = null
     @Volatile var retryAfter: String? = null
     @Volatile var cfTag: String? = null
+    @Volatile var tTag: String? = null
     @Volatile var hasRt: Boolean? = null
+    @Volatile var rtTag: String? = null
+    @Volatile var loggedOutHeader: Boolean = false
     @Volatile var csrfMode: String? = null
     @Volatile var refPath: String? = null
     @Volatile var isBackground: Boolean? = null
@@ -859,7 +862,10 @@ class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
 
     fun formatCompactMeta(): String = buildList {
         cfTag?.takeIf { it.isNotBlank() }?.let { add("cf=$it") }
+        tTag?.takeIf { it.isNotBlank() }?.let { add("t=$it") }
         hasRt?.let { add("rt=$it") }
+        rtTag?.takeIf { it.isNotBlank() && it != "rt#none" }?.let { add("rtTag=$it") }
+        if (loggedOutHeader) add("loggedOutHdr=true")
         csrfMode?.takeIf { it.isNotBlank() }?.let { add("csrf=$it") }
         requestTag?.let { add("request=$it") }
         add("source=${responseSource ?: "unknown"}")

@@ -261,7 +261,7 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
             hdrs['X-Requested-With'] = 'XMLHttpRequest';
         }
         const currentOwner = cfg.csrfOwner || '';
-        const hadPriorOwner = typeof window.__lindoCsrfCookieOwner === 'string' && window.__lindoCsrfCookieOwner.length > 0;
+        const hadPriorOwner = typeof window.__lindoCsrfCookieOwner === 'string';
         const ownerChanged = hadPriorOwner && window.__lindoCsrfCookieOwner !== currentOwner;
         if (window.__lindoCsrfCookieOwner !== currentOwner) {
             if (ownerChanged) {

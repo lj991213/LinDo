@@ -3382,7 +3382,7 @@ impl BridgeEngine {
         if !need_init && !force_reload {
             self.sync_windows_navigation_route();
         }
-        self.seed_session().await?;
+        self.seed_session_verified(need_init || force_reload).await?;
 
         let status_obj = native_call("status", json!({}), 5).await.ok();
         let bridge_ua = status_obj
@@ -3757,6 +3757,17 @@ impl BridgeEngine {
         let to_set = Self::account_cookies_to_restore(&saved_map, fs_count > 0);
         if !to_set.is_empty() {
             native_call("setCookies", json!({ "cookies": to_set }), 10).await?;
+            if verify_browser_store && app_token.is_some() {
+                for _ in 0..2 {
+                    if Self::browser_session_token()
+                        .await
+                        .is_some_and(|opt| opt.is_some_and(|v| !v.is_empty()))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
         }
         self.inner.lock().unwrap().last_seeded_token = app_token.unwrap_or_default();
         Ok(())
@@ -3834,15 +3845,23 @@ impl BridgeEngine {
             cookies_val = native_call("cookies", json!({}), 10).await?;
         }
 
-        let allowed = ["_t", "_forum_session", "_rt", "cf_clearance", "__cf_bm", "_cfuvid"];
+        let allowed = ["_t", "_forum_session", "cf_clearance", "__cf_bm", "_cfuvid"];
         let mut deduped: HashMap<String, (String, bool)> = HashMap::new();
         let mut cf_candidates: Vec<(String, bool)> = Vec::new();
+        let mut found_rt = false;
 
         if let Some(arr) = cookies_val.get("cookies").and_then(|c| c.as_array()) {
             for item in arr {
                 let Some(name) = item.get("name").and_then(|n| n.as_str()) else { continue };
                 let Some(value) = item.get("value").and_then(|v| v.as_str()) else { continue };
-                if value.is_empty() || !allowed.contains(&name) {
+                if value.is_empty() {
+                    continue;
+                }
+                if name == "_rt" {
+                    found_rt = true;
+                    continue;
+                }
+                if !allowed.contains(&name) {
                     continue;
                 }
                 let host_only = item.get("hostOnly").and_then(|h| h.as_bool()).unwrap_or(true);
@@ -3881,7 +3900,6 @@ impl BridgeEngine {
         let mut pairs = Vec::new();
         let mut auth_pairs = Vec::new();
         let found_t = deduped.get("_t").map(|(v, _)| v.clone());
-        let found_rt = deduped.contains_key("_rt");
         for name in allowed {
             if let Some((value, _)) = deduped.get(name) {
                 pairs.push(format!("{name}={value}"));
@@ -4636,6 +4654,12 @@ impl BridgeEngine {
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
                     if eng_clone.shared_session_recovery(session_gen, request_navigation, true, eng_clone.recover_session_for_replay()).await {
+                        if let Some((username, _)) = eng_clone.passive_identity(session_gen, request_navigation) {
+                            let _ = app_clone.emit(
+                                "lindo://session-login-hint",
+                                json!({ "username": username, "needed": false }),
+                            );
+                        }
                         emit_diag(
                             &app_clone,
                             "INFO",
@@ -4654,6 +4678,12 @@ impl BridgeEngine {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| "Empty WebKit fetch status".to_string())? as u16;
         if auth_replayed && (200..300).contains(&status) {
+            if let Some((username, _)) = self.passive_identity(session_gen, request_navigation) {
+                let _ = app.emit(
+                    "lindo://session-login-hint",
+                    json!({ "username": username, "needed": false }),
+                );
+            }
             emit_diag(
                 app,
                 "INFO",
@@ -4954,6 +4984,9 @@ impl BridgeEngine {
 
         // A response from Discourse's identity endpoint can offer re-login without
         // changing the saved session. Destructive expiry still needs the forum page.
+        // Guard `needed == true` behind `browser_session_token` presence so a cold-start
+        // WKHTTPCookieStore XPC propagation race never flashes a false re-login banner
+        // before `confirm_passive_expiry` seeds `_t` and verifies!
         if !in_verification && is_logged_in && method_upper == "GET" && url == "https://linux.do/session/current.json" {
             if let Some((username, _)) = self.passive_identity(session_gen, request_navigation) {
                 if let Some(needed) = Self::session_login_hint(&eval_res, &username) {
@@ -4961,8 +4994,13 @@ impl BridgeEngine {
                         let key = self.session_recovery_key(session_gen, request_navigation);
                         let mut rt = self.inner.lock().unwrap();
                         if rt.writes_paused(key, Instant::now()) { rt.uncertain_session = None; }
+                        drop(rt);
+                        let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": false }));
+                    } else if Self::should_emit_relogin_hint_for_session_denial(
+                        Self::browser_session_token().await.flatten().as_deref(),
+                    ) {
+                        let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": true }));
                     }
-                    let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": needed }));
                 }
             }
         }
@@ -5212,6 +5250,34 @@ impl BridgeEngine {
         }
     }
 
+    fn should_emit_relogin_hint_for_session_denial(browser_tokens: Option<&[Vec<u8>]>) -> bool {
+        browser_tokens.is_some_and(|tokens| !tokens.is_empty())
+    }
+
+    fn login_hint_update_from_probe_evidence(
+        expected_username: &str,
+        browser_tokens: Option<&[Vec<u8>]>,
+        evidence: &Value,
+    ) -> Option<bool> {
+        if !Self::should_emit_relogin_hint_for_session_denial(browser_tokens) {
+            return None;
+        }
+        if evidence["authenticated"] == true {
+            let matches_user = evidence
+                .get("username")
+                .and_then(|u| u.as_str())
+                .map(|u| u.eq_ignore_ascii_case(expected_username))
+                .unwrap_or(true);
+            if matches_user {
+                return Some(false);
+            }
+        }
+        if evidence["sessionGuest"] == true && evidence["pageGuest"] != true {
+            return Some(true);
+        }
+        None
+    }
+
     fn session_login_hint(response: &Value, username: &str) -> Option<bool> {
         if response["redirected"].as_bool() != Some(false)
             || response["challenge"].as_str().is_some_and(|value| !value.is_empty()) {
@@ -5365,6 +5431,12 @@ impl BridgeEngine {
         let page = match page_guest { Some(true) => "guest", Some(false) => "unconfirmed", None => "unchecked" };
         emit_diag(app, "INFO", "AUTH", "SessionCheck", "核对站点登录状态",
             Some(&format!("source={source} status={status} browserHasT=true sessionGuest={session_guest} page={page}")));
+        if let Some(needed) = Self::login_hint_update_from_probe_evidence(&identity.0, Some(&browser_token), &evidence) {
+            let _ = app.emit(
+                "lindo://session-login-hint",
+                json!({ "username": identity.0, "needed": needed }),
+            );
+        }
         if !Self::can_confirm_official_session_expiry(Some(&browser_token), session_guest, page_guest) {
             return None;
         }
@@ -5430,6 +5502,10 @@ impl BridgeEngine {
                     );
                     match decision {
                         FallbackRescueDecision::Recovered { username } => {
+                            let _ = app.emit(
+                                "lindo://session-login-hint",
+                                json!({ "username": username, "needed": false }),
+                            );
                             emit_diag(
                                 app,
                                 "INFO",
@@ -8210,14 +8286,14 @@ impl BridgeEngine {
         Ok(())
     }
 
-    /// Collects the current authenticated session cookies (`_t`, `_forum_session`, `cf_clearance`, etc.)
-    /// and exact WebView `User-Agent` so Rust can download site attachments cleanly without losing login
-    /// state or mismatching Cloudflare's UA-bound `cf_clearance`.
+    /// Collects the current read-only attachment cookies (`_t`, `cf_clearance`, `__cf_bm`, `_cfuvid` —
+    /// strictly excluding ephemeral `_rt` and mutable `_forum_session` so Rust `reqwest` media downloads
+    /// never replay single-use refresh tokens or desync browser session rotation) and exact WebView `User-Agent`.
     pub async fn attachment_session_snapshot(&self) -> Result<AttachmentSessionSnapshot, String> {
         self.ensure_ready(false).await?;
         let cookies_val = native_call("cookies", json!({}), 10).await.ok();
 
-        let allowed = ["_t", "_forum_session", "_rt", "cf_clearance", "__cf_bm", "_cfuvid"];
+        let allowed = ["_t", "cf_clearance", "__cf_bm", "_cfuvid"];
         let mut deduped: HashMap<String, (String, bool)> = HashMap::new();
         let mut cf_candidates: Vec<(String, bool)> = Vec::new();
 
@@ -8278,7 +8354,7 @@ impl BridgeEngine {
 
         if is_logged_in {
             let saved_map = Self::parse_cookie_map(&persisted_raw_cookies);
-            for auth_name in ["_t", "_forum_session"] {
+            for auth_name in ["_t"] {
                 if !deduped.contains_key(auth_name) {
                     if let Some(saved_val) = saved_map.get(auth_name) {
                         if !saved_val.is_empty() && saved_val != "demo_session_token" {
@@ -10494,6 +10570,57 @@ mod tests {
         assert_eq!(
             decide_unchallenged_verify_origin_action(0, false, false, false),
             UnchallengedVerifyOriginDecision::ReportOriginWithoutChallenge
+        );
+    }
+
+    #[test]
+    fn relogin_hint_guards_against_unseeded_cold_start_and_clears_on_authenticated_probe() {
+        let seeded_tokens = vec![vec![0xaa, 0xbb, 0xcc]];
+        let empty_tokens: Vec<Vec<u8>> = Vec::new();
+
+        // 1. Cold-start WKHTTPCookieStore XPC propagation race (`browser_tokens` absent/empty):
+        // must NEVER prematurely flash `站点未识别 @xxx 的登录状态` before `confirm_passive_expiry` seeds `_t`!
+        assert!(!BridgeEngine::should_emit_relogin_hint_for_session_denial(None));
+        assert!(!BridgeEngine::should_emit_relogin_hint_for_session_denial(Some(&empty_tokens)));
+        assert!(BridgeEngine::should_emit_relogin_hint_for_session_denial(Some(&seeded_tokens)));
+        assert_eq!(
+            BridgeEngine::login_hint_update_from_probe_evidence(
+                "jedilus",
+                None,
+                &json!({"status": 200, "authenticated": true, "username": "jedilus"}),
+            ),
+            None
+        );
+
+        // 2. Once `_t` is present and background `observe_guest_session` confirms `authenticated: true`,
+        // emit `Some(false)` to immediately clear any stale re-login banner!
+        assert_eq!(
+            BridgeEngine::login_hint_update_from_probe_evidence(
+                "jedilus",
+                Some(&seeded_tokens),
+                &json!({"status": 200, "authenticated": true, "username": "Jedilus", "sessionGuest": false}),
+            ),
+            Some(false)
+        );
+        // Mismatched username must not clear the current account's warning
+        assert_eq!(
+            BridgeEngine::login_hint_update_from_probe_evidence(
+                "jedilus",
+                Some(&seeded_tokens),
+                &json!({"status": 200, "authenticated": true, "username": "someone_else"}),
+            ),
+            None
+        );
+
+        // 3. When `_t` IS in the browser store and `/session/current.json` confirms guest while homepage
+        // is blocked/unconfirmed (`pageGuest != true`), surface the non-destructive re-login hint (`Some(true)`).
+        assert_eq!(
+            BridgeEngine::login_hint_update_from_probe_evidence(
+                "jedilus",
+                Some(&seeded_tokens),
+                &json!({"status": 404, "authenticated": false, "sessionGuest": true, "pageGuest": null}),
+            ),
+            Some(true)
         );
     }
 

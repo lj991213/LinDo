@@ -1460,4 +1460,115 @@ class AndroidNetworkRecoveryTest {
             CookieSentinel.clearAll()
         }
     }
+
+    @Test
+    fun cookieSentinelPurgesConsumedRtAndIsolatesSubresourceCookiesAndSpacesVpnSessionChecks() = kotlinx.coroutines.runBlocking {
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevBrowserOnly = UserApiKeyAuthManager.requireBrowserTransportOnly
+        val prevEchSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+        CookieSentinel.clearAll()
+        try {
+            UserApiKeyAuthManager.webViewHttpExecutor = null
+            UserApiKeyAuthManager.requireBrowserTransportOnly = false
+
+            // 1. Login snapshot carries `_t`, `_forum_session`, single-use `_rt`, and `cf_clearance`:
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=tok_initial; _forum_session=fs_initial; _rt=rt_single_use; cf_clearance=cf_live",
+                domain = "linux.do"
+            )
+            assertEquals("rt_single_use", CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_rt"]?.value)
+            // Persistence/default header (`buildCookieHeader`) must NEVER export ephemeral `_rt` to disk!
+            val diskSnapshot = CookieSentinel.buildCookieHeader(targetHost = "linux.do", includeCloudflareCookies = true)
+            assertTrue(diskSnapshot.contains("_t=tok_initial"))
+            assertFalse(diskSnapshot.contains("_rt="), "Ephemeral _rt must never be exported to persisted raw_cookies")
+
+            // Subresource cookie isolation:
+            // - Public avatars/emojis carry ZERO account session cookies (`_t`, `_forum_session`, `_rt`):
+            val avatarHeader = CookieSentinel.buildSubresourceCookieHeader(
+                urlPath = "/user_avatar/linux.do/alice/144/123_2.png",
+                targetHost = "linux.do",
+                includeCloudflareCookies = true
+            )
+            assertFalse(avatarHeader.contains("_t="))
+            assertFalse(avatarHeader.contains("_forum_session="))
+            assertFalse(avatarHeader.contains("_rt="))
+            assertTrue(avatarHeader.contains("cf_clearance=cf_live"))
+
+            // - Protected origin uploads carry read-only `_t`, strictly stripping `_rt` and `_forum_session`:
+            val uploadHeader = CookieSentinel.buildSubresourceCookieHeader(
+                urlPath = "/uploads/default/original/4X/a/b/c/file.png",
+                targetHost = "linux.do",
+                includeCloudflareCookies = false
+            )
+            assertEquals("_t=tok_initial", uploadHeader)
+
+            // 2. Browser consumes & deletes `_rt` on first API call (`GET /latest.json` -> `_rt` absent):
+            // `CookieSentinel` must immediately purge the consumed `_rt` (zero zombie `_rt` retention!).
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=tok_rotated; _forum_session=fs_rotated; cf_clearance=cf_live",
+                domain = "linux.do"
+            )
+            assertNull(
+                CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_rt"],
+                "Consumed _rt missing from authoritative browser snapshot must be purged immediately"
+            )
+            assertEquals("tok_rotated", CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value)
+
+            // 3. Redacted forensic `BridgeCallDiagSink` metadata carries `t=t#...`, `rtTag=rt#...`, `loggedOutHdr=true`
+            val sink = do_.linux.lindo.core.network.BridgeCallDiagSink().apply {
+                cfTag = "cf#b34952"
+                tTag = "t#1a2b3c"
+                hasRt = true
+                rtTag = "rt#9f8e7d"
+                loggedOutHeader = true
+                csrfMode = "cached"
+                requestTag = "2a7a90ea"
+                responseSource = "target"
+                targetDispatched = true
+            }
+            val meta = sink.formatCompactMeta()
+            assertTrue(meta.contains("cf=cf#b34952 t=t#1a2b3c rt=true rtTag=rt#9f8e7d loggedOutHdr=true"))
+
+            // 4. VPN mode (`echActive = false, vpnActive = true`) ALSO spaces background auth-failure session checks
+            // so `403 -> /session/current.json -> confirm -> GET /` never bursts 4 requests within 2.1s!
+            do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(
+                prevEchSnap.copy(
+                    mode = do_.linux.lindo.core.network.EchRoutingMode.SYSTEM_DEFAULT,
+                    active = false,
+                    vpnActive = true
+                )
+            )
+            val user = AuthenticatedUserProfile(userId = 88, username = "huawei_vpn", displayName = "H", trustLevel = 2)
+            UserApiKeyAuthManager.restorePersistedSession(user, null, "_t=vpn_tok")
+            val timestamps = java.util.concurrent.CopyOnWriteArrayList<Long>()
+            val homeReached = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val triggerAtMs = System.currentTimeMillis()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                timestamps += System.currentTimeMillis()
+                when (url) {
+                    "https://linux.do/session/current.json" -> 404 to ""
+                    "https://linux.do/" -> {
+                        homeReached.complete(Unit)
+                        200 to "<html>inconclusive</html>"
+                    }
+                    else -> 200 to "{}"
+                }
+            }
+            LinuxDoRepository.scheduleAuthVerificationIfNeeded(passive = false)
+            kotlinx.coroutines.withTimeout(10_000L) { homeReached.await() }
+            assertEquals(3, timestamps.size)
+            val firstGap = timestamps[0] - triggerAtMs
+            val secondGap = timestamps[1] - timestamps[0]
+            val thirdGap = timestamps[2] - timestamps[1]
+            assertTrue(firstGap >= 1_000L, "VPN auth-denial first probe should wait ~1.2s, got ${firstGap}ms")
+            assertTrue(secondGap >= 1_400L, "VPN confirm probe should wait ~1.6s, got ${secondGap}ms")
+            assertTrue(thirdGap >= 1_600L, "VPN homepage confirmation should wait ~1.8s, got ${thirdGap}ms")
+        } finally {
+            do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(prevEchSnap)
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.requireBrowserTransportOnly = prevBrowserOnly
+            UserApiKeyAuthManager.logout()
+            CookieSentinel.clearAll()
+        }
+    }
 }

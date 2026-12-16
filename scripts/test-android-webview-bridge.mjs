@@ -419,3 +419,27 @@ test("a late CSRF refresh from a previous owner cannot dispatch or replace the c
   assert.deepEqual(env.fetchCalls.filter(c=>c.opts.method==="POST").map(c=>c.url),["https://linux.do/chat/8.json"]);
   assert.equal(env.results.find(r=>r.reqId==="a").status,0);
 });
+
+test("transitioning from empty guest csrfOwner to authenticated csrfOwner invalidates cached guest CSRF", async () => {
+  let csrfFetches = 0;
+  const env = createBridgeEnv({
+    fetchImpl: async (url) => {
+      if (url.endsWith("/session/csrf.json")) {
+        csrfFetches += 1;
+        return Response.json({ csrf: "authed_csrf" });
+      }
+      return Response.json({ ok: true });
+    }
+  });
+  // 1. Guest read establishes `window.__lindoCsrfCookieOwner = ""` and suppose a guest CSRF was cached:
+  env.dispatch({ reqId: "guest_get", csrfOwner: "", method: "GET", url: "https://linux.do/latest.json" });
+  await env.advanceTime(50);
+  env.context.__lindoCsrf = "stale_guest_csrf";
+  // 2. First authenticated POST after WebLogin (`csrfOwner: "authed_owner"`) MUST discard `stale_guest_csrf` and fetch `authed_csrf`!
+  env.dispatch({ reqId: "authed_post", csrfOwner: "authed_owner", method: "POST", url: "https://linux.do/topics/timings" });
+  await env.advanceTime(50);
+  assert.equal(csrfFetches, 1);
+  const postCall = env.fetchCalls.find((c) => c.url.endsWith("/topics/timings"));
+  assert.ok(postCall);
+  assert.equal(postCall.opts.headers["X-CSRF-Token"], "authed_csrf");
+});
