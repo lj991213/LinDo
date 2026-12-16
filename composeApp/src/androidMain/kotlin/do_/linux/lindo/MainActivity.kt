@@ -6627,6 +6627,7 @@ internal fun AndroidWebLoginModal(
     var loginRetry by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
     var canRetryLookup by remember(initialUrl) { mutableStateOf(false) }
     var loginHint by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var challengeWidgetBlocked by remember(initialUrl) { mutableStateOf(false) }
     var downloadListener by remember(initialUrl) { mutableStateOf<android.webkit.DownloadListener?>(null) }
 
     val epochGate = remember(initialUrl) { AndroidVerificationEnginePolicy.VerificationEpochGate() }
@@ -6662,9 +6663,9 @@ internal fun AndroidWebLoginModal(
             if (!completed && !dismissed && !settlingToComplete) presentCard = true
         }
     }
-    LaunchedEffect(presentCard, pageError, settlingToComplete) {
+    LaunchedEffect(presentCard, pageError, settlingToComplete, challengeWidgetBlocked) {
         if (!verifying || completed || dismissed) return@LaunchedEffect
-        if (!presentCard && (pageError != null ||
+        if (!presentCard && (pageError != null || challengeWidgetBlocked ||
                 (!settlingToComplete && android.os.SystemClock.elapsedRealtime() - openedAtMs >= 1_200L))) {
             presentCard = true
         }
@@ -6986,6 +6987,7 @@ internal fun AndroidWebLoginModal(
         }
         sawChallenge = false
         challengeFallbackAttempted = false
+        challengeWidgetBlocked = false
         rejectionTracker.onManualReload()
         pendingGatewayFailure.set(null)
         pageError = null
@@ -7148,6 +7150,10 @@ internal fun AndroidWebLoginModal(
     val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
     val hasSystemTunnel = echSnap.vpnActive || echSnap.upstreamFakeIpDetected
     val canOfferSystemSwitch = echSnap.active && hasSystemTunnel
+    val canOfferSmartEchSwitch = AndroidVerificationEnginePolicy.canOfferSmartAutoRecovery(
+        echSnap,
+        do_.linux.lindo.core.network.EchRoutingPolicy.mode
+    )
     fun switchToSystemNetworkAndReload() {
         // Wait for EchGatewayManager to finish ProxyController.clearProxyOverride() asynchronously
         // before reloading the WebView so the fresh navigation never hits the dying loopback port.
@@ -7158,13 +7164,34 @@ internal fun AndroidWebLoginModal(
             do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady(timeoutMs = 2_500L)
             sawChallenge = false
             reloadedAfterChallenge = false
+            challengeWidgetBlocked = false
             triggerReload()
         }
+    }
+    fun switchToSmartAutoAndReload() {
+        modalScope.launch {
+            do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(
+                do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO
+            )
+            do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady(timeoutMs = 2_500L)
+            sawChallenge = false
+            reloadedAfterChallenge = false
+            challengeWidgetBlocked = false
+            triggerReload()
+        }
+    }
+    val offerSmartEchOnError = !noChallengePrompted && !circuitBroken && (verifying || login) &&
+        pageError != null && canOfferSmartEchSwitch
+    val effectivePageError = if (offerSmartEchOnError && pageError == LinDoNetworkCopy.CONNECTION_FAILED.text) {
+        AndroidVerificationEnginePolicy.describeDirectFailedWithEchDisabled()
+    } else {
+        pageError
     }
     val effectiveErrorPrimaryLabel = when {
         noChallengePrompted -> "返回原页面"
         circuitBroken && canOfferSystemSwitch -> "切换为跟随系统网络并重试"
         circuitBroken -> "重新加载"
+        offerSmartEchOnError -> "开启智能推荐并重试"
         pageError == LinDoNetworkCopy.CONNECTION_FAILED.text -> LinDoCommonCopy.RETRY.text
         else -> "重新加载"
     }
@@ -7172,15 +7199,18 @@ internal fun AndroidWebLoginModal(
         noChallengePrompted -> ::closePage
         circuitBroken && canOfferSystemSwitch -> ::switchToSystemNetworkAndReload
         circuitBroken -> ::triggerReload
+        offerSmartEchOnError -> ::switchToSmartAutoAndReload
         else -> null
     }
     val effectiveErrorSecondaryLabel = when {
         circuitBroken -> "关闭"
+        offerSmartEchOnError -> LinDoCommonCopy.RETRY.text
         !noChallengePrompted && verifying && pageError != null && canOfferSystemSwitch -> "切换为跟随系统网络"
         else -> null
     }
     val effectiveErrorSecondaryAction: (() -> Unit)? = when {
         circuitBroken -> ::closePage
+        offerSmartEchOnError -> ::triggerReload
         !noChallengePrompted && verifying && pageError != null && canOfferSystemSwitch -> ::switchToSystemNetworkAndReload
         else -> null
     }
@@ -7208,7 +7238,7 @@ internal fun AndroidWebLoginModal(
         echDirectActive = verifying && echSnap.active,
         vpnActive = verifying && hasSystemTunnel,
         onSwitchToSystemNetwork = if (verifying && canOfferSystemSwitch) ::switchToSystemNetworkAndReload else null,
-        errorMessage = pageError,
+        errorMessage = effectivePageError,
         errorPrimaryLabel = effectiveErrorPrimaryLabel,
         onErrorPrimaryAction = effectiveErrorPrimaryAction,
         errorSecondaryLabel = effectiveErrorSecondaryLabel,
@@ -7255,19 +7285,38 @@ internal fun AndroidWebLoginModal(
             if (verifying && do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopHintVisible) {
                 do_.linux.lindo.ui.ChallengeLoopGuidanceNotice(compact = true)
             }
+            val widgetBlockedHint = if ((login || verifying) && challengeWidgetBlocked &&
+                pageError == null && !circuitBroken && !noChallengePrompted
+            ) {
+                AndroidVerificationEnginePolicy.describeChallengeWidgetSubresourceBlocked(
+                    vpnOrProxyActive = hasSystemTunnel,
+                    canEnableSmartEch = canOfferSmartEchSwitch
+                )
+            } else null
             val loadingHint = if (loginPageSlow && isLoading && pageError == null && !imeVisible && !fitLoginPage)
                 "正在加载登录页。也可以返回选择扫码登录。" else null
-            (loginHint ?: loadingHint)?.let { hint ->
+            (widgetBlockedHint ?: loginHint ?: loadingHint)?.let { hint ->
+                val useSmartSwitch = widgetBlockedHint != null && canOfferSmartEchSwitch
+                val useReload = widgetBlockedHint != null && !canOfferSmartEchSwitch
+                val bannerAction: (() -> Unit)? = when {
+                    useSmartSwitch -> ::switchToSmartAutoAndReload
+                    useReload -> ::triggerReload
+                    canRetryLookup -> ({
+                        canRetryLookup = false
+                        loginHint = null
+                        loginRetry += 1
+                    })
+                    else -> null
+                }
                 WebModalInlineBanner(
                     message = hint,
-                    actionLabel = if (canRetryLookup) "重新确认登录" else null,
-                    onAction = if (canRetryLookup) {
-                        {
-                            canRetryLookup = false
-                            loginHint = null
-                            loginRetry++
-                        }
-                    } else null
+                    actionLabel = when {
+                        useSmartSwitch -> "开启智能推荐"
+                        useReload -> "重新加载"
+                        canRetryLookup -> "重新确认登录"
+                        else -> null
+                    },
+                    onAction = bannerAction
                 )
             }
             if (!verifying && !login) {
@@ -7405,8 +7454,14 @@ internal fun AndroidWebLoginModal(
                                     val srcHost = runCatching { Uri.parse(consoleMessage.sourceId().orEmpty()).host.orEmpty() }
                                         .getOrDefault("")
                                         .ifBlank { "inline" }
+                                    val rawMsg = consoleMessage.message().orEmpty()
+                                    if ((verifying || login) && !completed && !dismissed &&
+                                        AndroidVerificationEnginePolicy.isChallengeFramePageLoopingConsoleMessage(rawMsg)
+                                    ) {
+                                        challengeWidgetBlocked = true
+                                    }
                                     val safeMsg = LinDoDiagnosticLogger.redactSecrets(
-                                        consoleMessage.message().orEmpty()
+                                        rawMsg
                                             .replace('\n', ' ')
                                             .replace('\r', ' ')
                                     ).take(200)
@@ -7758,6 +7813,16 @@ internal fun AndroidWebLoginModal(
                                             openedAtMs = openedAtMs,
                                             counter = modalSubresourceNetErrCount
                                         )
+                                        val errCode = error?.errorCode ?: ERROR_UNKNOWN
+                                        val errDesc = runCatching { error?.description?.toString() }.getOrNull()
+                                        if (errCode != ERROR_UNSUPPORTED_SCHEME &&
+                                            AndroidVerificationEnginePolicy.isCriticalChallengeWidgetSubresourceFailure(
+                                                host = request.url?.host,
+                                                description = errDesc
+                                            )
+                                        ) {
+                                            challengeWidgetBlocked = true
+                                        }
                                     }
                                     return
                                 }
@@ -7917,6 +7982,8 @@ internal fun AndroidWebLoginModal(
                         if (isChallenge) {
                             sawChallenge = true
                             epochGate.onJsChallengeObserved(observedEpoch)
+                        } else if (isForum && challengeWidgetBlocked) {
+                            challengeWidgetBlocked = false
                         }
                         if (obj?.optBoolean("widgetVisible") == true) presentCard = true
                         reportPageState(pageState, view)
@@ -8179,6 +8246,14 @@ internal fun AndroidWebLoginModal(
                     continue
                 }
                 val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (obj != null && challengeWidgetBlocked) {
+                    val observedState = obj.optString("state")
+                    if ((observedState == "login" && !obj.optBoolean("challengePage", true)) ||
+                        observedState in setOf("settling", "ready", "guest")
+                    ) {
+                        challengeWidgetBlocked = false
+                    }
+                }
                 if (obj != null && (!localOnly || obj.optString("state") == "ready")) {
                     val state = obj.optString("state")
                     canRetryLookup = state in setOf("guest", "lookupChallenge", "denied") || (state == "error" && !obj.has("rateLimitAttempt"))

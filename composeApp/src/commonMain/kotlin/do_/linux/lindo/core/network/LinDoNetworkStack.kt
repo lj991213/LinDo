@@ -1334,6 +1334,51 @@ internal object AndroidVerificationEnginePolicy {
             "站点连续拒收验证结果，请切换网络环境后点击重新加载，或稍后再试。"
     }
 
+    fun isCriticalChallengeWidgetSubresourceFailure(host: String?, description: String? = null): Boolean {
+        val cleanHost = host?.trim()?.lowercase()?.trimEnd('.').orEmpty()
+        if (cleanHost.isEmpty()) return false
+        if (description?.contains("ERR_ABORTED", ignoreCase = true) == true) return false
+        return cleanHost == "challenges.cloudflare.com" ||
+            cleanHost.endsWith(".challenges.cloudflare.com") ||
+            cleanHost == "hcaptcha.com" ||
+            cleanHost.endsWith(".hcaptcha.com") ||
+            cleanHost == "recaptcha.net" ||
+            cleanHost.endsWith(".recaptcha.net")
+    }
+
+    fun isChallengeFramePageLoopingConsoleMessage(message: String?): Boolean {
+        val msg = message?.trim().orEmpty()
+        if (msg.isEmpty()) return false
+        return msg.contains("/cdn-cgi/challenge-platform/", ignoreCase = true) &&
+            msg.contains("page-looping", ignoreCase = true)
+    }
+
+    fun canOfferSmartAutoRecovery(
+        snapshot: EchRuntimeSnapshot,
+        currentMode: EchRoutingMode = snapshot.mode
+    ): Boolean = currentMode == EchRoutingMode.SYSTEM_DEFAULT &&
+        snapshot.supported &&
+        !snapshot.active &&
+        !snapshot.vpnActive &&
+        !snapshot.upstreamFakeIpDetected &&
+        snapshot.hasIpv4Route &&
+        !snapshot.lastError.contains("native library", ignoreCase = true)
+
+    fun describeChallengeWidgetSubresourceBlocked(
+        vpnOrProxyActive: Boolean,
+        canEnableSmartEch: Boolean
+    ): String = when {
+        vpnOrProxyActive ->
+            "安全验证组件（challenges.cloudflare.com）连接被中断。请确认代理规则中该域名与 linux.do 走同一节点（勿分流直连），或关闭 VPN 后开启「智能推荐」直连。"
+        canEnableSmartEch ->
+            "安全验证组件（challenges.cloudflare.com）连接被中断。当前内置智能直连已关闭，可一键开启「智能推荐」后重试。"
+        else ->
+            "安全验证组件（challenges.cloudflare.com）连接中断，请检查网络或点击重新加载。"
+    }
+
+    fun describeDirectFailedWithEchDisabled(): String =
+        "无法连接到站点。当前未检测到 VPN/代理，且内置智能直连已关闭（跟随系统网络），可开启「智能推荐」直连后重试。"
+
     /**
      * Tracks newly minted `cf_clearance` cookies that are immediately rejected by subsequent challenged
      * main-frame responses inside the visible verification modal:
@@ -4888,9 +4933,14 @@ object LinuxDoRepository {
         backgroundPause()?.let { return@withContext if (preserveFailure) it else null }
         val deadline = CallDeadline.forRequest(isRead = isReadMethod, isBackground = !isForegroundRequest)
         val attemptBudget = AttemptBudget(method = method)
+        val isInteractiveSearchRead = isReadMethod && (
+            url.startsWith("https://linux.do/search.json") ||
+                url.startsWith("https://linux.do/search/query.json") ||
+                url.startsWith("https://linux.do/u/search/users.json")
+            )
         val reqPriority = when {
             !isReadMethod && isForegroundRequest -> RequestPriority.HIGH
-            isForegroundRequest -> RequestPriority.NORMAL
+            isForegroundRequest || isInteractiveSearchRead -> RequestPriority.NORMAL
             else -> RequestPriority.LOW
         }
         val entrySessionGen = kotlin.coroutines.coroutineContext[DetachedSessionGenerationContext]?.generation
@@ -11202,7 +11252,9 @@ object LinuxDoRepository {
                         val anim = uObj["animated_avatar"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         val group = uObj["primary_group_name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         val fl = parseFlair(uObj)
-                        if (tpl == null && uObj["username"]?.jsonPrimitive?.contentOrNull.equals(clean, true) &&
+                        val returnedUsername = uObj["username"]?.jsonPrimitive?.contentOrNull
+                        if (tpl == null && root["errors"] == null &&
+                            (returnedUsername == null || returnedUsername.equals(clean, true)) &&
                             callerGen == UserApiKeyAuthManager.sessionGeneration
                         ) synchronized(noAvatarUntil) { noAvatarUntil[key] = System.nanoTime() + SHORT_SNAPSHOT_NS }
                         if (!tpl.isNullOrBlank() || anim != null || group != null || fl.hasFlair) {

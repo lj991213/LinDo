@@ -1285,6 +1285,14 @@ object BackNavigationBridge {
         }
         return onBack?.invoke() ?: false
     }
+
+    internal fun resetForTest() {
+        do_.linux.lindo.core.runUiSafeStateWrite {
+            interceptors.clear()
+        }
+        canGoBack = false
+        onBack = null
+    }
 }
 
 internal const val MAIN_TAB_DOUBLE_TAP_WINDOW_MS = 450L

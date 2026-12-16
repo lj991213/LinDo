@@ -14,9 +14,13 @@ class MacBrowserSmokeTest {
     @Test fun guestVerificationReturnsToApp() = runBlocking {
         assumeTrue(System.getenv("LINDO_VERIFY_BROWSER_SMOKE") == "1")
         DesktopNetworkPolicy.enabled = true
-
-        MacBrowserTransport.install({}, {})
-        val success = withTimeoutOrNull(45_000) { PlatformSessionRecovery.verifySession!!.invoke() } == true
-        assertTrue(success, "${PlatformSessionRecovery.verificationMessage}; ${MacBrowserTransport.verificationDiagnostic}")
+        try {
+            MacBrowserTransport.install({}, {})
+            val success = withTimeoutOrNull(45_000) { PlatformSessionRecovery.verifySession!!.invoke() } == true
+            assertTrue(success, "${PlatformSessionRecovery.verificationMessage}; ${MacBrowserTransport.verificationDiagnostic}")
+        } finally {
+            DesktopNetworkPolicy.enabled = false
+            DesktopNetworkPolicy.verifying = false
+        }
     }
 }

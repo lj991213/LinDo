@@ -566,9 +566,38 @@ fun LinDoStatePanel(
         else -> null
     }
     val offerRefreshAlongsideVerify = (offerDualVerifyAndRetry || isSiteVerify) && onRetry != null
-    val effectiveSecondaryLabel = if (offerRefreshAlongsideVerify && secondaryActionLabel == null) actionLabel else secondaryActionLabel
+    val isConnectionOrTimeoutFailure = errorKind == UiErrorKind.TRANSIENT_RECOVERABLE &&
+        !hasActiveCountdown &&
+        !displayMessage.contains("频繁") &&
+        !displayMessage.contains("限流")
+    val offerSmartEchRecovery = state == LinDoMascotState.NetworkError &&
+        isConnectionOrTimeoutFailure &&
+        !isPermissionOrAuth &&
+        !isSiteVerify &&
+        !offerDualVerifyAndRetry &&
+        onRetry != null &&
+        secondaryActionLabel == null &&
+        do_.linux.lindo.core.network.AndroidVerificationEnginePolicy.canOfferSmartAutoRecovery(
+            do_.linux.lindo.core.network.EchRoutingPolicy.snapshot,
+            do_.linux.lindo.core.network.EchRoutingPolicy.mode
+        )
+    val effectiveSecondaryLabel = when {
+        offerRefreshAlongsideVerify && secondaryActionLabel == null -> actionLabel
+        offerSmartEchRecovery -> "开启智能推荐并重试"
+        else -> secondaryActionLabel
+    }
     val effectiveSecondaryIcon = if (offerRefreshAlongsideVerify && secondaryActionLabel == null && showActionIcon) LinDoIcons.Refresh else null
-    val effectiveSecondaryAction = if (offerRefreshAlongsideVerify && secondaryActionLabel == null) onRetry else onSecondaryAction
+    val effectiveSecondaryAction: (() -> Unit)? = when {
+        offerRefreshAlongsideVerify && secondaryActionLabel == null -> onRetry
+        offerSmartEchRecovery -> ({
+            do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(
+                do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO
+            )
+            onRetry?.invoke()
+            Unit
+        })
+        else -> onSecondaryAction
+    }
     val showLoopGuidance = (offerDualVerifyAndRetry || isSiteVerify) && NetworkPolicyEngine.challengeLoopHintVisible
     Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         LinDoStatusNotice(

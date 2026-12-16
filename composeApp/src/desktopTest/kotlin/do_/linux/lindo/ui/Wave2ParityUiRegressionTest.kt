@@ -89,13 +89,18 @@ class Wave2ParityUiRegressionTest {
         PlatformSessionRecovery.verifying = false
         PlatformSessionRecovery.verifyPillVisible = false
         NetworkPolicyEngine.resetForTesting()
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.enabled = false
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.verifying = false
         NetworkRecoveryPolicy.androidEnabled = false
+        NetworkRecoveryPolicy.androidVerifying = false
+        do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest()
         UserApiKeyAuthManager.webViewHttpExecutor = null
         UserApiKeyAuthManager.requireBrowserTransportOnly = false
         UserApiKeyAuthManager.logout()
         CookieSentinel.clearAll()
         LinuxDoRepository.clearUserSessionCaches()
         LinuxDoRepository.clearAllLocalCaches()
+        LinuxDoRepository.clearAvatarAndActorCachesForTest()
         LinuxDoRepository.clearChallengeCooldown()
         LinuxDoRepository.clearTransientRateLimit()
         ScreenTrackEngine.resetSessionState()

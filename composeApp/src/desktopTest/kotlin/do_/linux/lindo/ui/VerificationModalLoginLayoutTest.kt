@@ -74,4 +74,87 @@ class VerificationModalLoginLayoutTest {
                 onAllNodesWithTag(VerificationModalTestTags.HIDE_KEYBOARD_BUTTON).assertCountEquals(0)
             }
         }
+
+    @Test
+    fun loginModalShowsSplitTunnelBannerAndSystemDefaultConnectionFailureOffersSmartAutoSwitch() =
+        runDesktopComposeUiTest(width = 412, height = 915) {
+            edt { do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest() }
+            var selectedMode: do_.linux.lindo.core.network.EchRoutingMode? = null
+            do_.linux.lindo.core.network.EchRoutingPolicy.onSelectMode = { mode ->
+                selectedMode = mode
+                do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(
+                    do_.linux.lindo.core.network.EchRuntimeSnapshot(
+                        supported = true,
+                        active = mode == do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO,
+                        mode = mode
+                    )
+                )
+            }
+            try {
+                edt {
+                    do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(
+                        do_.linux.lindo.core.network.EchRuntimeSnapshot(
+                            supported = true,
+                            active = false,
+                            mode = do_.linux.lindo.core.network.EchRoutingMode.SYSTEM_DEFAULT,
+                            vpnActive = false,
+                            upstreamFakeIpDetected = false,
+                            hasIpv4Route = true
+                        )
+                    )
+                }
+                var bannerReloads = 0
+                var feedRetries = 0
+                var showFeedError by mutableStateOf(false)
+                setContent {
+                    if (!showFeedError) {
+                        VerificationModalScaffold(
+                            purpose = WebPagePurpose.LOGIN,
+                            host = "linux.do",
+                            toolbarTitle = "登录 linux.do",
+                            onReload = {},
+                            onDismiss = {},
+                            headerExtraContent = {
+                                WebModalInlineBanner(
+                                    message = do_.linux.lindo.core.network.AndroidVerificationEnginePolicy
+                                        .describeChallengeWidgetSubresourceBlocked(
+                                            vpnOrProxyActive = true,
+                                            canEnableSmartEch = false
+                                        ),
+                                    actionLabel = "重新加载",
+                                    onAction = { bannerReloads++ }
+                                )
+                            }
+                        ) {
+                            Box(Modifier.fillMaxSize())
+                        }
+                    } else {
+                        LinDoStatePanel(
+                            state = LinDoMascotState.NetworkError,
+                            detail = do_.linux.lindo.core.copy.LinDoNetworkCopy.CONNECTION_FAILED.text,
+                            onRetry = { feedRetries++ }
+                        )
+                    }
+                }
+                waitForIdle()
+                edt {
+                    onNodeWithText("challenges.cloudflare.com", substring = true).assertIsDisplayed()
+                    onNodeWithText("重新加载").performClick()
+                }
+                waitForIdle()
+                assertEquals(1, bannerReloads)
+
+                showFeedError = true
+                waitForIdle()
+                edt {
+                    onNodeWithText("开启智能推荐并重试").assertIsDisplayed()
+                    onNodeWithText("开启智能推荐并重试").performClick()
+                }
+                waitForIdle()
+                assertEquals(do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO, selectedMode)
+                assertEquals(1, feedRetries)
+            } finally {
+                edt { do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest() }
+            }
+        }
 }
