@@ -183,7 +183,7 @@ export function Downloads({ release }: { release: ReleaseDownloads }) {
                 )}
                 {name === "macOS" && (
                   <Link href="/docs/install#macos" className="home-text-link">
-                    首次安装说明
+                    首次打开提示“无法验证”？
                     <IconArrowRight size={14} />
                   </Link>
                 )}

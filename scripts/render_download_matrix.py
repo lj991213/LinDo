@@ -149,6 +149,8 @@ def build_release_markdown(
         "**按系统选择下载（Download based on your OS）：**",
         "",
         render_os_table(urls),
+        "",
+        "> **macOS 首次安装提示**：若首次打开提示“Apple 无法验证”，请先点 **「完成」**（切勿移到废纸篓），前往 **「系统设置 → 隐私与安全性」** 底部点击 **「仍要打开」**，或拖入应用程序后在终端执行 `xattr -cr /Applications/Lindo.app`（后续应用内更新不再弹窗）。",
     ]
     if prev_tag:
         parts.extend(

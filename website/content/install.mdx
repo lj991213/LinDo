@@ -31,7 +31,12 @@ import { Steps, Callout } from "nextra/components";
 根据芯片架构下载对应的 `.dmg`（M 系列芯片选择 **Apple Silicon**，旧款 Mac 选择 **Intel 芯片**），打开后将 LinDo 拖入“应用程序”文件夹。需要 macOS 11 或更高版本。
 
 <Callout type="warning">
-  若首次打开时系统提示“无法验证开发者”，请前往“系统设置 → 隐私与安全性”，在底部点击“仍要打开”。
+  **首次打开提示“Apple 无法验证“Lindo”是否包含可能危害 Mac 安全或泄漏隐私的恶意软件”怎么办？**
+  正式包由公开的 GitHub Actions 自动构建且暂未接入 Apple 付费开发者公证。首次打开时**请勿点击“移到废纸篓”**：
+  1. 先在弹窗点击 **完成（Done）**，再打开 **系统设置 → 隐私与安全性**，滑到底部点击 **仍要打开**；
+  2. 或在拖入“应用程序”后，打开终端执行 `xattr -cr /Applications/Lindo.app` 直接解除浏览器下载隔离标记。
+
+  仅首次安装需要放行，后续通过应用内自动更新不会再次弹窗。
 </Callout>
 
 ## Windows

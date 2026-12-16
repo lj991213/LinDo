@@ -146,17 +146,28 @@ def render_dmg_background(scale: int, mark_path: Optional[Path] = None) -> Image
     arrow_center_y = APP_ICON_POS[1] - 1.0
     _draw_supersampled_arrow(img, arrow_center_x, arrow_center_y, scale)
 
-    # Single understated, frameless hint caption with generous bottom margin (52pt above window bottom)
+    # Understated, frameless install + Gatekeeper hint captions with generous bottom margin
     draw = ImageDraw.Draw(img)
     hint_font = _load_cjk_font(int(12 * scale), bold=False)
     hint_text = "将 Lindo 拖拽到 Applications 文件夹完成安装"
     hb = draw.textbbox((0, 0), hint_text, font=hint_font)
     hw = hb[2] - hb[0]
     draw.text(
-        ((w - hw) // 2, int(266 * scale) - hb[1]),
+        ((w - hw) // 2, int(256 * scale) - hb[1]),
         hint_text,
         font=hint_font,
-        fill=(140, 145, 156, 255),
+        fill=(130, 136, 148, 255),
+    )
+
+    sub_font = _load_cjk_font(int(10 * scale), bold=False)
+    sub_text = "首次打开若提示“无法验证”：先点“完成”，再到「系统设置 → 隐私与安全性」点“仍要打开”"
+    sb = draw.textbbox((0, 0), sub_text, font=sub_font)
+    sw = sb[2] - sb[0]
+    draw.text(
+        ((w - sw) // 2, int(280 * scale) - sb[1]),
+        sub_text,
+        font=sub_font,
+        fill=(152, 158, 170, 255),
     )
 
     return img.convert("RGB")
