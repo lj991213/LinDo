@@ -33,6 +33,7 @@ export interface ScreenTrackDeps {
   onConfirmed?: (topicId: number, maxPostNumber: number) => void;
   minSendIntervalMs?: number;
   postVerifyQuietMs?: number;
+  startupQuietMs?: number;
 }
 
 interface QueuedTimingBatch {
@@ -48,6 +49,7 @@ export class ScreenTrackController {
   private readonly onConfirmed?: (topicId: number, maxPostNumber: number) => void;
   private readonly minSendIntervalMs: number;
   private readonly postVerifyQuietMs: number;
+  private readonly startupQuietUntilMs: number;
 
   private currentTopicId: number | null = null;
   private lastTickMs = 0;
@@ -75,6 +77,8 @@ export class ScreenTrackController {
     this.onConfirmed = deps.onConfirmed;
     this.minSendIntervalMs = Math.max(0, deps.minSendIntervalMs ?? 0);
     this.postVerifyQuietMs = Math.max(0, deps.postVerifyQuietMs ?? 0);
+    const startupQuiet = Math.max(0, deps.startupQuietMs ?? 0);
+    this.startupQuietUntilMs = startupQuiet > 0 ? this.nowFn() + startupQuiet : 0;
   }
 
   getCurrentTopicId(): number | null {
@@ -370,6 +374,7 @@ export class ScreenTrackController {
   private async drainQueue(nowMs = this.nowFn(), forceImmediate = false): Promise<void> {
     if (this.pausedForVerify || this.inFlight || this.queue.length === 0) return;
     if (nowMs < this.blockSendingUntilMs) return;
+    if (!forceImmediate && this.startupQuietUntilMs > 0 && nowMs < this.startupQuietUntilMs) return;
     if (
       !forceImmediate &&
       this.minSendIntervalMs > 0 &&
@@ -385,6 +390,7 @@ export class ScreenTrackController {
       while (this.queue.length > 0 && !this.pausedForVerify) {
         const curNow = this.nowFn();
         if (curNow < this.blockSendingUntilMs) break;
+        if (!forceImmediate && this.startupQuietUntilMs > 0 && curNow < this.startupQuietUntilMs) break;
         if (
           !forceImmediate &&
           this.minSendIntervalMs > 0 &&

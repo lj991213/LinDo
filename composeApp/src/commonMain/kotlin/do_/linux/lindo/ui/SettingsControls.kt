@@ -375,6 +375,38 @@ internal fun NetworkRoutingSetting(
                 test = { if (state == RouteAction.CONFIRM) state = RouteAction.IDLE else runAction(false) },
                 erase = { if (state == RouteAction.CONFIRM) runAction(true) else state = RouteAction.CONFIRM }
             )
+            val snap = EchRoutingPolicy.snapshot
+            if (selected == EchRoutingMode.SYSTEM_DEFAULT &&
+                state == RouteAction.FAILED &&
+                snap.supported &&
+                !snap.vpnActive &&
+                !snap.upstreamFakeIpDetected
+            ) {
+                val p = LocalPalette.current
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "未检测到代理或 VPN，直连建议开启智能推荐",
+                        fontSize = 11.5.sp,
+                        color = p.inkSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "切回智能推荐",
+                        fontSize = 11.8.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.accent,
+                        modifier = Modifier
+                            .clickable(role = Role.Button) { EchRoutingPolicy.selectMode(EchRoutingMode.SMART_AUTO) }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
         }
     }
     if (initialExpanded) controls() else {

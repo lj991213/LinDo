@@ -2351,7 +2351,7 @@ export const MessagesView: React.FC<{
   onOpenAuth: () => void;
   chatUnread?: boolean;
   onOpenChat: (id?: number) => void;
-  chat?: { list: React.ReactNode; onWeb: () => void; onLeave: () => void };
+  chat?: { list: React.ReactNode; loading?: boolean; failed?: boolean; onRefresh?: () => void; onWeb: () => void; onLeave: () => void };
   onTriggerVerify?: () => void;
   cfAttentionNeeded?: boolean;
   lastVerifiedAtMs?: number | null;
@@ -3060,14 +3060,28 @@ export const MessagesView: React.FC<{
                 登录
               </button>
             ) : chat ? (
-              <button
-                type="button"
-                onClick={chat.onWeb}
-                className="lindo-interactive flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12px]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                网页版聊天<LinDoIcons.ExternalLink size={14} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={chat.onWeb}
+                  className="lindo-interactive flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12px]"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  网页版聊天<LinDoIcons.ExternalLink size={14} />
+                </button>
+                {chat.onRefresh && (
+                  <button
+                    type="button"
+                    onClick={chat.onRefresh}
+                    title="刷新聊天"
+                    aria-label="刷新聊天"
+                    className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    <SmoothRefreshIcon spinning={Boolean(chat.loading)} failed={Boolean(chat.failed)} size={15} />
+                  </button>
+                )}
+              </>
             ) : subTab === "NOTIFICATIONS" ? (
               <>
                 <button
@@ -8965,9 +8979,28 @@ export function NetworkRoutingSetting({ mode, onSelect, initiallyOpen = false }:
   const working = action === "testing" || action === "clearing";
   const Icon = success ? LinDoIcons.Check : confirm ? LinDoIcons.Close
     : failure || action === "verify" || action === "limited" ? LinDoIcons.AlertTriangle : LinDoIcons.WifiSpeed;
+  const noSystemProxyDetected = status?.proxyOrVpnActive === false && status?.tunActive === false;
+  const showNoProxySystemWarning = selected === "system_default" && noSystemProxyDetected;
   const controls = (
       <div className="lindo-route-controls">
         <SettingsSegmentedChoices options={[...options]} selected={selected} onSelect={key => { if (selected !== key) onSelect(key); }} />
+        {showNoProxySystemWarning && (
+          <div
+            data-testid="no-proxy-system-mode-warning"
+            className="mt-2 flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12px]"
+            style={{ background: "var(--subtle-surface)", color: "var(--ink-secondary)" }}
+          >
+            <span>未检测到系统代理或 VPN，关闭智能直连可能无法连接站点</span>
+            <button
+              type="button"
+              onClick={() => onSelect("smart_auto")}
+              className="lindo-interactive shrink-0 font-medium cursor-pointer"
+              style={{ color: "var(--accent)" }}
+            >
+              切回智能推荐
+            </button>
+          </div>
+        )}
         <div className="mt-2 flex gap-2">
           <button type="button" onClick={() => confirm ? setAction("idle") : void runAction(false)}
             disabled={!confirm && (pending || status?.mode !== selected)}

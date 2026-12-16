@@ -16,7 +16,9 @@ import "./ChatWorkspace.css";
 type Receipts = ReturnType<typeof useChatReads>;
 export type ChatListState = {
   receipts?: Receipts;
-  ready: boolean; failed: boolean; paused: boolean; deferred: boolean; retry: () => void;
+  ready: boolean; failed: boolean; loading?: boolean; paused: boolean; deferred: boolean;
+  retry: () => void;
+  refresh?: () => void;
   listen: (id: number, handler: (row: Message, seq: number, previous?: number) => void) => () => void;
   fallbackPollingNeeded?: () => boolean;
   noteRoomLatest?: (channelId: number, last: Message) => void;

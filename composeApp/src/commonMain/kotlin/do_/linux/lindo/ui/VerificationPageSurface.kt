@@ -607,7 +607,9 @@ internal fun VerificationRecoveryFooter(
 ) {
     val palette = LocalPalette.current
     val footerBg = if (palette.isDark) palette.tonalPill.copy(alpha = 0.55f) else palette.subtleSurface
-    val canSwitchSystem = echDirectActive && onSwitchToSystemNetwork != null
+    // Only expose "切换系统网络" when a VPN or upstream Fake-IP/proxy tunnel is actually present;
+    // without a tunnel, switching to system_default shuts down ECH+DoH and blackholes domestic users.
+    val canSwitchSystem = echDirectActive && vpnActive && onSwitchToSystemNetwork != null
     val hintText = when {
         canSwitchSystem -> "加载较慢？可切换系统网络或重试"
         vpnActive -> "验证无响应？请确认 linux.do 与 challenges.cloudflare.com 走同一节点"

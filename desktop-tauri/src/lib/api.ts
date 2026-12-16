@@ -84,6 +84,8 @@ export class SiteError extends Error {
   readonly isChallenge429: boolean;
   readonly isAuthRequired: boolean;
   readonly isCancelled: boolean;
+  readonly isLocalCooldown: boolean;
+  readonly localCooldownMs: number;
   readonly status: number;
   readonly retryAfterMs: number;
 
@@ -94,6 +96,8 @@ export class SiteError extends Error {
       isChallenge429?: boolean;
       isAuthRequired?: boolean;
       isCancelled?: boolean;
+      isLocalCooldown?: boolean;
+      localCooldownMs?: number;
       status?: number;
       retryAfterMs?: number;
     } = {}
@@ -104,6 +108,8 @@ export class SiteError extends Error {
     this.isChallenge429 = Boolean(opts.isChallenge429);
     this.isAuthRequired = Boolean(opts.isAuthRequired);
     this.isCancelled = Boolean(opts.isCancelled);
+    this.isLocalCooldown = Boolean(opts.isLocalCooldown);
+    this.localCooldownMs = opts.localCooldownMs ?? 0;
     this.status = opts.status ?? 0;
     this.retryAfterMs = opts.retryAfterMs ?? 0;
   }
@@ -1244,6 +1250,8 @@ function extractDiscourseError(obj: any): string | null {
 }
 
 function siteRateLimitError(res: SiteHttpResponse): SiteError {
+  const isPureLocalCooldown = Boolean(res.diag?.localCooldown && !res.diag?.isChallenge429 && !res.isChallenge);
+  const localWaitMs = isPureLocalCooldown ? Math.max(0, res.rateLimitedMs ?? 0) : 0;
   const wait = res.diag?.localCooldown ? 0 : res.rateLimitedMs ?? 0;
   const serverErr = extractDiscourseError(safeJson(res.body));
   const localChallengeBackoff = res.diag?.localCooldown && res.diag.isChallenge429;
@@ -1251,7 +1259,13 @@ function siteRateLimitError(res: SiteHttpResponse): SiteError {
   const reason = res.isChallenge ? "站点安全检查返回 HTTP 429" : "请求过于频繁";
   const fallback = wait > 0 ? `${reason}，请在 ${Math.ceil(wait / 1000)} 秒后再试` : `${reason}，请稍后再试`;
   const message = isChallenge429 ? "站点安全检查返回 HTTP 429，可直接重试" : serverErr || fallback;
-  return new SiteError(message, { status: 429, retryAfterMs: wait, isChallenge429 });
+  return new SiteError(message, {
+    status: 429,
+    retryAfterMs: wait,
+    isChallenge429,
+    isLocalCooldown: isPureLocalCooldown,
+    localCooldownMs: localWaitMs,
+  });
 }
 
 async function getJsonOrThrow(
@@ -3978,6 +3992,7 @@ export const desktopScreenTrack = new ScreenTrackController({
   sendBatch: sendTopicTimingsBatch,
   minSendIntervalMs: 15_000,
   postVerifyQuietMs: 20_000,
+  startupQuietMs: 15_000,
   onConfirmed: (topicId, maxPostNum) => {
     recordConfirmedTopicFloorForNotifications(topicId, maxPostNum);
   },
@@ -4201,8 +4216,8 @@ export async function markChatRead(channel: number, messageId: number) {
   if (result.success !== true && result.success !== "OK") throw new Error("未能确认已读状态");
 }
 
-export function fetchChatChannels(owner: string): Promise<unknown> {
-  return getJsonOrThrow("https://linux.do/chat/api/me/channels", true, undefined, owner);
+export function fetchChatChannels(owner: string, foreground = false): Promise<unknown> {
+  return getJsonOrThrow("https://linux.do/chat/api/me/channels", !foreground, undefined, owner);
 }
 
 export async function fetchNotificationsPage(

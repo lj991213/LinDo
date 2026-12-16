@@ -1252,10 +1252,36 @@ enum LoginProbeRecoveryAction {
     Fail(&'static str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnchallengedVerifyOriginDecision {
+    /// JSON `/session/csrf.json` probe succeeded (200..300 JSON, non-challenge) -> treat connection as restored & complete.
+    CompleteAsHealthyApi,
+    /// JSON `/session/csrf.json` hit CF challenge (403/429/503 challenge) and `/challenge` was not yet attempted -> escalate once to `/challenge`.
+    EscalateToChallengeRoute,
+    /// `/challenge` was already attempted (or probe failed without challenge) -> report honest unchallenged origin.
+    ReportOriginWithoutChallenge,
+}
+
+pub(crate) fn decide_unchallenged_verify_origin_action(
+    probe_status: u16,
+    probe_challenged: bool,
+    probe_has_json_csrf: bool,
+    challenge_route_attempted: bool,
+) -> UnchallengedVerifyOriginDecision {
+    if !probe_challenged && (200..300).contains(&probe_status) && probe_has_json_csrf {
+        UnchallengedVerifyOriginDecision::CompleteAsHealthyApi
+    } else if probe_challenged && !challenge_route_attempted {
+        UnchallengedVerifyOriginDecision::EscalateToChallengeRoute
+    } else {
+        UnchallengedVerifyOriginDecision::ReportOriginWithoutChallenge
+    }
+}
+
 type BootstrapKey = (u64, u64);
 const BOOTSTRAP_FAILURE_COALESCE: Duration = Duration::from_secs(4);
 const BOOTSTRAP_BG_FAILURE_COALESCE: Duration = Duration::from_secs(45);
-const BOOTSTRAP_NON_INTERACTIVE_CHALLENGE_WAIT_MS: u64 = 8_500;
+const BOOTSTRAP_NON_INTERACTIVE_CHALLENGE_WAIT_MS: u64 = 3_000;
+const BOOTSTRAP_VISIBLE_WIDGET_CHALLENGE_WAIT_MS: u64 = 900;
 
 struct BootstrapResult {
     finished_at: Instant,
@@ -3397,7 +3423,11 @@ impl BridgeEngine {
                     if (location.origin !== 'https://linux.do') return {{ state: 'waiting' }};
                     if (window.__lindoLeavingNonce === {nonce_json}) return {{ state: 'waiting' }};
                     const page = ({FORUM_DOCUMENT})(document);
-                    if (page.challenge) return {{state:'challenge'}};
+                    if (page.challenge) {{
+                        const hasTurnstileWidget = !document.querySelector('#challenge-running, #challenge-stage') &&
+                            Boolean(document.querySelector('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]'));
+                        return {{ state: 'challenge', widget: hasTurnstileWidget }};
+                    }}
                     if (document.readyState !== 'loading' && (page.forum || page.csrf ||
                         document.querySelector('header.d-header, #main-outlet, #d-splash, meta[name="lindo-bridge-document"]'))) {{
                         return {{state:'ready', csrf:page.csrf, guest:page.guest}};
@@ -3489,12 +3519,17 @@ impl BridgeEngine {
                         }
                         Some("challenge") => {
                             let first_at = *challenge_seen_since.get_or_insert_with(Instant::now);
-                            // Give Cloudflare's non-interactive Turnstile JS subframes up to ~8.5s to auto-pass over
-                            // high-RTT proxies before flagging `bootstrap_challenged` (breaking immediately if interactive).
+                            let has_widget = obj.get("widget").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let wait_budget_ms = if has_widget {
+                                BOOTSTRAP_VISIBLE_WIDGET_CHALLENGE_WAIT_MS
+                            } else {
+                                BOOTSTRAP_NON_INTERACTIVE_CHALLENGE_WAIT_MS
+                            };
+                            // Give non-interactive JS subframes up to 3.0s to auto-pass while exiting within 0.9s
+                            // once an interactive Turnstile widget is already mounted in the hidden bridge WebView.
                             if is_interactive
                                 || (!is_loading
-                                    && first_at.elapsed()
-                                        >= Duration::from_millis(BOOTSTRAP_NON_INTERACTIVE_CHALLENGE_WAIT_MS))
+                                    && first_at.elapsed() >= Duration::from_millis(wait_budget_ms))
                             {
                                 let should_emit_attention = {
                                     let mut rt = self.inner.lock().unwrap();
@@ -6315,6 +6350,7 @@ impl BridgeEngine {
                 )
                 .await;
                 let _ = native_call("hide", json!({}), 5).await;
+                self.reset_challenge_429_state();
                 {
                     let mut rt = self.inner.lock().unwrap();
                     rt.cf_attention_notified = false;
@@ -6624,6 +6660,7 @@ impl BridgeEngine {
         let mut challenge_active = false;
         let mut saw_challenge = false;
         let mut fallback_to_root_attempted = false;
+        let mut challenge_fallback_attempted = false;
         let mut login_fallback_to_login_attempted = false;
         let mut lookup_challenge_reloads: u8 = 0;
         let mut settled_subpath_non_forum_ticks: u8 = 0;
@@ -6866,7 +6903,102 @@ impl BridgeEngine {
                 }
                 saw_challenge |= page["challenge"] == true && !settled_post_challenge_forum_200;
                 if !saw_challenge && (connection_result == Some(true) || page["origin404"] == true) {
-                    return Ok(SiteWindowResult::OriginReachedWithoutChallenge);
+                    // JSON API may have hit HTTP 429/403 `cf-mitigated: challenge` while the HTML page loaded
+                    // HTTP 200 without Turnstile. Probe same-origin `/session/csrf.json` before giving up:
+                    // - If JSON API is already healthy (200 JSON with csrf), complete cleanly so blocked feeds recover!
+                    // - If JSON API is still challenged and `/challenge` was not yet visited, escalate once to `/challenge`.
+                    let csrf_owner = self.current_csrf_owner();
+                    let api_probe_js = format!(
+                        r#"(async () => {{
+                            const ctrl = new AbortController();
+                            const t = setTimeout(() => ctrl.abort(), 3200);
+                            try {{
+                                const r = await fetch('https://linux.do/session/csrf.json', {{
+                                    method: 'GET',
+                                    credentials: 'include',
+                                    cache: 'no-store',
+                                    headers: {{ 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }},
+                                    signal: ctrl.signal
+                                }});
+                                const cf = (r.headers.get('cf-mitigated') || '').toLowerCase();
+                                const ct = (r.headers.get('content-type') || '').toLowerCase();
+                                const txt = await r.text();
+                                let csrf = '';
+                                if (txt && txt.trim().startsWith('{{')) {{
+                                    try {{ csrf = String((JSON.parse(txt) || {{}}).csrf || ''); }} catch (_) {{}}
+                                }}
+                                const bodyChl = /cf-turnstile|challenges\.cloudflare\.com|_cf_chl_opt|Just a moment/i.test(txt);
+                                const challenged = cf.includes('challenge') || ((r.status === 403 || r.status === 429 || r.status === 503) && (bodyChl || ct.includes('text/html')));
+                                if (!challenged && r.status >= 200 && r.status < 300 && csrf.length > 0) {{
+                                    window.__lindoCsrfOwner = {owner};
+                                    window.__lindoCsrf = csrf;
+                                    window.__lindoIgnoreDomCsrf = false;
+                                    window.__lindoCsrfCooldownUntil = 0;
+                                }}
+                                return {{ status: r.status, challenged, hasCsrf: csrf.length > 0 }};
+                            }} catch (_) {{
+                                return {{ status: 0, challenged: false, hasCsrf: false }};
+                            }} finally {{
+                                clearTimeout(t);
+                            }}
+                        }})()"#,
+                        owner = json!(csrf_owner)
+                    );
+                    let probe_res = native_call("evaluate", json!({ "script": api_probe_js }), 5)
+                        .await
+                        .unwrap_or(Value::Null);
+                    let probe_status = probe_res["status"].as_u64().unwrap_or(0) as u16;
+                    let probe_challenged = probe_res["challenged"] == true;
+                    let probe_has_csrf = probe_res["hasCsrf"] == true;
+                    match decide_unchallenged_verify_origin_action(
+                        probe_status,
+                        probe_challenged,
+                        probe_has_csrf,
+                        challenge_fallback_attempted,
+                    ) {
+                        UnchallengedVerifyOriginDecision::CompleteAsHealthyApi => {
+                            self.reset_challenge_429_state();
+                            connection_result = Some(true);
+                            emit_diag(
+                                app,
+                                "INFO",
+                                "AUTH",
+                                "SiteWindow",
+                                "站点 HTML 免盾直达且 JSON 会话探针已恢复放行",
+                                Some(&format!("probeStatus={probe_status}")),
+                            );
+                        }
+                        UnchallengedVerifyOriginDecision::EscalateToChallengeRoute => {
+                            challenge_fallback_attempted = true;
+                            settled_subpath_non_forum_ticks = 0;
+                            let carried_cf = {
+                                let raw = self.state.lock().unwrap().raw_cookies.clone();
+                                Self::parse_cookie_map(&raw).remove("cf_clearance")
+                            };
+                            self.cf_authority
+                                .lock()
+                                .unwrap()
+                                .note_challenged(carried_cf.as_deref());
+                            target = "https://linux.do/challenge".to_string();
+                            leaving = self.next_nav_nonce();
+                            self.stamp_leaving_nonce(&leaving).await;
+                            check = make_login_check(&leaving);
+                            emit_diag(
+                                app,
+                                "INFO",
+                                "AUTH",
+                                "SiteWindow",
+                                "HTML 页面免盾但 JSON 接口仍受挑战，升级至 /challenge 触发验证",
+                                Some(&format!("probeStatus={probe_status}")),
+                            );
+                            native_call("navigate", json!({ "url": target }), 10).await?;
+                            next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
+                            continue;
+                        }
+                        UnchallengedVerifyOriginDecision::ReportOriginWithoutChallenge => {
+                            return Ok(SiteWindowResult::OriginReachedWithoutChallenge);
+                        }
+                    }
                 }
                 let observation = if settled_post_challenge_forum_200 {
                     "forum_with_idle_widget"
@@ -10337,6 +10469,31 @@ mod tests {
         assert_eq!(
             BridgeEngine::evaluate_fallback_rescue("alice", guest, true, false),
             FallbackRescueDecision::ConfirmedGuest
+        );
+    }
+
+    #[test]
+    fn unchallenged_verify_origin_action_recovers_healthy_api_and_escalates_api_only_challenge() {
+        assert_eq!(
+            decide_unchallenged_verify_origin_action(200, false, true, false),
+            UnchallengedVerifyOriginDecision::CompleteAsHealthyApi
+        );
+        assert_eq!(
+            decide_unchallenged_verify_origin_action(429, true, false, false),
+            UnchallengedVerifyOriginDecision::EscalateToChallengeRoute
+        );
+        assert_eq!(
+            decide_unchallenged_verify_origin_action(403, true, false, false),
+            UnchallengedVerifyOriginDecision::EscalateToChallengeRoute
+        );
+        // Never infinite-loop `/challenge` once already attempted
+        assert_eq!(
+            decide_unchallenged_verify_origin_action(429, true, false, true),
+            UnchallengedVerifyOriginDecision::ReportOriginWithoutChallenge
+        );
+        assert_eq!(
+            decide_unchallenged_verify_origin_action(0, false, false, false),
+            UnchallengedVerifyOriginDecision::ReportOriginWithoutChallenge
         );
     }
 

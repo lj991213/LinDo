@@ -2078,6 +2078,17 @@ class MainActivity : ComponentActivity() {
                 ensureAuthCookiesInWebKit(cm)
             }
         }
+        UserApiKeyAuthManager.canRecoverMissingBrowserSession = {
+            ensureHealthyApiWebView(forceCheck = false)
+            runOnCookieIo {
+                val cm = MainActivity.currentWebViewCookieManager()
+                val beforeRaw = runCatching { cm.getCookie("https://linux.do") }.getOrNull()
+                val beforeT = getCookieValue(beforeRaw, "_t")?.takeIf { it != "demo_session_token" }
+                val afterRaw = ensureAuthCookiesInWebKit(cm)
+                val afterT = getCookieValue(afterRaw, "_t")?.takeIf { it != "demo_session_token" }
+                !afterT.isNullOrBlank() && afterT != beforeT
+            }
+        }
         UserApiKeyAuthManager.onRequestClearancePrewarm = null
         do_.linux.lindo.ui.PlatformSessionRecovery.verifySession = {
             verifyInteractiveChallengeSession()
@@ -6324,6 +6335,131 @@ private fun applyModalWebViewTheme(view: WebView, backgroundArgb: Int, isDark: B
     }
 }
 
+private data class VerifyOriginApiProbeResult(
+    val status: Int,
+    val challenged: Boolean,
+    val csrf: String
+)
+
+private suspend fun evaluateJsSuspendOnMain(view: WebView, script: String): String =
+    withContext(Dispatchers.Main.immediate) {
+        if (NativeWebViewReleaseGuard.isReleased(view)) return@withContext ""
+        val deferred = CompletableDeferred<String>()
+        runCatching {
+            view.evaluateJavascript(script) { raw ->
+                deferred.complete(decodeJsStringResult(raw).orEmpty())
+            }
+        }.onFailure {
+            deferred.complete("")
+        }
+        withTimeoutOrNull(1_200L) { deferred.await() }.orEmpty()
+    }
+
+private suspend fun harvestAuthenticatedDomCsrfFromWebView(view: WebView) {
+    if (!LinuxDoRepository.getCachedCsrfToken().isNullOrBlank()) return
+    val requireAuth = UserApiKeyAuthManager.isAuthorized()
+    val token = evaluateJsSuspendOnMain(
+        view,
+        """
+        (function() {
+            try {
+                if (!window.location || window.location.origin !== 'https://linux.do') return '';
+                if ($requireAuth) {
+                    var pre = document.getElementById('data-preloaded');
+                    var preAttr = pre ? (pre.getAttribute('data-preloaded') || '') : '';
+                    if (pre && preAttr.indexOf('currentUser') < 0) return '';
+                }
+                var m = document.querySelector('meta[name="csrf-token"]');
+                return (m && m.content) ? String(m.content).trim() : '';
+            } catch (_) {
+                return '';
+            }
+        })();
+        """.trimIndent()
+    )
+    if (token.isNotBlank()) {
+        LinuxDoRepository.updateCsrfToken(token)
+    }
+}
+
+private suspend fun probeOriginApiHealthInVerifyWebView(view: WebView): VerifyOriginApiProbeResult {
+    val slotId = java.util.UUID.randomUUID().toString().replace("-", "")
+    val launchRes = evaluateJsSuspendOnMain(
+        view,
+        """
+        (function() {
+            try {
+                if (!window.location || window.location.origin !== 'https://linux.do') return 'bad_origin';
+                window.__lindoVerifyProbes = window.__lindoVerifyProbes || {};
+                var slot = { done: false, status: 0, challenged: false, csrf: '' };
+                window.__lindoVerifyProbes['$slotId'] = slot;
+                var ctrl = new AbortController();
+                var timer = setTimeout(function() { try { ctrl.abort(); } catch (_) {} }, 3000);
+                fetch('https://linux.do/session/csrf.json', {
+                    method: 'GET',
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                    signal: ctrl.signal
+                }).then(function(r) {
+                    var cf = (r.headers.get('cf-mitigated') || '').toLowerCase();
+                    var ct = (r.headers.get('content-type') || '').toLowerCase();
+                    return r.text().then(function(txt) {
+                        var csrf = '';
+                        if (txt && txt.trim().indexOf('{') === 0) {
+                            try { csrf = String((JSON.parse(txt) || {}).csrf || ''); } catch (_) {}
+                        }
+                        var bodyChl = /cf-turnstile|challenges\.cloudflare\.com|_cf_chl_opt|Just a moment/i.test(txt || '');
+                        slot.status = r.status || 0;
+                        slot.challenged = cf.indexOf('challenge') >= 0 || ((r.status === 403 || r.status === 429 || r.status === 503) && (bodyChl || ct.indexOf('text/html') >= 0));
+                        slot.csrf = (!slot.challenged && r.status >= 200 && r.status < 300) ? csrf : '';
+                        slot.done = true;
+                    });
+                }).catch(function() {
+                    slot.done = true;
+                }).finally(function() {
+                    clearTimeout(timer);
+                });
+                return 'started';
+            } catch (_) {
+                return 'err';
+            }
+        })();
+        """.trimIndent()
+    )
+    if (launchRes != "started") return VerifyOriginApiProbeResult(0, false, "")
+    val deadline = android.os.SystemClock.elapsedRealtime() + 3_300L
+    while (android.os.SystemClock.elapsedRealtime() < deadline) {
+        delay(95L)
+        val raw = evaluateJsSuspendOnMain(
+            view,
+            """
+            (function() {
+                try {
+                    var p = window.__lindoVerifyProbes && window.__lindoVerifyProbes['$slotId'];
+                    if (!p || !p.done) return '';
+                    delete window.__lindoVerifyProbes['$slotId'];
+                    return JSON.stringify(p);
+                } catch (_) {
+                    return 'err';
+                }
+            })();
+            """.trimIndent()
+        )
+        if (raw.isBlank()) continue
+        if (raw == "err") break
+        return runCatching {
+            val obj = JSONObject(raw)
+            VerifyOriginApiProbeResult(
+                status = obj.optInt("status", 0),
+                challenged = obj.optBoolean("challenged", false),
+                csrf = obj.optString("csrf", "")
+            )
+        }.getOrDefault(VerifyOriginApiProbeResult(0, false, ""))
+    }
+    return VerifyOriginApiProbeResult(0, false, "")
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun AndroidWebLoginModal(
@@ -6615,6 +6751,7 @@ internal fun AndroidWebLoginModal(
                     return false
                 }
             }
+            harvestAuthenticatedDomCsrfFromWebView(view)
             finishVerification()
             return true
         } finally {
@@ -6881,6 +7018,8 @@ internal fun AndroidWebLoginModal(
 
     val toolbarTitle = if (verifying) "安全确认" else webPageToolbarLabel(initialUrl, currentUrl.ifBlank { startUrl }, pageTitle)
     val echSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+    val hasSystemTunnel = echSnap.vpnActive || echSnap.upstreamFakeIpDetected
+    val canOfferSystemSwitch = echSnap.active && hasSystemTunnel
     fun switchToSystemNetworkAndReload() {
         // Wait for EchGatewayManager to finish ProxyController.clearProxyOverride() asynchronously
         // before reloading the WebView so the fresh navigation never hits the dying loopback port.
@@ -6896,25 +7035,25 @@ internal fun AndroidWebLoginModal(
     }
     val effectiveErrorPrimaryLabel = when {
         noChallengePrompted -> "返回原页面"
-        circuitBroken && echSnap.active -> "切换为跟随系统网络并重试"
+        circuitBroken && canOfferSystemSwitch -> "切换为跟随系统网络并重试"
         circuitBroken -> "重新加载"
         pageError == LinDoNetworkCopy.CONNECTION_FAILED.text -> LinDoCommonCopy.RETRY.text
         else -> "重新加载"
     }
     val effectiveErrorPrimaryAction: (() -> Unit)? = when {
         noChallengePrompted -> ::closePage
-        circuitBroken && echSnap.active -> ::switchToSystemNetworkAndReload
+        circuitBroken && canOfferSystemSwitch -> ::switchToSystemNetworkAndReload
         circuitBroken -> ::triggerReload
         else -> null
     }
     val effectiveErrorSecondaryLabel = when {
         circuitBroken -> "关闭"
-        !noChallengePrompted && verifying && pageError != null && echSnap.active -> "切换为跟随系统网络"
+        !noChallengePrompted && verifying && pageError != null && canOfferSystemSwitch -> "切换为跟随系统网络"
         else -> null
     }
     val effectiveErrorSecondaryAction: (() -> Unit)? = when {
         circuitBroken -> ::closePage
-        !noChallengePrompted && verifying && pageError != null && echSnap.active -> ::switchToSystemNetworkAndReload
+        !noChallengePrompted && verifying && pageError != null && canOfferSystemSwitch -> ::switchToSystemNetworkAndReload
         else -> null
     }
 
@@ -6939,8 +7078,8 @@ internal fun AndroidWebLoginModal(
         expandPending = if (verifying && !presentCard && pageError == null) ({ presentCard = true }) else null,
         showRecoveryHint = verifying && showRecovery && !circuitBroken && !noChallengePrompted && !settlingToComplete,
         echDirectActive = verifying && echSnap.active,
-        vpnActive = verifying && echSnap.vpnActive,
-        onSwitchToSystemNetwork = if (verifying && echSnap.active) ::switchToSystemNetworkAndReload else null,
+        vpnActive = verifying && hasSystemTunnel,
+        onSwitchToSystemNetwork = if (verifying && canOfferSystemSwitch) ::switchToSystemNetworkAndReload else null,
         errorMessage = pageError,
         errorPrimaryLabel = effectiveErrorPrimaryLabel,
         onErrorPrimaryAction = effectiveErrorPrimaryAction,
@@ -7722,7 +7861,49 @@ internal fun AndroidWebLoginModal(
                                     break
                                 }
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE -> {
-                                    showNoChallengePrompt(view, currentUrl)
+                                    val apiProbe = probeOriginApiHealthInVerifyWebView(view)
+                                    if (completed || dismissed || webViewRef !== view) return@LaunchedEffect
+                                    if (circuitBroken || noChallengePrompted || observedEpoch != epochGate.currentEpoch()) break
+                                    when (
+                                        AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                                            probeStatus = apiProbe.status,
+                                            probeChallenged = apiProbe.challenged,
+                                            probeHasCsrf = apiProbe.csrf.isNotBlank(),
+                                            challengeFallbackAttempted = challengeFallbackAttempted
+                                        )
+                                    ) {
+                                        AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.COMPLETE_AS_HEALTHY_API -> {
+                                            LinuxDoRepository.updateCsrfToken(apiProbe.csrf)
+                                            LinDoDiagnosticLogger.info(
+                                                DiagnosticCategory.NETWORK,
+                                                "SiteVerify",
+                                                "Origin HTML unchallenged and /session/csrf.json healthy (status=${apiProbe.status}); completing verification recovery"
+                                            )
+                                            if (settleAndFinishVerification(view, expectedEpoch = observedEpoch)) {
+                                                return@LaunchedEffect
+                                            }
+                                        }
+                                        AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ESCALATE_TO_CHALLENGE_ROUTE -> {
+                                            challengeFallbackAttempted = true
+                                            isLoading = true
+                                            progress = 15
+                                            currentClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                                            MainActivity.sanitizeStaleClearanceCookiesBeforeVerify(purgeIfOnlyChallenged = true)
+                                            LinDoDiagnosticLogger.info(
+                                                DiagnosticCategory.NETWORK,
+                                                "SiteVerify",
+                                                "Origin HTML unchallenged but /session/csrf.json challenged (status=${apiProbe.status}); escalating once to /challenge"
+                                            )
+                                            withContext(Dispatchers.Main.immediate) {
+                                                if (webViewRef === view && !NativeWebViewReleaseGuard.isReleased(view)) {
+                                                    view.loadUrl(AndroidVerificationEnginePolicy.CHALLENGE_FALLBACK_URL)
+                                                }
+                                            }
+                                        }
+                                        AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE -> {
+                                            showNoChallengePrompt(view, currentUrl)
+                                        }
+                                    }
                                     break
                                 }
                             }

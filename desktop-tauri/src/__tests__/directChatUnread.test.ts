@@ -288,3 +288,78 @@ it("keeps chat inside the Messages split, preserves drafts, switches to a single
     vi.unstubAllGlobals();
   }
 });
+
+it("never locks chat list as failed on post-verify localCooldown and loads immediately in foreground when entering Chat tab", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("innerWidth", 1240);
+  const channelCalls: Array<{ bg: boolean }> = [];
+  mockWindows("main");
+  mockIPC((command, args: any) => {
+    if (command === "bootstrap_state") {
+      return {
+        platform: "macos",
+        isAuthorized: true,
+        state: { currentUser: { userId: 42, username: "reader" } },
+      };
+    }
+    if (command !== "site_request") return {};
+    const path = new URL(args.url).pathname;
+    if (path === "/chat/api/me/channels") {
+      const isBg = args.headers?.["Discourse-Background"] === "true";
+      channelCalls.push({ bg: isBg });
+      if (isBg) {
+        // Simulate bridge post_verify_bg_quiet_until returning localCooldown 429
+        return {
+          status: 429,
+          body: '{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}',
+          isChallenge: false,
+          isUnauthenticated: false,
+          rateLimitedMs: 18_000,
+          diag: { localCooldown: true },
+        };
+      }
+      return { status: 200, body: JSON.stringify(report(1)) };
+    }
+    return { status: 200, body: "{}" };
+  }, { shouldMockEvents: true });
+
+  const el = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(el);
+  const click = (name: string) => act(async () => {
+    const button = Array.from(el.querySelectorAll("button")).find(b =>
+      b.textContent === name || b.getAttribute("aria-label") === name);
+    expect(button, name).toBeTruthy();
+    button!.click();
+  });
+
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    // Background initial read hit localCooldown 429
+    expect(channelCalls).toEqual([{ bg: true }]);
+
+    // User immediately opens Messages -> Chat within the 20s post-verify window:
+    // list must NOT be stuck empty or failed, and must load immediately via foreground lane!
+    await click("消息");
+    await click("聊天");
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(channelCalls).toEqual([{ bg: true }, { bg: false }]);
+    const left = el.querySelector('[data-pane="left"]')!;
+    expect(left.textContent).not.toContain("暂时无法加载会话");
+    expect(left.querySelectorAll(".chat-room")).toHaveLength(2);
+    expect(left.querySelector('button[aria-label="刷新聊天"]')).toBeTruthy();
+
+    // Tapping top-right refresh button triggers another foreground refresh immediately
+    await click("刷新聊天");
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(channelCalls).toEqual([{ bg: true }, { bg: false }, { bg: false }]);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
+    clearMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

@@ -1352,4 +1352,112 @@ class AndroidNetworkRecoveryTest {
             CfClearanceAuthority.reset()
         }
     }
+
+    @Test
+    fun unchallengedOriginProbeAndSingle404GuardAndInteractiveChatBypassQuietWindow() = kotlinx.coroutines.runBlocking {
+        // 1. Unchallenged HTML origin probe resolves JSON 429 vs HTML 200 mismatch cleanly
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.COMPLETE_AS_HEALTHY_API,
+            AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                probeStatus = 200,
+                probeChallenged = false,
+                probeHasCsrf = true,
+                challengeFallbackAttempted = false
+            )
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ESCALATE_TO_CHALLENGE_ROUTE,
+            AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                probeStatus = 429,
+                probeChallenged = true,
+                probeHasCsrf = false,
+                challengeFallbackAttempted = false
+            )
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE,
+            AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                probeStatus = 429,
+                probeChallenged = true,
+                probeHasCsrf = false,
+                challengeFallbackAttempted = true
+            )
+        )
+
+        // 2. Deleted/no-permission topic HTTP 404 never double-fires when browser `_t` cookie was already intact
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevCanRecover = UserApiKeyAuthManager.canRecoverMissingBrowserSession
+        val prevUser = UserApiKeyAuthManager.currentUser
+        CookieSentinel.clearAll()
+        LinuxDoRepository.clearTransientRateLimit()
+        try {
+            CookieSentinel.ingestRawCookieString("_t=intact_session_token; cf_clearance=cf_ok", domain = "linux.do")
+            UserApiKeyAuthManager.recordWebSessionLogin(
+                username = "tester",
+                displayName = "Tester",
+                avatarUrl = "",
+                trustLevel = 2,
+                userId = 77
+            )
+            var topic404Calls = 0
+            UserApiKeyAuthManager.canRecoverMissingBrowserSession = { false }
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                if (url.contains("/t/2709627.json")) {
+                    topic404Calls++
+                    404 to """{"errors":["找不到请求的 URL 或资源。"],"error_type":"not_found"}"""
+                } else {
+                    200 to "{}"
+                }
+            }
+            val missing = LinuxDoRepository.fetchTopicDetail(2709627, trackVisit = false)
+            assertEquals(1, topic404Calls, "Genuine 404 with intact _t must never fire a duplicate 404 request")
+            assertTrue(missing.unavailable)
+
+            // When `_t` WAS missing and restored (`canRecoverMissingBrowserSession = { true }`), replay still heals PMs
+            var healedCalls = 0
+            UserApiKeyAuthManager.canRecoverMissingBrowserSession = { true }
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                if (url.contains("/t/880001.json")) {
+                    healedCalls++
+                    if (healedCalls == 1) 404 to """{"error_type":"not_found"}"""
+                    else 200 to """{"id":880001,"title":"恢复私信","archetype":"private_message","posts_count":1,"post_stream":{"stream":[1],"posts":[{"id":1,"post_number":1,"username":"tester","cooked":"<p>ok</p>"}]}}"""
+                } else {
+                    200 to "{}"
+                }
+            }
+            val healed = LinuxDoRepository.fetchTopicDetail(880001, trackVisit = false)
+            assertEquals(2, healedCalls)
+            assertNull(healed.loadError)
+
+            // 3. Post-verify 20s quiet window never marks CommunityPanelState.listFailed on background poll,
+            // while interactive Chat open loads immediately via foreground lane!
+            val panel = do_.linux.lindo.ui.CommunityPanelState("tester")
+            var chatHttpCalls = 0
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, headers ->
+                if (url.contains("/chat/api/me/channels")) {
+                    chatHttpCalls++
+                    val bg = headers["Discourse-Background"] == "true"
+                    assertFalse(bg, "Interactive chat read must bypass background quiet lane")
+                    200 to """{"direct_message_channels":[{"id":9,"current_user_membership":{"muted":false}}],"tracking":{"channel_tracking":{"9":{"unread_count":1}}}}"""
+                } else {
+                    200 to "{}"
+                }
+            }
+            LinuxDoRepository.armPostVerifyBackgroundQuietWindow(System.currentTimeMillis())
+            assertNull(panel.readChannels(77, interactive = false))
+            assertFalse(panel.listFailed, "Local post-verify deferral must NOT mark chat list as failed")
+            assertEquals(0, chatHttpCalls)
+
+            val snap = assertNotNull(panel.readChannels(77, interactive = true))
+            assertFalse(panel.listFailed)
+            assertEquals(1, snap.channels.size)
+            assertEquals(1, chatHttpCalls)
+        } finally {
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.canRecoverMissingBrowserSession = prevCanRecover
+            if (prevUser == null) UserApiKeyAuthManager.logout()
+            CookieSentinel.clearAll()
+        }
+    }
 }

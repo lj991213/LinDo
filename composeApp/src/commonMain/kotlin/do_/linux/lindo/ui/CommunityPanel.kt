@@ -98,16 +98,21 @@ internal class CommunityPanelState(val owner: String) {
         val age = nowMs - lastSnapshotAtMs
         return if (age in 0 until maxAgeMs) snap else null
     }
-    suspend fun readChannels(userId: Int): DirectChatSnapshot? {
+    suspend fun readChannels(userId: Int, interactive: Boolean = false): DirectChatSnapshot? {
         if (lookingUp) return null
+        if (!interactive && LinuxDoRepository.isDirectChatSnapshotLocallyDeferred()) {
+            return null
+        }
         lookingUp = true
         try {
-            val result = LinuxDoRepository.fetchDirectChatSnapshot(userId, owner)
-            listFailed = result == null
+            val result = LinuxDoRepository.fetchDirectChatSnapshot(userId, owner, interactive = interactive)
             if (result != null) {
+                listFailed = false
                 channels = result.channels
                 lastSnapshot = result
                 lastSnapshotAtMs = System.currentTimeMillis()
+            } else if (interactive || !LinuxDoRepository.isDirectChatSnapshotLocallyDeferred()) {
+                listFailed = true
             }
             return result
         } catch (cancelled: kotlinx.coroutines.CancellationException) {

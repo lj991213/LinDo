@@ -687,7 +687,8 @@ export const App: React.FC = () => {
     isAuthorized && homeReady ? currentUser?.userId : undefined,
     currentUser?.username,
     pauseTimings || switchingBusy,
-    notifRefreshNonce
+    notifRefreshNonce,
+    viewingChat
   );
   const [cfAttentionDismissed, setCfAttentionDismissed] = useState(false);
   const [challengeLoopHint, setChallengeLoopHint] = useState<ChallengeLoopHintEvent | null>(null);
@@ -4291,6 +4292,12 @@ export const App: React.FC = () => {
   };
   const chatTab = viewingChat ? {
     list: <ChatPane part="list" />,
+    loading: chatList.loading,
+    failed: chatList.failed,
+    onRefresh: () => {
+      chatList.refresh();
+      chatRefreshRef.current?.click();
+    },
     onWeb: () => openCommunityWeb(chatChannel ? `https://linux.do/chat/c/-/${chatChannel}` : "https://linux.do/chat"),
     onLeave: () => setChatOpen(false),
   } : undefined;

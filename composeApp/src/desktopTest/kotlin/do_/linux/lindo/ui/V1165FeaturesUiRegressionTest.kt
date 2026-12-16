@@ -508,4 +508,101 @@ class V1165FeaturesUiRegressionTest {
             waitForIdle()
             assertTrue(loginRequested)
         }
+
+    @Test
+    fun mobileIntegratedFloorCapsuleReachesTopAndBottomInOneTapAndRecoveryFooterHidesSystemSwitchWithoutVpn() =
+        runDesktopComposeUiTest(width = 390, height = 780) {
+            val prevRuntime = isAndroidRuntimeOverrideForTest
+            try {
+                isAndroidRuntimeOverrideForTest = true
+                val op = TopicUser(1, "op_author", "楼主")
+                val posts = (1..12).map { floor ->
+                    PostItemModel(
+                        id = 9000 + floor,
+                        postNumber = floor,
+                        userId = if (floor == 1) 1 else floor,
+                        username = if (floor == 1) "op_author" else "user_$floor",
+                        displayName = "用户 $floor",
+                        createdAtText = "${floor}m",
+                        cookedHtml = "<p>这是第 $floor 楼的测试内容段落，用于验证移动端 48dp 首末楼一体化胶囊一键直达。</p>".repeat(4)
+                    )
+                }
+                val summary = TopicSummary(
+                    id = 709,
+                    title = "移动端首末楼胶囊测试",
+                    postsCount = 12,
+                    replyCount = 11,
+                    originalPoster = op
+                )
+                val detail = TopicDetailModel(
+                    id = 709,
+                    title = summary.title,
+                    categoryName = "开发调优",
+                    categoryColorHex = "0E76BD",
+                    views = 100,
+                    likeCount = 10,
+                    postsCount = 12,
+                    streamIds = posts.map { it.id },
+                    posts = posts
+                )
+                var vpnPresent by mutableStateOf(false)
+                setContent {
+                    TestTheme {
+                        androidx.compose.foundation.layout.Column {
+                            VerificationRecoveryFooter(
+                                onReload = {},
+                                echDirectActive = true,
+                                vpnActive = vpnPresent,
+                                onSwitchToSystemNetwork = {}
+                            )
+                            androidx.compose.foundation.layout.Box(modifier = androidx.compose.ui.Modifier.weight(1f)) {
+                                CommunityTopicReaderPane(
+                                    summary = summary,
+                                    detail = detail,
+                                    isAuthorized = false,
+                                    isLoading = false,
+                                    enableAnimations = false,
+                                    showBackButton = false,
+                                    pauseLiveUpdates = true,
+                                    onBack = {},
+                                    onRefresh = {},
+                                    onDetailUpdated = {},
+                                    onInspectBadge = {},
+                                    onInspectUser = {},
+                                    onRequestLogin = {}
+                                )
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+
+                // 1. Without VPN/proxy, "切换系统网络" button is hidden so domestic direct users never blackhole themselves
+                onAllNodesWithTag(VerificationModalTestTags.RECOVERY_SWITCH_NETWORK_BUTTON).assertCountEquals(0)
+                edt { vpnPresent = true }
+                waitForIdle()
+                onNodeWithTag(VerificationModalTestTags.RECOVERY_SWITCH_NETWORK_BUTTON).assertExists()
+
+                // 2. Integrated 3-segment mobile floor capsule renders without piling extra pills;
+                // tapping right wing `⤓` jumps straight to last floor (#12), then tapping left wing `⤒` jumps straight back to #1
+                onNodeWithTag("reader_floor_capsule").assertExists()
+                onNodeWithTag("reader_quick_back_to_top_btn").assertExists()
+                onNodeWithTag("reader_floor_counter_center").assertExists()
+                onNodeWithTag("reader_quick_jump_to_bottom_btn").assertExists()
+
+                edt { onNodeWithTag("reader_quick_jump_to_bottom_btn").performClick() }
+                waitUntil(timeoutMillis = 3_000L) {
+                    onAllNodesWithText("12 / 12 楼").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("12 / 12 楼").assertExists()
+
+                edt { onNodeWithTag("reader_quick_back_to_top_btn").performClick() }
+                waitUntil(timeoutMillis = 3_000L) {
+                    onAllNodesWithText("1 / 12 楼").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("1 / 12 楼").assertExists()
+            } finally {
+                isAndroidRuntimeOverrideForTest = prevRuntime
+            }
+        }
 }

@@ -4161,11 +4161,11 @@ internal fun LinDoApp(
         community.paused = !chatVisible || chatUserId == null
         if (chatUser != null && chatUserId != null && chatVisible) {
             community.retryList = {
-                if (community.listFailed) community.readChannels(chatUserId)
+                if (community.listFailed) community.readChannels(chatUserId, interactive = true)
             }
             try {
                 do_.linux.lindo.core.network.directChatUnreadUpdates(
-                    fetch = { community.readChannels(chatUserId) },
+                    fetch = { community.readChannels(chatUserId, interactive = community.page == CommunityPage.CHAT) },
                     onMessage = community::receive,
                     initialSnapshot = community.cachedFreshSnapshot(),
                     bindWake = community::bindWake
@@ -4173,6 +4173,13 @@ internal fun LinDoApp(
             } finally {
                 community.retryList = null
             }
+        }
+    }
+    LaunchedEffect(community, community.page, chatUserId, chatVisible) {
+        if (chatVisible && chatUserId != null && community.page == CommunityPage.CHAT &&
+            (community.channels == null || community.listFailed)
+        ) {
+            community.readChannels(chatUserId, interactive = true)
         }
     }
     LaunchedEffect(msgBusForeground) {
@@ -4696,12 +4703,16 @@ internal fun LinDoApp(
         }
     }
 
+    val appTimingBootAtMs = remember { System.currentTimeMillis() }
     var flushedForCurrentBackgroundSession by remember { mutableStateOf(false) }
     LaunchedEffect(isAuthorized, isAppForeground) {
         if (!isAuthorized) {
             flushedForCurrentBackgroundSession = false
             return@LaunchedEffect
         }
+        fun shouldDeferColdStartUncachedCsrfTimings(): Boolean =
+            System.currentTimeMillis() - appTimingBootAtMs < 15_000L &&
+                LinuxDoRepository.getCachedCsrfToken().isNullOrBlank()
         suspend fun flushPendingBatchesOnce() {
             while (isAuthorized) {
                 val batch = LinuxDoRepository.pollReadingTimings() ?: break
@@ -4721,13 +4732,15 @@ internal fun LinDoApp(
             return@LaunchedEffect
         }
         flushedForCurrentBackgroundSession = false
-        if (ScreenTrackEngine.hasPendingWork()) {
+        if (ScreenTrackEngine.hasPendingWork() && !shouldDeferColdStartUncachedCsrfTimings()) {
             flushPendingBatchesOnce()
         }
         while (isAuthorized && UserPresenceService.isForeground) {
             ScreenTrackEngine.awaitFlushSignalOrTimeout(2000L)
             if (!UserPresenceService.isForeground) break
-            flushPendingBatchesOnce()
+            if (!shouldDeferColdStartUncachedCsrfTimings()) {
+                flushPendingBatchesOnce()
+            }
         }
     }
 
@@ -12714,10 +12727,10 @@ internal fun CommunityTopicReaderPane(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (showJumpToFirstComment) {
+            if (showJumpToFirstComment && !floatingActions) {
                 JumpToFirstCommentPill(
                     enabled = !changingReaderFilter && !floorJumpState.fetchingJumpWindow,
-                    inFloatingGlass = floatingActions,
+                    inFloatingGlass = false,
                     onClick = {
                         resumedFloorBanner = null
                         jumpToFloor(firstReplyFloor, returnTo = 1)
@@ -12752,6 +12765,11 @@ internal fun CommunityTopicReaderPane(
                         jumpToFloor(1)
                     }
                 },
+                onJumpToBottom = {
+                    resumedFloorBanner = null
+                    jumpToFloor(totalFloorCount, exact = true)
+                },
+                floatingGlassStyle = floatingActions,
                 modifier = modifier
             )
         }

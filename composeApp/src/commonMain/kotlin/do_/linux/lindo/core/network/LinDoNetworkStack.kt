@@ -765,6 +765,26 @@ internal object AndroidVerificationEnginePolicy {
         else -> ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE
     }
 
+    enum class UnchallengedOriginProbeDecision {
+        COMPLETE_AS_HEALTHY_API,
+        ESCALATE_TO_CHALLENGE_ROUTE,
+        ORIGIN_REACHED_WITHOUT_CHALLENGE
+    }
+
+    fun decideUnchallengedOriginProbeAction(
+        probeStatus: Int,
+        probeChallenged: Boolean,
+        probeHasCsrf: Boolean,
+        challengeFallbackAttempted: Boolean
+    ): UnchallengedOriginProbeDecision = when {
+        !probeChallenged && probeStatus in 200..299 && probeHasCsrf ->
+            UnchallengedOriginProbeDecision.COMPLETE_AS_HEALTHY_API
+        probeChallenged && !challengeFallbackAttempted ->
+            UnchallengedOriginProbeDecision.ESCALATE_TO_CHALLENGE_ROUTE
+        else ->
+            UnchallengedOriginProbeDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE
+    }
+
     /**
      * Evaluates a non-challenged origin response on `https://linux.do/challenge` (typically HTTP 404
      * from Discourse after Cloudflare lets the request through, or HTTP 2xx/3xx):
@@ -1461,6 +1481,12 @@ object UserApiKeyAuthManager {
     var onUnreadCountChanged: ((Int) -> Unit)? = null
     var onNetworkRestored: (() -> Unit)? = null
     var onPrepareManualRecovery: (suspend () -> Unit)? = null
+    /**
+     * Optional platform check for 404 self-heal: returns `true` ONLY when browser `_t` cookie was genuinely
+     * missing or out-of-sync and has now been restored into WebKit/Chromium CookieManager. Prevents firing
+     * duplicate back-to-back `GET /t/:id.json -> 404` requests on deleted/restricted topics when `_t` was already intact.
+     */
+    var canRecoverMissingBrowserSession: (suspend () -> Boolean)? = null
     var onPrepareFreshAuthExchange: (suspend () -> Unit)? = null
     /** 请求平台在后台零 UI 预热一次 `cf_clearance`（若当前已持有健康票据，平台侧自动 no-op）。 */
     var onRequestClearancePrewarm: ((reason: String) -> Unit)? = null
@@ -6321,16 +6347,25 @@ object LinuxDoRepository {
         var res = executeHttp(url = url, method = "GET", extraHeaders = extraHeaders, preserveFailure = true)
         if (!background && res != null && res.first == 404 && !looksLikeCloudflareChallenge(res.second) && UserApiKeyAuthManager.isAuthorized()) {
             // Private messages & restricted categories return 404 when WebView transiently misses `_t`.
-            // Force one auth-cookie recovery sync and replay once before declaring the topic unavailable.
-            runCatching { UserApiKeyAuthManager.onPrepareManualRecovery?.invoke() }
-            val recovered = executeHttp(
-                url = url,
-                method = "GET",
-                extraHeaders = extraHeaders,
-                preserveFailure = true
-            )
-            if (recovered != null) {
-                res = recovered
+            // Only replay if `_t` was genuinely missing/restored (or in test environments without a platform cookie probe),
+            // never firing duplicate back-to-back 404s on genuinely deleted topics when `_t` was already present.
+            val recoveryProbe = UserApiKeyAuthManager.canRecoverMissingBrowserSession
+            val shouldReplayAfterCookieHeal = if (recoveryProbe != null) {
+                runCatching { recoveryProbe.invoke() }.getOrDefault(false)
+            } else {
+                runCatching { UserApiKeyAuthManager.onPrepareManualRecovery?.invoke() }
+                true
+            }
+            if (shouldReplayAfterCookieHeal) {
+                val recovered = executeHttp(
+                    url = url,
+                    method = "GET",
+                    extraHeaders = extraHeaders,
+                    preserveFailure = true
+                )
+                if (recovered != null) {
+                    res = recovered
+                }
             }
         }
         if (!background && trackVisit && res != null && res.first in setOf(502, 503, 504) && !looksLikeCloudflareChallenge(res.second)) {
@@ -7959,15 +7994,26 @@ object LinuxDoRepository {
             throw ApiReadException(ApiFailureKind.InvalidPayload)
     }
 
-    internal suspend fun fetchDirectChatSnapshot(userId: Int, username: String): DirectChatSnapshot? = withContext(Dispatchers.IO) {
+    internal fun isDirectChatSnapshotLocallyDeferred(nowMs: Long = System.currentTimeMillis()): Boolean =
+        isRateLimitedNow() ||
+            isBackgroundReadWaiting(nowMs) ||
+            isBackgroundChallengeCooldownActive(nowMs) ||
+            isPostVerifyBackgroundQuietActive(nowMs) ||
+            shouldDeferBackgroundNotificationDrain()
+
+    internal suspend fun fetchDirectChatSnapshot(
+        userId: Int,
+        username: String,
+        interactive: Boolean = false
+    ): DirectChatSnapshot? = withContext(Dispatchers.IO) {
         fun sameAccount() = UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.currentUser?.username == username
-        if (!sameAccount() || isRateLimitedNow() || isBackgroundReadWaiting(System.currentTimeMillis()) ||
-            isBackgroundChallengeCooldownActive() || shouldDeferBackgroundNotificationDrain()
-        ) return@withContext null
+        if (!sameAccount()) return@withContext null
+        if (!interactive && isDirectChatSnapshotLocallyDeferred()) return@withContext null
         val generation = UserApiKeyAuthManager.sessionGeneration
         val read = AuthCheck(authCheckKey())
+        val extraHeaders = if (interactive) emptyMap() else mapOf("Discourse-Background" to "true")
         val res = executeHttp("https://linux.do/chat/api/me/channels",
-            extraHeaders = mapOf("Discourse-Background" to "true"), preserveFailure = true) ?: return@withContext null
+            extraHeaders = extraHeaders, preserveFailure = true) ?: return@withContext null
         if (res.first !in 200..299 || !sameAccount() || UserApiKeyAuthManager.sessionGeneration != generation) return@withContext null
         val data = runCatching { json.parseToJsonElement(res.second) as? JsonObject }.getOrNull() ?: return@withContext null
         parseDirectChatSnapshot(data, userId)?.also { notePrivateRead(read) }
