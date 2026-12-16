@@ -5,6 +5,9 @@ import { discourseMessageBus } from "./messageBus";
 
 import { remainingUnread, type ChatRead, channelRows, chatEventMessage, type Message, type Channel } from "./communityTools";
 
+const CHAT_SNAPSHOT_INTERVAL_MS = 60_000;
+const CHAT_RESUME_AGE_MS = 30_000;
+
 type LiveHandler = (message: Message, seq: number, previous?: number) => void;
 
 interface ChatSnapshot {
@@ -57,7 +60,8 @@ export function useDirectChatUnread(
   username: string | undefined,
   paused: boolean,
   nudgeNonce = 0,
-  viewingChat = false
+  viewingChat = false,
+  viewingMessages = false
 ) {
   const owner = userId && username ? `${userId}:${username}` : "";
   const receipts = useChatReads(owner);
@@ -65,6 +69,10 @@ export function useDirectChatUnread(
   const retry = useRef<(() => void) | null>(null);
   const refresh = useRef<(() => void) | null>(null);
   const nudge = useRef<(() => void) | null>(null);
+  const refreshStale = useRef<(() => void) | null>(null);
+  const lastSuccess = useRef({ owner: "", at: 0 });
+  // Preserve Retry-After across verification overlays and focus changes.
+  const serverQuiet = useRef({ owner: "", until: 0 });
   const viewingChatRef = useRef(viewingChat);
   viewingChatRef.current = viewingChat;
   const [loadingOwner, setLoadingOwner] = useState("");
@@ -128,6 +136,7 @@ export function useDirectChatUnread(
   useEffect(() => {
     if (!owner || !userId || paused) {
       if (!owner) {
+        lastSuccess.current = { owner: "", at: 0 };
         setSnapshot({ owner: "", unread: false, channels: [] as Channel[] });
         setFailure("");
         setLoadingOwner("");
@@ -139,21 +148,25 @@ export function useDirectChatUnread(
     let disposed = false;
     let reading = false;
     let pendingInteractive = false;
-    let confirmedUnread = false;
+    let failures = 0;
     let dirty = false;
-    let nextAllowed = 0;
-    let protectedUntil = 0;
-    let serverProtectedUntil = 0;
+    let serverProtectedUntil = serverQuiet.current.owner === owner ? serverQuiet.current.until : 0;
+    let nextAllowed = serverProtectedUntil;
+    let protectedUntil = serverProtectedUntil;
     let transportFailed = false;
     let timer: ReturnType<typeof setTimeout>;
+    let scheduledAt = Infinity;
     const subscriptions = new Map<string, () => void>();
     function schedule(delay = 300) {
       clearTimeout(timer);
       if (disposed || document.hidden) return;
       if (reading) { dirty = true; return; }
-      timer = setTimeout(() => void read(false), Math.max(delay, nextAllowed - Date.now()));
+      const now = Date.now();
+      scheduledAt = Math.max(now + delay, nextAllowed);
+      timer = setTimeout(() => void read(false), scheduledAt - now);
     }
     async function read(interactive = false) {
+      scheduledAt = Infinity;
       if (disposed || document.hidden) return;
       if (reading) {
         if (interactive) pendingInteractive = true;
@@ -166,11 +179,11 @@ export function useDirectChatUnread(
       if (interactive) setLoadingOwner(owner);
       transportFailed = false;
       dirty = false;
-      let cooldown = 60_000;
+      let cooldown = Math.min(60_000 * 2 ** Math.min(failures, 2), 180_000);
       let localDeferMs = 0;
       try {
-        const useForeground = interactive || viewingChatRef.current;
-        const next = parseDirectChatSnapshot(await fetchChatChannels(owner, useForeground), userId!);
+        // A timer must never claim an interactive request just because the chat tab is open.
+        const next = parseDirectChatSnapshot(await fetchChatChannels(owner, interactive), userId!);
         if (disposed) return;
         if (!next) {
           diagLog("WARN", "NETWORK", "ChatList", "会话列表未更新", "reason=invalid_channels_or_tracking");
@@ -178,8 +191,11 @@ export function useDirectChatUnread(
           return;
         }
         setFailure("");
+        lastSuccess.current = { owner, at: Date.now() };
         protectedUntil = 0;
         serverProtectedUntil = 0;
+        serverQuiet.current = { owner, until: 0 };
+        failures = 0;
         cooldown = 8_000;
         for (const [channel, unsub] of subscriptions) {
           if (!next.cursors.has(channel)) { unsub(); subscriptions.delete(channel); }
@@ -201,11 +217,10 @@ export function useDirectChatUnread(
                   if (row) listener.handler(row, seq, previous);
                 }
               }
-              if (!incoming || !confirmedUnread || reading) schedule();
+              schedule();
             }, cursor));
           }
         }
-        confirmedUnread = next.unread;
         setSnapshot({ owner, unread: next.unread, channels: next.channels });
       } catch (error) {
         if (disposed) return;
@@ -222,6 +237,7 @@ export function useDirectChatUnread(
               protectedUntil = Date.now() + cooldown;
               if (error.retryAfterMs > 0) {
                 serverProtectedUntil = Date.now() + error.retryAfterMs;
+                serverQuiet.current = { owner, until: serverProtectedUntil };
               }
             }
           }
@@ -229,8 +245,14 @@ export function useDirectChatUnread(
         }
       } finally {
         reading = false;
-        if (!disposed) setLoadingOwner("");
-        if (pendingInteractive && !disposed && !document.hidden) {
+        if (disposed) return;
+        setLoadingOwner("");
+        if (!localDeferMs && cooldown >= 60_000) failures++;
+        if (pendingInteractive && Date.now() < serverProtectedUntil) {
+          pendingInteractive = false;
+          defer(owner);
+        }
+        if (pendingInteractive && !document.hidden) {
           pendingInteractive = false;
           void read(true);
         } else if (localDeferMs > 0) {
@@ -238,7 +260,7 @@ export function useDirectChatUnread(
           schedule(localDeferMs);
         } else {
           nextAllowed = Date.now() + cooldown;
-          schedule(dirty ? 300 : 180_000);
+          schedule(dirty ? 300 : CHAT_SNAPSHOT_INTERVAL_MS);
         }
       }
     }
@@ -274,15 +296,29 @@ export function useDirectChatUnread(
       schedule(500);
     };
     window.addEventListener("online", online);
-    const resume = () => schedule();
+    const resume = () => {
+      if (reading || disposed) return;
+      if (document.hidden) {
+        clearTimeout(timer);
+        scheduledAt = Infinity;
+        return;
+      }
+      const age = lastSuccess.current.owner === owner ? Date.now() - lastSuccess.current.at : Infinity;
+      // Visibility changes can restore a cancelled timer. Keep the original deadline on quick returns.
+      const delay = age >= CHAT_RESUME_AGE_MS ? 1_000 : CHAT_SNAPSHOT_INTERVAL_MS - age;
+      if (Date.now() + delay < scheduledAt) schedule(delay);
+    };
+    refreshStale.current = resume;
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("focus", resume);
-    schedule(viewingChatRef.current ? 0 : 1500);
+    if (lastSuccess.current.owner === owner) resume();
+    else schedule(viewingChatRef.current ? 0 : 1500);
     return () => {
       disposed = true;
       retry.current = null;
       refresh.current = null;
       nudge.current = null;
+      refreshStale.current = null;
       setLoadingOwner("");
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
@@ -294,12 +330,14 @@ export function useDirectChatUnread(
   const ready = !!owner && snapshot.owner === owner;
   const failed = !!owner && failure === owner;
   const loading = !!owner && loadingOwner === owner;
+  const wasViewingChat = useRef(false);
   useEffect(() => {
-    if (!viewingChat || paused || !owner) return;
-    if (!ready) {
-      refresh.current?.();
-    }
-  }, [viewingChat, paused, owner, ready]);
+    const opening = viewingChat && !wasViewingChat.current;
+    wasViewingChat.current = viewingChat;
+    if (paused || !owner) return;
+    if (opening && !ready) refresh.current?.();
+    else if (viewingMessages || viewingChat) refreshStale.current?.();
+  }, [viewingChat, viewingMessages, paused, owner, ready]);
   const lastNudgeRef = useRef(nudgeNonce);
   useEffect(() => {
     if (nudgeNonce === lastNudgeRef.current) return;
@@ -312,8 +350,9 @@ export function useDirectChatUnread(
     retry: () => { if (failed && !paused) retry.current?.(); },
     refresh: () => { if (!paused && owner) refresh.current?.(); },
   };
-  const unread = ready && snapshot.channels.some(c => c.direct && remainingUnread(c, receipts.confirmed.get(c.id)) > 0);
+  const unreadCount = ready ? snapshot.channels.reduce((count, channel) =>
+    channel.direct ? count + remainingUnread(channel, receipts.confirmed.get(channel.id)) : count, 0) : 0;
   return ready
-    ? { ...snapshot, unread, updates, chatList, upsertChannel }
-    : { unread: false, channels: [], updates: {}, chatList, upsertChannel };
+    ? { ...snapshot, unread: unreadCount > 0, unreadCount, updates, chatList, upsertChannel }
+    : { unread: false, unreadCount: 0, channels: [], updates: {}, chatList, upsertChannel };
 }

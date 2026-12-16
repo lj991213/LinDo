@@ -610,19 +610,38 @@ async fn save_pinned_topics(
     Ok(normalized)
 }
 
+fn message_badge(st: &PersistedState) -> i32 {
+    let chat = st.chat_badge
+        .filter(|(id, _)| st.current_user.as_ref().is_some_and(|user| user.user_id == *id))
+        .map_or(0, |(_, count)| count);
+    st.unread_notifications.max(0).saturating_add(chat)
+}
+
 #[tauri::command]
 async fn set_unread_badge(
     engine: State<'_, Arc<BridgeEngine>>,
-    count: i32,
+    count: Option<i32>,
+    chat_owner: Option<String>,
+    chat_count: Option<i32>,
 ) -> Result<(), String> {
-    {
+    let badge = {
         let mut st = engine.state.lock().unwrap();
-        if st.unread_notifications != count {
-            st.unread_notifications = count;
-            save_state(&st);
+        if let (Some(owner), Some(chat)) = (chat_owner, chat_count) {
+            let Some(id) = st.current_user.as_ref()
+                .filter(|user| user.username.eq_ignore_ascii_case(&owner))
+                .map(|user| user.user_id)
+            else { return Ok(()) };
+            st.chat_badge = Some((id, chat.max(0)));
         }
-    }
-    engine.set_dock_badge(count).await;
+        if let Some(value) = count {
+            if st.unread_notifications != value {
+                st.unread_notifications = value;
+                save_state(&st);
+            }
+        }
+        message_badge(&st)
+    };
+    engine.set_dock_badge(badge).await;
     Ok(())
 }
 
@@ -4837,7 +4856,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(eng) = handle.try_state::<Arc<BridgeEngine>>() {
-                    let unread = { eng.state.lock().unwrap().unread_notifications };
+                    let unread = message_badge(&eng.state.lock().unwrap());
                     eng.set_dock_badge(unread).await;
                     for arg in startup_args {
                         let lower = arg.to_ascii_lowercase();
@@ -4985,6 +5004,24 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_combines_chat_without_persisting_it_as_a_forum_notification() {
+        let mut st: PersistedState = serde_json::from_value(serde_json::json!({
+            "currentUser": {"userId":42,"username":"reader","displayName":"","avatarTemplate":""},
+            "unreadNotifications": 3
+        })).unwrap();
+        st.chat_badge = Some((42, 5));
+        assert_eq!(message_badge(&st), 8);
+        assert_eq!(BootstrapState::from(&st).unread_notifications, 3);
+        let disk = serde_json::to_value(&st).unwrap();
+        assert!(disk.get("chatBadge").is_none());
+        assert_eq!(message_badge(&serde_json::from_value(disk).unwrap()), 3);
+        st.unread_notifications = 0;
+        assert_eq!(message_badge(&st), 5);
+        st.current_user.as_mut().unwrap().user_id = 43;
+        assert_eq!(message_badge(&st), 0);
+    }
 
     #[test]
     fn bootstrap_uses_display_fields_and_keeps_other_accounts_private() {

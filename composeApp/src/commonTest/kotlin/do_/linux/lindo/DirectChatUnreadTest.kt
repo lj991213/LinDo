@@ -112,6 +112,62 @@ class DirectChatUnreadTest {
         job.cancelAndJoin()
     }
 
+    @Test fun noBusResumeUsesRemainingTimeAndLocalDeferralDoesNotStartFailureBackoff() = runTest {
+        var reads = 0
+        var blocked = true
+        val job = launch {
+            directChatUnreadUpdates(
+                fetch = { reads++; snapshot(1) },
+                initialSnapshot = snapshot(0),
+                initialAgeMs = 25_000L,
+                locallyDeferred = { blocked }
+            ).collect {}
+        }
+        advanceTimeBy(34_999)
+        assertEquals(0, reads)
+        advanceTimeBy(1_001)
+        assertEquals(0, reads)
+        blocked = false
+        advanceTimeBy(4_001)
+        assertEquals(1, reads)
+        advanceTimeBy(60_000)
+        assertEquals(2, reads)
+        job.cancelAndJoin()
+        advanceTimeBy(120_000)
+        assertEquals(2, reads)
+    }
+
+    @Test fun passiveReadFailuresBackOffAndNeverClearTheLastBadge() = runTest {
+        val values = mutableListOf<Boolean>()
+        var reads = 0
+        val job = launch {
+            directChatUnreadUpdates(fetch = { reads++; if (reads == 1) snapshot(2) else null })
+                .collect { values.add(it) }
+        }
+        advanceTimeBy(61_501)
+        assertEquals(2, reads)
+        advanceTimeBy(60_000)
+        assertEquals(3, reads)
+        advanceTimeBy(119_990)
+        assertEquals(3, reads)
+        advanceTimeBy(10)
+        assertEquals(4, reads)
+        assertEquals(listOf(true), values)
+        job.cancelAndJoin()
+    }
+
+    @Test fun navigationBadgeCombinesOnlyUnmutedDirectUnreadAndRespectsReadReceipts() {
+        val state = do_.linux.lindo.ui.CommunityPanelState("reader")
+        val row = ChatChannel(1, "Alice", true, 4, lastId = 12, threadUnread = 1)
+        state.channels = listOf(row, ChatChannel(2, "Bob", true, 1),
+            ChatChannel(3, "Muted", true, 8, muted = true), ChatChannel(4, "Public", false, 99))
+        assertEquals(5, state.directUnreadCount)
+        assertEquals(7, do_.linux.lindo.ui.messageBadgeTotal(2, state.directUnreadCount))
+        state.confirmRead(row, 1, 12)
+        assertEquals(2, do_.linux.lindo.ui.messageBadgeTotal(0, state.directUnreadCount))
+        assertEquals(0, do_.linux.lindo.ui.CommunityPanelState("other").directUnreadCount)
+    }
+
     @Test fun chatAttachmentSupportsSubdomainsShortPathUploadSchemeAndImageHeuristics() {
         val subdomain = chatAttachment(10L, "pic.webp", "https://assets.ldstatic.com/original/4X/a/b/c.webp")
         assertNotNull(subdomain)

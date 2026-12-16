@@ -152,7 +152,7 @@ object EchGatewayManager {
                 if (stream.channel.size() !in 1..16_384L) null else stream.bufferedReader().readText()
             }
         }.getOrNull()
-        NetworkHistory(encoded, System.currentTimeMillis()) { data ->
+        NetworkHistory(encoded, System.currentTimeMillis(), LinDoDiagnosticLogger.APP_BUILD) { data ->
             if (data.isEmpty()) {
                 file.delete()
                 check(!file.baseFile.exists())

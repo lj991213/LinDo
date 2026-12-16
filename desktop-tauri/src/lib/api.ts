@@ -999,6 +999,10 @@ export async function savePinnedTopicsInRust(topics: PinnedTopicRecord[]): Promi
   await invoke("save_pinned_topics", { topics: normalizePinnedTopicList(topics) });
 }
 
+export async function setChatBadgeInRust(chatOwner: string, chatCount: number): Promise<void> {
+  return invoke("set_unread_badge", { chatOwner, chatCount: Math.min(100, chatCount) });
+}
+
 export async function setUnreadBadgeInRust(count: number): Promise<void> {
   return invoke("set_unread_badge", { count });
 }
@@ -1762,7 +1766,7 @@ export function parseSessionUnreadCount(cu: any): number {
   );
 }
 
-export async function refreshCurrentUserSession(): Promise<{ profile: UserProfile | null; unread: number }> {
+export async function refreshCurrentUserSession(stillCurrent: () => boolean = () => true): Promise<{ profile: UserProfile | null; unread: number }> {
   const res = await siteRequest("https://linux.do/session/current.json", "GET", undefined, {
     "Discourse-Background": "true",
   });
@@ -1778,7 +1782,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
   }
   const data = safeJson(res.body);
   const cu = data?.current_user;
-  if (!cu?.username) {
+  if (!stillCurrent() || !cu?.username) {
     return { profile: null, unread: 0 };
   }
   const profile: UserProfile = {
@@ -1811,7 +1815,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
     }
   }
   await updateCurrentUserInRust(profile);
-  await setUnreadBadgeInRust(unread);
+  if (stillCurrent()) await setUnreadBadgeInRust(unread);
   return { profile, unread };
 }
 

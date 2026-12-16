@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { expect, it, vi } from "vitest";
 import { App } from "../App";
-import { parseDirectChatSnapshot } from "../lib/chatUnread";
+import { parseDirectChatSnapshot, useDirectChatUnread } from "../lib/chatUnread";
 import { discourseMessageBus } from "../lib/messageBus";
 
 function report(count: number, muted = false) {
@@ -77,13 +77,16 @@ it("shows incoming direct chat on both entry points until the server confirms it
     await tick(8100);
     expect(reads).toBe(2);
     expect(dots()).toBe(2);
+    expect(el.querySelector('aside [aria-label="有未读聊天"]')?.textContent).toBe("2");
+    count = 3;
     notify({}, 12);
     await tick(9000);
-    expect(reads).toBe(2);
+    expect(reads).toBe(3);
+    expect(el.querySelector('aside [aria-label="有未读聊天"]')?.textContent).toBe("3");
     await click("聊天");
     expect(opened).toEqual([]);
     expect(document.querySelector('[aria-label="社区聊天"]')?.textContent).toContain("会话 7");
-    expect(reads).toBe(2);
+    expect(reads).toBe(3);
     await click("网页版聊天");
     expect(opened).toEqual(["https://linux.do/chat"]);
     expect(dots()).toBe(2);
@@ -97,7 +100,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
     await act(async () => notify({...event, channel_id: 9}, 15));
     expect(document.querySelector(".chat-jump")?.textContent).toContain("有新消息");
     expect(historyReads).toBe(1);
-    expect(reads).toBe(2);
+    expect(reads).toBe(3);
 
     unavailable = 503;
     subscriptions.get("/chat/user-tracking-state/42")!({ channel_id: 7 }, 12);
@@ -108,7 +111,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
     subscriptions.get("/chat/bulk-user-tracking-state/42")!({}, 13);
     await tick(61_000);
     expect(dots()).toBe(0);
-    expect(reads).toBe(4);
+    expect(reads).toBe(5);
     const reconnect = () => window.dispatchEvent(new Event("online"));
     for (const status of [0, 429]) {
       unavailable = status;
@@ -120,7 +123,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
       await tick(1200);
       expect(reads).toBe(afterFailure + (status === 0 ? 1 : 0));
     }
-    expect(reads).toBe(7);
+    expect(reads).toBe(8);
   } finally {
     await act(async () => root.unmount());
     expect(subscriptions.has("/chat/7/new-messages")).toBe(false);
@@ -358,6 +361,108 @@ it("never locks chat list as failed on post-verify localCooldown and loads immed
   } finally {
     await act(async () => root.unmount());
     el.remove();
+    clearMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("without MessageBus, updates the combined badge silently and keeps forum and chat reads independent", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  mockWindows("main");
+  let pending = 0;
+  const reads: boolean[] = [];
+  const chatBadges: number[] = [];
+  let hidden = false;
+  const visibility = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  mockIPC((cmd, args: any) => {
+    if (cmd === "bootstrap_state") return { platform: "macos", isAuthorized: true,
+      state: { currentUser: { userId: 42, username: "reader" }, unreadNotifications: 3 } };
+    if (cmd === "set_unread_badge" && args.chatOwner === "reader") chatBadges.push(args.chatCount);
+    if (cmd !== "site_request") return {};
+    const path = new URL(args.url).pathname;
+    if (path === "/chat/api/me/channels") {
+      reads.push(args.headers?.["Discourse-Background"] === "true");
+      return { status: 200, body: JSON.stringify(report(pending)) };
+    }
+    if (path === "/session/current.json") return { status: 200, body: JSON.stringify({
+      current_user: { id: 42, username: "reader", unread_notifications: 3 }
+    }) };
+    return { status: 200, body: "{}" };
+  }, { shouldMockEvents: true });
+  const el = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(el);
+  const badge = () => Array.from(el.querySelectorAll("aside button")).find(b => b.textContent?.includes("消息"))?.textContent;
+  const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    await tick(1600);
+    expect(badge()).toContain("3");
+    pending = 2;
+    await tick(60_000);
+    expect(reads).toEqual([true, true]);
+    expect(badge()).toContain("5");
+    expect(chatBadges.at(-1)).toBe(2);
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    pending = 0;
+    await tick(90_000);
+    expect(reads).toHaveLength(2);
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+    await tick(2_000);
+    expect(reads).toEqual([true, true, true]);
+    expect(badge()).toContain("3");
+    expect(chatBadges.at(-1)).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
+    visibility.mockRestore();
+    clearMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("chat timers stay silent in the open directory and preserve server Retry-After across a pause", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mockWindows("main");
+  const background: boolean[] = [];
+  mockIPC((cmd, args: any) => {
+    if (cmd !== "site_request") return {};
+    background.push(args.headers?.["Discourse-Background"] === "true");
+    if (background.length === 2) return { status: 429, body: "{}", rateLimitedMs: 90_000 };
+    return { status: 200, body: JSON.stringify(report(background.length === 1 ? 2 : 0)) };
+  }, { shouldMockEvents: true });
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const View = ({ paused }: { paused: boolean }) => {
+    const {unreadCount} = useDirectChatUnread(42, "reader", paused, 0, true, true);
+    return React.createElement("span", null, String(unreadCount));
+  };
+  const render = (paused: boolean) => act(async () => root.render(React.createElement(View, { paused })));
+  try {
+    await render(false);
+    expect(background).toEqual([false]);
+    await tick(60_001);
+    expect(background).toEqual([false, true]);
+    expect(el.textContent).toBe("2");
+    await render(true);
+    await tick(10_000);
+    await render(false);
+    window.dispatchEvent(new Event("focus"));
+    await tick(79_000);
+    expect(background).toHaveLength(2);
+    await tick(1_100);
+    expect(background).toEqual([false, true, true]);
+    expect(el.textContent).toBe("0");
+  } finally {
+    await act(async () => root.unmount());
     clearMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();

@@ -2360,6 +2360,72 @@ __attribute__((visibility("default"))) void lindo_bridge_set_event_callback(Lind
     gEventReply = callback;
 }
 
+// Tauri preview builds can override both fields without changing Cargo.toml.
+// Copy once so the pointer exported to Rust remains valid for the process lifetime.
+__attribute__((visibility("default"))) const char *lindo_network_build_id(void) {
+    static const char *buildId;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+        NSString *version = info[@"CFBundleShortVersionString"];
+        NSString *build = info[@"CFBundleVersion"];
+        if (version.length && build.length) {
+            buildId = strdup([NSString stringWithFormat:@"%@|%@", version, build].UTF8String);
+        }
+    });
+    return buildId;
+}
+
+// On a cold persistent profile getAllCookies can return an empty array until WebKit
+// opens its on-disk store. Wait for a local cookie query before either sweeping
+// clearance or falling back to a saved _t. No document or network request is needed.
+static void prepareBridgeCookieStore(WKWebsiteDataStore *dataStore, dispatch_block_t ready) {
+    static __weak WKWebsiteDataStore *prepared;
+    if (prepared == dataStore) {
+        ready();
+        return;
+    }
+    [dataStore fetchDataRecordsOfTypes:[NSSet setWithObject:WKWebsiteDataTypeCookies]
+                     completionHandler:^(NSArray<WKWebsiteDataRecord *> *records) {
+        (void)records;
+        prepared = dataStore;
+        ready();
+    }];
+}
+
+// Account changes and cookie reads may run before the background "init" command.
+static void readBridgeCookies(WKWebsiteDataStore *data, void (^done)(NSArray<NSHTTPCookie *> *)) {
+    prepareBridgeCookieStore(data, ^{
+        [data.httpCookieStore getAllCookies:done];
+    });
+}
+
+static void deleteBridgeCookies(WKWebsiteDataStore *data, BOOL (^matches)(NSHTTPCookie *), dispatch_block_t done) {
+    readBridgeCookies(data, ^(NSArray<NSHTTPCookie *> *cookies) {
+        dispatch_group_t group = dispatch_group_create();
+        for (NSHTTPCookie *cookie in cookies) {
+            if (!matches(cookie)) continue;
+            dispatch_group_enter(group);
+            [data.httpCookieStore deleteCookie:cookie completionHandler:^{ dispatch_group_leave(group); }];
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), done);
+    });
+}
+
+static void clearForumClearance(WKWebsiteDataStore *data, dispatch_block_t done) {
+    deleteBridgeCookies(data, ^BOOL(NSHTTPCookie *cookie) {
+        NSString *domain = cookie.domain.lowercaseString;
+        return [cookie.name isEqualToString:@"cf_clearance"] &&
+            ([domain isEqualToString:@"linux.do"] || [domain isEqualToString:@".linux.do"]);
+    }, done);
+}
+
+static void clearAccountSubdomains(WKWebsiteDataStore *data, dispatch_block_t done) {
+    deleteBridgeCookies(data, ^BOOL(NSHTTPCookie *cookie) {
+        return isEcosystemSubdomain(cookie.domain);
+    }, done);
+}
+
 __attribute__((visibility("default"))) void lindo_bridge_command(long long request, const char *raw, LindoBridgeReply callback) {
     NSString *input = raw ? [NSString stringWithUTF8String:raw] : @"{}";
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2368,7 +2434,8 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
         NSDictionary *c = [NSJSONSerialization JSONObjectWithData:[input dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
         NSString *method = c[@"method"] ?: @"";
         NSDictionary *p = c[@"params"] ?: @{};
-        WKHTTPCookieStore *store = gHost.web.configuration.websiteDataStore.httpCookieStore;
+        WKWebsiteDataStore *dataStore = gHost.web.configuration.websiteDataStore;
+        WKHTTPCookieStore *store = dataStore.httpCookieStore;
 
         if ([method isEqualToString:@"init"]) {
             gHost.cancelled = NO;
@@ -2376,20 +2443,13 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             purgeSharedStorageAuthCookies(NO);
             unlockAllAppWebViews();
             installNetworkPathMonitorOnce();
-            sendReply(callback, request, @{}, nil);
+            prepareBridgeCookieStore(dataStore, ^{
+                sendReply(callback, request, @{}, nil);
+            });
         } else if ([method isEqualToString:@"resetAccountBrowser"]) {
             [gBrowser invalidate];
             gBrowser = nil;
-            [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
-                dispatch_group_t removed = dispatch_group_create();
-                for (NSHTTPCookie *cookie in cookies) {
-                    if (isEcosystemSubdomain(cookie.domain)) {
-                        dispatch_group_enter(removed);
-                        [store deleteCookie:cookie completionHandler:^{ dispatch_group_leave(removed); }];
-                    }
-                }
-                dispatch_group_notify(removed, dispatch_get_main_queue(), ^{ sendReply(callback, request, @{}, nil); });
-            }];
+            clearAccountSubdomains(dataStore, ^{ sendReply(callback, request, @{}, nil); });
         } else if ([method isEqualToString:@"openBrowser"]) {
             NSURL *url = [NSURL URLWithString:p[@"url"] ?: @""];
             BOOL valid = [url.scheme isEqualToString:@"https"] && isForumHost(url.host);
@@ -2506,7 +2566,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             }];
         } else if ([method isEqualToString:@"cookies"]) {
             purgeSharedStorageAuthCookies(NO);
-            [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+            readBridgeCookies(dataStore, ^(NSArray<NSHTTPCookie *> *cookies) {
                 NSMutableArray *result = [NSMutableArray new];
                 for (NSHTTPCookie *cookie in cookies) {
                     NSString *domain = [cookie.domain hasPrefix:@"."] ? [cookie.domain substringFromIndex:1] : cookie.domain;
@@ -2522,7 +2582,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                     }
                 }
                 sendReply(callback, request, @{@"cookies": result}, nil);
-            }];
+            });
         } else if ([method isEqualToString:@"setCookies"]) {
             purgeSharedStorageAuthCookies(NO);
             NSArray<NSDictionary *> *incoming = [p[@"cookies"] isKindOfClass:NSArray.class] ? p[@"cookies"] : @[];
@@ -2553,7 +2613,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             }
             dispatch_group_notify(setGroup, dispatch_get_main_queue(), ^{
                 // 2. Prune ONLY non-canonical variants (`.linux.do` dot-domain or non-`/` path) while keeping the canonical host-only entry intact.
-                [store getAllCookies:^(NSArray<NSHTTPCookie *> *existing) {
+                readBridgeCookies(dataStore, ^(NSArray<NSHTTPCookie *> *existing) {
                     dispatch_group_t delGroup = dispatch_group_create();
                     BOOL deletedAny = NO;
                     for (NSHTTPCookie *c in existing) {
@@ -2575,7 +2635,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                             sendReply(callback, request, @{}, nil);
                         }];
                     });
-                }];
+                });
             });
         } else if ([method isEqualToString:@"sweepAuthCookies"]) {
             NSString *mode = [p[@"mode"] isKindOfClass:NSString.class] ? p[@"mode"] : @"dedupe";
@@ -2583,7 +2643,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             purgeSharedStorageAuthCookies(isClearMode);
             NSString *preferredT = [p[@"preferredT"] isKindOfClass:NSString.class] ? p[@"preferredT"] : @"";
             NSSet<NSString *> *authNames = [NSSet setWithObjects:@"_t", @"_forum_session", @"authentication_data", @"_rt", nil];
-            [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+            readBridgeCookies(dataStore, ^(NSArray<NSHTTPCookie *> *cookies) {
                 if (isClearMode) {
                     dispatch_group_t grp = dispatch_group_create();
                     for (NSHTTPCookie *c in cookies) {
@@ -2707,9 +2767,11 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                         }];
                     });
                 });
-            }];
+            });
+        } else if ([method isEqualToString:@"clearForumClearance"]) {
+            clearForumClearance(dataStore, ^{ sendReply(callback, request, @{}, nil); });
         } else if ([method isEqualToString:@"clearCookies"] || [method isEqualToString:@"deleteCookie"]) {
-            [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+            readBridgeCookies(dataStore, ^(NSArray<NSHTTPCookie *> *cookies) {
                 dispatch_group_t group = dispatch_group_create();
                 for (NSHTTPCookie *cookie in cookies) {
                     NSString *domain = [cookie.domain hasPrefix:@"."] ? [cookie.domain substringFromIndex:1] : cookie.domain;
@@ -2723,7 +2785,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 dispatch_group_notify(group, dispatch_get_main_queue(), ^{
                     sendReply(callback, request, @{}, nil);
                 });
-            }];
+            });
         } else if ([method isEqualToString:@"rsaGenerate"]) {
             NSDictionary *attrs = @{
                 (id)kSecAttrKeyType: (id)kSecAttrKeyTypeRSA,

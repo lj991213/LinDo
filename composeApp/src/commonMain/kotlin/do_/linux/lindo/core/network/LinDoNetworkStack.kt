@@ -750,25 +750,24 @@ internal object AndroidVerificationEnginePolicy {
         isChallenged: (String) -> Boolean
     ): Boolean = values.any { it.isNotBlank() && it !in excluding && !isChallenged(it) }
 
-    // Snapshot and post-navigation checks must include the same partitioned cookies.
-    fun clearanceValues(rawCookieHeader: String?, rawCookieInfos: List<String>): Set<String> {
-        val allValues = LinkedHashSet<String>()
-        rawCookieHeader.orEmpty().split(';').forEach { segment ->
-            val trimmed = segment.trim()
-            val eq = trimmed.indexOf('=')
-            if (eq > 0 && trimmed.substring(0, eq).trim() == "cf_clearance") {
-                trimmed.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(allValues::add)
-            }
+    // The header and CookieInfo overlap. Count duplicate entries even if the values are equal,
+    // and retain values visible only via CookieInfo (e.g. partitioned cookies).
+    internal class ClearanceEntries(rawCookieHeader: String?, rawCookieInfos: List<String>) {
+        private fun value(pair: String): String? {
+            if (pair.substringBefore('=').trim() != "cf_clearance") return null
+            return pair.substringAfter('=', "").trim().takeIf { it.isNotEmpty() }
         }
-        rawCookieInfos.forEach { raw ->
-            val pair = raw.substringBefore(';')
-            val eq = pair.indexOf('=')
-            if (eq > 0 && pair.substring(0, eq).trim() == "cf_clearance") {
-                pair.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(allValues::add)
-            }
+
+        val headerValues = rawCookieHeader.orEmpty().split(';').mapNotNull(::value)
+        val infos = rawCookieInfos.filter { it.substringBefore(';').substringBefore('=').trim() == "cf_clearance" }
+        val values = headerValues.toMutableSet().apply {
+            infos.mapNotNullTo(this) { value(it.substringBefore(';')) }
         }
-        return allValues
+        val count = maxOf(headerValues.size, infos.size, values.size)
     }
+
+    fun clearanceValues(rawCookieHeader: String?, rawCookieInfos: List<String>): Set<String> =
+        ClearanceEntries(rawCookieHeader, rawCookieInfos).values
 
     const val FORUM_DOM_SETTLE_WITHOUT_PAGE_FINISH_MS: Long = 2_500L
 
@@ -791,7 +790,8 @@ internal object AndroidVerificationEnginePolicy {
      *   complete immediately via the settle check.
      * - If NO challenge or fresh clearance rotation was observed yet:
      *   - Wait for `onPageFinished` (or bounded Discourse DOM settle window) before deciding.
-     *   - Once finished, report an unchallenged visit if a healthy `cf_clearance` already exists.
+     *   - Check the API first if a healthy clearance exists or a foreground GET was challenged
+     *     on a different VPN route. A clean HTML page by itself never proves API recovery.
      *   - Otherwise, escalate strictly ONCE to `https://linux.do/challenge` to trigger site verification.
      *   - If `/challenge` was already attempted, stop and show an honest prompt instead of looping or
      *     falsely reporting "安全验证已刷新".
@@ -802,14 +802,15 @@ internal object AndroidVerificationEnginePolicy {
         hasHealthyClearance: Boolean,
         challengeFallbackAttempted: Boolean,
         reloadedAfterChallenge: Boolean = false,
-        freshClearanceRotated: Boolean = false
+        freshClearanceRotated: Boolean = false,
+        recheckReadAfterVpnChange: Boolean = false
     ): ForumDocumentVerificationDecision = when {
         // This only starts the settle check. On reload the original baseline and a
         // fresh stable clearance are both required, even before onPageFinished.
         challengeObserved || reloadedAfterChallenge || freshClearanceRotated ->
             ForumDocumentVerificationDecision.COMPLETE
         !pageFinished -> ForumDocumentVerificationDecision.WAIT_FOR_PAGE_FINISH
-        hasHealthyClearance -> ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE
+        hasHealthyClearance || recheckReadAfterVpnChange -> ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE
         !challengeFallbackAttempted -> ForumDocumentVerificationDecision.ESCALATE_TO_CHALLENGE_ROUTE
         else -> ForumDocumentVerificationDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE
     }
@@ -919,26 +920,11 @@ internal object AndroidVerificationEnginePolicy {
         isChallenged: (String) -> Boolean,
         purgeIfOnlyChallenged: Boolean = false
     ): ClearanceHygieneReport {
-        val headerValues = buildList {
-            rawCookieHeader.orEmpty().split(';').forEach { segment ->
-                val trimmed = segment.trim()
-                val eq = trimmed.indexOf('=')
-                if (eq > 0 && trimmed.substring(0, eq).trim() == "cf_clearance") {
-                    trimmed.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(::add)
-                }
-            }
-        }
-        val cfInfos = rawCookieInfos.filter { raw ->
-            raw.substringBefore(';').substringBefore('=').trim() == "cf_clearance"
-        }
-        val infoValues = cfInfos.mapNotNull { raw ->
-            raw.substringBefore(';').substringAfter('=', "").trim().takeIf { it.isNotEmpty() }
-        }
-        val allValues = LinkedHashSet<String>().apply {
-            addAll(headerValues)
-            addAll(infoValues)
-        }
-        val hasDuplicates = headerValues.size > 1 || cfInfos.size > 1
+        val entries = ClearanceEntries(rawCookieHeader, rawCookieInfos)
+        val headerValues = entries.headerValues
+        val cfInfos = entries.infos
+        val allValues = entries.values
+        val hasDuplicates = entries.count > 1
         val hasChallenged = allValues.any(isChallenged)
         val shouldPurgeStale = hasDuplicates ||
             (purgeIfOnlyChallenged && allValues.isNotEmpty() && allValues.all(isChallenged))

@@ -228,20 +228,14 @@ export const SideRail: React.FC<SideRailProps> = ({
             >
               {iconNode(selected)}
             </div>
-            {tab === "MESSAGES" && chatUnread && (
-              <span
-                role="img"
-                aria-label="有未读聊天"
-                className={`absolute -top-1 ${badgeText ? "-left-1" : "-right-1"} h-2 w-2 rounded-full ${lightweight ? "" : "bg-red-500"}`}
-                style={lightweight ? { backgroundColor: "var(--error-fg)" } : undefined}
-              />
-            )}
             {badgeText ? (
               <span
+                aria-label={tab === "MESSAGES" && chatUnread ? "有未读聊天" : undefined}
+                title={tab === "MESSAGES" && chatUnread ? "未读消息（含聊天）" : undefined}
                 className="absolute -top-[4px] -right-[8px] flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums"
                 style={{
-                  backgroundColor: "var(--brand-gold)",
-                  color: isDark ? "#101217" : "#FFFFFF",
+                  backgroundColor: "#D92D3F",
+                  color: "#FFFFFF",
                 }}
               >
                 {badgeText}

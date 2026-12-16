@@ -129,7 +129,9 @@ internal object SavedAccounts {
             pendingSwitch = stored.pendingSwitch || interruptedAdd
             pendingUsername = stored.pendingUsername ?: returnTo.takeIf { interruptedAdd }
             stored.sessions.forEach {
-                if (it.profile.username.isNotBlank() && it.profile.username != "linuxdo_user") sessions[key(it.profile)] = it
+                if (it.profile.username.isNotBlank() && it.profile.username != "linuxdo_user") {
+                    sessions[key(it.profile)] = it.copy(cookies = accountCookieSnapshot(it.cookies))
+                }
             }
             enabled = true; persist = save; publish()
         }

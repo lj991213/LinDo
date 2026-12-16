@@ -41,6 +41,7 @@ import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.AuthenticatedUserProfile
 import do_.linux.lindo.core.network.CookieSentinel
+import do_.linux.lindo.core.network.accountCookieSnapshot
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.PlatformMediaPicker
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
@@ -599,10 +600,10 @@ private object DesktopStateStore {
         }
         val savedApiKey = props.getProperty("api_key")?.takeIf { it.isNotBlank() }
         val rawSavedCookies = props.getProperty("raw_cookies").orEmpty()
-        val savedCookies = if (profile != null || savedApiKey != null || rawSavedCookies.contains("_t=")) {
-            rawSavedCookies
-        } else {
-            ""
+        val savedCookies = accountCookieSnapshot(rawSavedCookies)
+            .takeIf { profile != null || savedApiKey != null || it.contains("_t=") }.orEmpty()
+        if (savedCookies != rawSavedCookies) {
+            update { putOrRemove("raw_cookies", savedCookies.takeIf { it.isNotBlank() }) }
         }
         UserApiKeyAuthManager.restorePersistedSession(
             profile = profile,
@@ -816,10 +817,9 @@ private object DesktopStateStore {
         }
         UserApiKeyAuthManager.onSyncCookieToPlatform = { rawSetCookie ->
             if (rawSetCookie.contains("_t=") ||
-                rawSetCookie.contains("cf_clearance=") ||
                 rawSetCookie.contains("_forum_session=")
             ) {
-                val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+                val cookies = accountCookieSnapshot(CookieSentinel.buildCookieHeader(targetHost = "linux.do"))
                 update(immediate = true) {
                     putOrRemove("raw_cookies", cookies.takeIf { it.isNotBlank() })
                 }
@@ -829,7 +829,7 @@ private object DesktopStateStore {
             update(immediate = true) {
                 putOrRemove("api_key", apiKey)
                 putOrRemove("custom_user_agent", UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() })
-                val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+                val cookies = accountCookieSnapshot(CookieSentinel.buildCookieHeader(targetHost = "linux.do"))
                 if (currentProfile != null && currentProfile.username != "linuxdo_user") {
                     setProperty("user_id", currentProfile.userId.toString())
                     setProperty("username", currentProfile.username)
@@ -866,8 +866,7 @@ private object DesktopStateStore {
                 remove("read_topic_posts")
                 remove("topic_last_viewed_floors")
                 remove("composer_drafts")
-                val remaining = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
-                putOrRemove("raw_cookies", remaining.takeIf { it.isNotBlank() })
+                remove("raw_cookies")
             }
         }
         do_.linux.lindo.core.network.SavedAccounts.configure(props.getProperty("saved_accounts")) { encoded ->
@@ -2021,10 +2020,12 @@ fun main(args: Array<String> = emptyArray()) {
                     onApplyAppIcon = DesktopAppIconManager::select,
                     imageCacheDir = DesktopStateStore.imageCacheDir,
                     macTitleBarInset = topTitleInset,
-                    onUnreadStateChanged = { unreadCount, username ->
+                    onMessageBadgeChanged = { unreadCount, username ->
                         latestUnreadCount = unreadCount
                         latestUsername = username
                         DesktopTrayController.updateUnreadState(unreadCount, username, window)
+                    },
+                    onUnreadStateChanged = { unreadCount, _ ->
                         DesktopStateStore.update {
                             if (UserApiKeyAuthManager.isAuthorized()) {
                                 setProperty("unread_notifications", unreadCount.coerceAtLeast(0).toString())

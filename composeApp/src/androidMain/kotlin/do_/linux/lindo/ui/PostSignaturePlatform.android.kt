@@ -14,17 +14,37 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import coil3.SingletonImageLoader
 import coil3.gif.repeatCount
 import coil3.request.ImageRequest
 import java.io.ByteArrayInputStream
 
-private const val SIGNATURE_SAFE_HTTPS_BASE_URL = "https://appassets.androidplatform.net/"
+// Served entirely by shouldInterceptRequest. No remote navigation or ambiguous about:blank history URL.
+internal const val SIGNATURE_DOCUMENT_URL = "https://appassets.androidplatform.net/lindo/signature.html"
+
+internal fun isSignatureDocument(url: String?, mainFrame: Boolean): Boolean =
+    mainFrame && url == SIGNATURE_DOCUMENT_URL
+
+internal fun signatureLoadFailed(url: String?, mainFrame: Boolean): Boolean =
+    mainFrame || (url != null && isLikelySvgSignatureUrl(url) && isAllowedSignatureWebViewRequestUrl(url, false))
+
+private val svgRoot = Regex("""^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*+<svg(?:\s|>)""", RegexOption.DOT_MATCHES_ALL)
+
+// The placeholder uses Coil. Let Chromium animate the original SVG bytes when available,
+// without another request or reusing Coil's decoded first frame.
+internal fun cachedSignatureSvg(file: java.io.File): ByteArray? {
+    if (file.length() !in 1L..2_097_152L) return null
+    val bytes = file.readBytes()
+    val header = bytes.decodeToString(endIndex = minOf(1024, bytes.size))
+    return bytes.takeIf { svgRoot.containsMatchIn(header.removePrefix("\uFEFF")) }
+}
 
 private fun applySignatureWebViewColorScheme(webView: WebView, isDark: Boolean) {
     runCatching {
@@ -55,7 +75,6 @@ internal actual fun ImageRequest.Builder.configureSignatureAnimation(
     repeatCount(if (allowAnimated) -1 else 0)
 }
 
-@SuppressLint("ClickableViewAccessibility")
 @Composable
 internal actual fun PlatformAnimatedSvgSignatureBox(
     htmlDocument: String,
@@ -65,8 +84,23 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
     fallbackContent: @Composable () -> Unit,
     modifier: Modifier
 ) {
-    var webViewFailed by remember(htmlDocument) { mutableStateOf(false) }
-    var webViewReady by remember(htmlDocument) { mutableStateOf(false) }
+    key(htmlDocument) {
+        AnimatedSignatureDocument(htmlDocument, isDark, primaryLinkUrl, onOpenLink, fallbackContent, modifier)
+    }
+}
+
+@SuppressLint("ClickableViewAccessibility")
+@Composable
+private fun AnimatedSignatureDocument(
+    htmlDocument: String,
+    isDark: Boolean,
+    primaryLinkUrl: String?,
+    onOpenLink: (String) -> Unit,
+    fallbackContent: @Composable () -> Unit,
+    modifier: Modifier
+) {
+    var webViewFailed by remember { mutableStateOf(false) }
+    var webViewReady by remember { mutableStateOf(false) }
     val latestOnOpenLink by rememberUpdatedState(onOpenLink)
     val latestLink by rememberUpdatedState(primaryLinkUrl)
 
@@ -100,7 +134,7 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
         AndroidView(
             modifier = Modifier
                 .fillMaxWidth()
-                .alpha(if (webViewReady) 1f else 0f),
+                .height(60.dp),
             factory = { context ->
                 try {
                     WebView(context).apply {
@@ -109,7 +143,6 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                             ViewGroup.LayoutParams.WRAP_CONTENT
                         )
                         setBackgroundColor(AndroidColor.TRANSPARENT)
-                        setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             runCatching {
                                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
@@ -134,8 +167,10 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                             loadsImagesAutomatically = true
                         }
                         applySignatureWebViewColorScheme(this, isDark)
+                        val appContext = context.applicationContext
                         fun degradeToFallback(targetView: WebView?) {
                             targetView?.post {
+                                if (webViewRef !== targetView) return@post
                                 runCatching { targetView.stopLoading() }
                                 webViewReady = false
                                 webViewFailed = true
@@ -150,6 +185,7 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                                 request: WebResourceRequest?
                             ): Boolean {
                                 val target = request?.url?.toString()?.trim().orEmpty()
+                                if (isSignatureDocument(target, request?.isForMainFrame == true)) return false
                                 if ((target.startsWith("https://", ignoreCase = true) ||
                                         target.startsWith("http://", ignoreCase = true)) &&
                                     !isDirectSignatureImageAssetHref(target)
@@ -165,33 +201,42 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                             ): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString()
                                 val isMainFrame = request?.isForMainFrame == true
-                                if (!isAllowedSignatureWebViewRequestUrl(reqUrl, isForMainFrame = isMainFrame)) {
-                                    if (isMainFrame) {
-                                        degradeToFallback(view)
-                                        return WebResourceResponse(
-                                            "text/html",
-                                            "UTF-8",
-                                            200,
-                                            "OK",
-                                            emptyMap(),
-                                            ByteArrayInputStream(ByteArray(0))
-                                        )
-                                    }
+                                if (isSignatureDocument(reqUrl, isMainFrame)) {
                                     return WebResourceResponse(
-                                        "text/plain",
-                                        "UTF-8",
-                                        403,
-                                        "Blocked",
-                                        emptyMap(),
-                                        ByteArrayInputStream(ByteArray(0))
+                                        "text/html", "UTF-8", 200, "OK",
+                                        mapOf(
+                                            "Cache-Control" to "no-store",
+                                            "Content-Security-Policy" to
+                                                "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'"
+                                        ),
+                                        ByteArrayInputStream(htmlDocument.encodeToByteArray())
                                     )
+                                }
+                                if (isMainFrame || !isAllowedSignatureWebViewRequestUrl(reqUrl, false)) {
+                                    if (isMainFrame) degradeToFallback(view)
+                                    return WebResourceResponse(
+                                        "text/plain", "UTF-8", 403, "Blocked",
+                                        emptyMap(), ByteArrayInputStream(ByteArray(0))
+                                    )
+                                }
+                                if (reqUrl != null && isLikelySvgSignatureUrl(reqUrl)) {
+                                    // This callback runs off the UI thread. Keep the existing HTTPS
+                                    // path for a cold cache, failed disk read or non-SVG response.
+                                    val svg = runCatching {
+                                        SingletonImageLoader.get(appContext).diskCache
+                                            ?.openSnapshot(reqUrl.substringBefore('#'))
+                                            ?.use { cachedSignatureSvg(it.data.toFile()) }
+                                    }.getOrNull()
+                                    if (svg != null) {
+                                        return WebResourceResponse("image/svg+xml", null, ByteArrayInputStream(svg))
+                                    }
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                if (!webViewFailed && !url.equals("about:blank", ignoreCase = true)) {
+                                if (!webViewFailed && url == SIGNATURE_DOCUMENT_URL) {
                                     webViewReady = true
                                 }
                             }
@@ -202,7 +247,11 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                                 error: WebResourceError?
                             ) {
                                 super.onReceivedError(view, request, error)
-                                degradeToFallback(view)
+                                // Android reports failures of unrelated subresources (e.g. favicon)
+                                // here as well. They must not permanently freeze a valid animation.
+                                if (signatureLoadFailed(request?.url?.toString(), request?.isForMainFrame == true)) {
+                                    degradeToFallback(view)
+                                }
                             }
 
                             override fun onReceivedHttpError(
@@ -211,7 +260,9 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                                 errorResponse: WebResourceResponse?
                             ) {
                                 super.onReceivedHttpError(view, request, errorResponse)
-                                if ((errorResponse?.statusCode ?: 0) >= 400) {
+                                if ((errorResponse?.statusCode ?: 0) >= 400 &&
+                                    signatureLoadFailed(request?.url?.toString(), request?.isForMainFrame == true)
+                                ) {
                                     degradeToFallback(view)
                                 }
                             }
@@ -242,15 +293,8 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                                 event.action == MotionEvent.ACTION_MOVE
                             }
                         }
-                        tag = htmlDocument
-                        loadDataWithBaseURL(
-                            SIGNATURE_SAFE_HTTPS_BASE_URL,
-                            htmlDocument,
-                            "text/html",
-                            "UTF-8",
-                            "about:blank"
-                        )
                         webViewRef = this
+                        loadUrl(SIGNATURE_DOCUMENT_URL)
                     }
                 } catch (_: Throwable) {
                     webViewFailed = true
@@ -260,17 +304,6 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
             update = { view ->
                 val wv = view as? WebView ?: return@AndroidView
                 applySignatureWebViewColorScheme(wv, isDark)
-                if (wv.tag != htmlDocument) {
-                    wv.tag = htmlDocument
-                    webViewReady = false
-                    wv.loadDataWithBaseURL(
-                        SIGNATURE_SAFE_HTTPS_BASE_URL,
-                        htmlDocument,
-                        "text/html",
-                        "UTF-8",
-                        "about:blank"
-                    )
-                }
             }
         )
     }

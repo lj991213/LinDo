@@ -91,6 +91,7 @@ import {
   savePreferencesToRust,
   setApiDarkTheme,
   setUnreadBadgeInRust,
+  setChatBadgeInRust,
   siteVerify,
   SiteError,
   serverRetryDeadline,
@@ -270,7 +271,7 @@ export function mergePostPreservingBadges(
   };
 }
 
-export const DESKTOP_UNREAD_POLL_INTERVAL_MS = 90_000;
+export const DESKTOP_UNREAD_POLL_INTERVAL_MS = 60_000;
 export const DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS = 30_000;
 export const DESKTOP_UNREAD_FOCUS_DELAY_MS = 1_500;
 export const DESKTOP_UNREAD_BACKOFF_BASE_MS = 60_000;
@@ -693,13 +694,20 @@ export const App: React.FC = () => {
     setPanel(route ? { owner: communityOwner, route } : null);
   }, [communityOwner]);
   useEffect(() => { setPanel(null); }, [communityOwner, switchingBusy]);
-  const { unread: chatUnread, channels, updates: chatUpdates, chatList, upsertChannel } = useDirectChatUnread(
+  const pauseMessageSync = pauseTimings || switchingBusy || authCompleting || showAuthModal || showQrLoginModal;
+  const { unread: chatUnread, unreadCount: chatUnreadCount, channels, updates: chatUpdates, chatList, upsertChannel } = useDirectChatUnread(
     isAuthorized && homeReady ? currentUser?.userId : undefined,
     currentUser?.username,
-    pauseTimings || switchingBusy,
+    pauseMessageSync,
     notifRefreshNonce,
-    viewingChat
+    viewingChat,
+    currentTab === "MESSAGES"
   );
+  const messageBadgeCount = isAuthorized ? Math.max(0, unreadCount) + chatUnreadCount : 0;
+  useEffect(() => {
+    if (!communityOwner || switchingBusy) return;
+    void setChatBadgeInRust(communityOwner, chatUnreadCount).catch(() => {});
+  }, [communityOwner, chatUnreadCount, switchingBusy]);
   const [cfAttentionDismissed, setCfAttentionDismissed] = useState(false);
   const [challengeLoopHint, setChallengeLoopHint] = useState<ChallengeLoopHintEvent | null>(null);
   const [lastVerifiedAtMs, setLastVerifiedAtMs] = useState<number | null>(null);
@@ -2870,7 +2878,7 @@ export const App: React.FC = () => {
     lastUnreadSyncAtRef.current = Date.now();
     if (performance.now() < browserLoginUntil.current) return;
     let cancelled = false;
-    refreshCurrentUserSession()
+    refreshCurrentUserSession(() => !cancelled)
       .then(({ profile, unread }) => {
         if (cancelled) return;
         lastUnreadSyncAtRef.current = Date.now();
@@ -3072,14 +3080,17 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const messageSyncOwner = useRef("");
+  messageSyncOwner.current = !pauseMessageSync && homeReady ? communityOwner : "";
   const syncUnreadNotificationsSilently = useCallback(
     async (opts?: { minIntervalMs?: number; force?: boolean }) => {
-      if (!inMainApp || !feedPollCtxRef.current.isAuthorized) return;
+      const owner = messageSyncOwner.current;
+      if (!owner || !inMainApp || !feedPollCtxRef.current.isAuthorized) return;
       if (typeof document !== "undefined" && document.hidden) return;
       if (unreadSyncInFlightRef.current) return;
       const minIntervalMs = opts?.minIntervalMs ?? DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS;
       const now = Date.now();
-      if (!opts?.force && unreadSyncRetryAtRef.current > now) {
+      if (unreadSyncRetryAtRef.current > now) {
         return;
       }
       if (!opts?.force && lastUnreadSyncAtRef.current > 0 && now - lastUnreadSyncAtRef.current < minIntervalMs) {
@@ -3087,7 +3098,8 @@ export const App: React.FC = () => {
       }
       unreadSyncInFlightRef.current = true;
       try {
-        const me = await refreshCurrentUserSession();
+        const me = await refreshCurrentUserSession(() => owner === messageSyncOwner.current);
+        if (owner !== messageSyncOwner.current) return;
         lastUnreadSyncAtRef.current = Date.now();
         unreadSyncConsecutiveFailuresRef.current = 0;
         unreadSyncRetryAtRef.current = 0;
@@ -3097,6 +3109,7 @@ export const App: React.FC = () => {
           signalUnreadNotificationsRefresh(prevUnread, me.unread);
         }
       } catch (err) {
+        if (owner !== messageSyncOwner.current) return;
         const failedAt = Date.now();
         lastUnreadSyncAtRef.current = failedAt;
         const failures = Math.min(unreadSyncConsecutiveFailuresRef.current + 1, 4);
@@ -3114,19 +3127,30 @@ export const App: React.FC = () => {
     [inMainApp, signalUnreadNotificationsRefresh]
   );
 
-  // Disciplined lightweight foreground unread-notification sync across ALL tabs (90s steady cadence, paused when hidden)
+  // Disciplined lightweight foreground unread-notification sync across ALL tabs (60s steady cadence, paused when hidden)
   // plus a 1.5s-deferred window focus/visibility check (30s dedupe) to avoid foreground burst collisions and 429s.
   useEffect(() => {
     if (!inMainApp || !isAuthorized || !homeReady) return;
     unreadSyncConsecutiveFailuresRef.current = 0;
     unreadSyncRetryAtRef.current = 0;
     let focusDelayTimer: ReturnType<typeof setTimeout> | null = null;
-    const timer = setInterval(() => {
-      void syncUnreadNotificationsSilently({ minIntervalMs: DESKTOP_UNREAD_POLL_INTERVAL_MS - 5_000 });
-    }, DESKTOP_UNREAD_POLL_INTERVAL_MS);
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      if (disposed || document.hidden) return;
+      clearTimeout(timer);
+      const due = Math.max(lastUnreadSyncAtRef.current + DESKTOP_UNREAD_POLL_INTERVAL_MS, unreadSyncRetryAtRef.current);
+      timer = setTimeout(async () => {
+        await syncUnreadNotificationsSilently({ minIntervalMs: DESKTOP_UNREAD_POLL_INTERVAL_MS });
+        schedule();
+      }, Math.max(5_000, due - Date.now()));
+    };
+    schedule();
     const onForeground = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      clearTimeout(timer);
       if (focusDelayTimer) clearTimeout(focusDelayTimer);
+      if (document.hidden) return;
+      schedule();
       focusDelayTimer = setTimeout(() => {
         focusDelayTimer = null;
         void syncUnreadNotificationsSilently({ minIntervalMs: DESKTOP_UNREAD_FOCUS_MIN_INTERVAL_MS });
@@ -3135,7 +3159,8 @@ export const App: React.FC = () => {
     window.addEventListener("focus", onForeground);
     document.addEventListener("visibilitychange", onForeground);
     return () => {
-      clearInterval(timer);
+      disposed = true;
+      clearTimeout(timer);
       if (focusDelayTimer) clearTimeout(focusDelayTimer);
       window.removeEventListener("focus", onForeground);
       document.removeEventListener("visibilitychange", onForeground);
@@ -4709,7 +4734,7 @@ export const App: React.FC = () => {
             currentTab={currentTab}
             isDark={isDark}
             chatUnread={chatUnread}
-            unreadCount={unreadCount}
+            unreadCount={messageBadgeCount}
             hasUpdate={Boolean(updateInfo?.hasUpdate)}
             isMacos={platform === "macos"}
             cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
@@ -5126,7 +5151,7 @@ export const App: React.FC = () => {
                       selectedTopicId={activeSummary?.id ?? null}
                       isAuthorized={isAuthorized}
                       currentUser={currentUser}
-                      unreadNotificationCount={unreadCount}
+                      unreadNotificationCount={messageBadgeCount}
                       pendingNewCount={pendingNewCount}
                       isLoading={feedLoading}
                       isLoadingMore={loadingMoreTopics}
@@ -5556,7 +5581,7 @@ export const App: React.FC = () => {
                 selectedTopicId={activeSummary?.id ?? null}
                 isAuthorized={isAuthorized}
                 currentUser={currentUser}
-                unreadNotificationCount={unreadCount}
+                unreadNotificationCount={messageBadgeCount}
                 pendingNewCount={pendingNewCount}
                 isLoading={feedLoading}
                 isLoadingMore={loadingMoreTopics}

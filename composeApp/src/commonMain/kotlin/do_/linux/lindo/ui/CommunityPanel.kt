@@ -90,14 +90,22 @@ internal class CommunityPanelState(val owner: String) {
     private var lastSnapshot: DirectChatSnapshot? = null
     private var lastSnapshotAtMs: Long = 0L
     fun cachedFreshSnapshot(
-        maxAgeMs: Long = 120_000L,
+        maxAgeMs: Long = CHAT_RESUME_AGE_MS,
         nowMs: Long = System.currentTimeMillis()
     ): DirectChatSnapshot? {
         val snap = lastSnapshot ?: return null
-        if (listFailed || page == CommunityPage.CHAT) return null
+        if (listFailed) return null
         val age = nowMs - lastSnapshotAtMs
         return if (age in 0 until maxAgeMs) snap else null
     }
+    val snapshotAgeMs: Long get() = System.currentTimeMillis() - lastSnapshotAtMs
+
+    fun refreshStaleChannels() {
+        if (!lookingUp && !listFailed && lastSnapshot != null && snapshotAgeMs >= CHAT_RESUME_AGE_MS) {
+            wakeUnreadPoll?.invoke()
+        }
+    }
+
     suspend fun readChannels(userId: Int, interactive: Boolean = false): DirectChatSnapshot? {
         if (lookingUp) return null
         if (!interactive && LinuxDoRepository.isDirectChatSnapshotLocallyDeferred()) {
@@ -150,7 +158,10 @@ internal class CommunityPanelState(val owner: String) {
         val covered = row.lastId?.let { it <= through } ?: (confirmedRows[row.id] == row)
         return if (covered) row.threadUnread else row.unread
     }
-    val hasUnreadDirect: Boolean get() = channels.orEmpty().any { it.direct && remaining(it) > 0 }
+    val directUnreadCount: Int get() = channels.orEmpty().sumOf {
+        if (it.direct) remaining(it).toLong() else 0L
+    }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    val hasUnreadDirect: Boolean get() = directUnreadCount > 0
     val arrivals = kotlinx.coroutines.flow.MutableSharedFlow<ChatArrival>(extraBufferCapacity = 32)
     var paused by mutableStateOf(false)
     var busDelivered by mutableStateOf(false)

@@ -178,10 +178,12 @@ internal class ModalWebViewHostContainer(context: Context) : FrameLayout(context
             return
         }
         val density = resources.displayMetrics.density
-        val height = maxOf(measuredHeight, kotlin.math.ceil(720f * density).toInt())
+        // 360 x 713 dp phones gained only 7 dp from the old 720 dp minimum.
+        // Leave headroom for a tall panel, its prompt and the bottom controls.
+        val height = maxOf(measuredHeight, kotlin.math.ceil(864f * density).toInt())
         // Limit landscape width to avoid a desktop breakpoint and an oversized backing store.
         val width = (measuredWidth.toFloat() * height / measuredHeight)
-            .coerceIn(392f * density, 560f * density).toInt()
+            .coerceIn(432f * density, 560f * density).toInt()
         val scale = minOf(1f, measuredWidth.toFloat() / width, measuredHeight.toFloat() / height)
         page.measure(
             MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),

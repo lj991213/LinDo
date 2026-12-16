@@ -770,8 +770,9 @@ fn linux_to_soup_cookie(ck: &LinuxForumCookie) -> soup::Cookie {
 
 async fn read_cookies_for_uri_async(
     wv: &WebviewWindow,
-    uri: &'static str,
+    uri: &str,
 ) -> Result<Vec<LinuxForumCookie>, String> {
+    let uri = uri.to_owned();
     let (tx, rx) = oneshot::channel::<Result<Vec<LinuxForumCookie>, String>>();
     wv.with_webview(move |platform_wv| {
         use webkit2gtk::{CookieManagerExt, WebViewExt, WebsiteDataManagerExt};
@@ -783,7 +784,7 @@ async fn read_cookies_for_uri_async(
             let _ = tx.send(Err("获取 WebKitGTK CookieManager 失败".to_string()));
             return;
         };
-        cm.cookies(uri, None::<&gio::Cancellable>, move |res| {
+        cm.cookies(&uri, None::<&gio::Cancellable>, move |res| {
             let mapped = res
                 .map(|list| list.into_iter().map(soup_to_linux_cookie).collect::<Vec<_>>())
                 .map_err(|e| format!("读取 WebKitGTK Cookie 失败: {e}"));
@@ -804,6 +805,33 @@ async fn read_forum_cookies_async(wv: &WebviewWindow) -> Result<Vec<LinuxForumCo
         .into_iter()
         .filter(|c| is_forum_host(Some(c.clean_domain())))
         .collect())
+}
+
+// WebKitGTK's URI query misses non-root paths (e.g. /challenge). Use Wry's full
+// profile enumeration only to discover paths. The native libsoup re-read preserves
+// leading dots, which are essential for deleting the exact host and domain variants.
+async fn read_forum_clearances(wv: &WebviewWindow) -> Result<Vec<LinuxForumCookie>, String> {
+    let window = wv.clone();
+    let paths = tokio::task::spawn_blocking(move || {
+        let cookies = window.cookies().map_err(|e| e.to_string())?;
+        Ok::<_, String>(crate::platform_bridge::forum_clearance_paths(&cookies))
+    }).await.map_err(|e| e.to_string())??;
+    let mut result = Vec::new();
+    for path in paths {
+        if !path.starts_with('/') {
+            return Err("WebKitGTK 验证 Cookie 路径无效".into());
+        }
+        let uri = format!("https://linux.do{path}");
+        let list = read_cookies_for_uri_async(wv, &uri).await?;
+        let before = result.len();
+        result.extend(list.into_iter().filter(|c| {
+            c.path == path && crate::platform_bridge::is_forum_clearance(&c.name, &c.domain)
+        }));
+        if result.len() == before {
+            return Err("WebKitGTK 验证 Cookie 枚举结果不一致".into());
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) async fn clear_connect_cookies_native(wv: &WebviewWindow) -> Result<(), String> {
@@ -1371,7 +1399,11 @@ pub async fn native_call(
         }
         "cookies" => {
             let wv = ensure_bridge_window(&app)?;
-            let list = read_forum_cookies_async(&wv).await?;
+            let list = if params["checkClearance"] == true {
+                read_forum_clearances(&wv).await?
+            } else {
+                read_forum_cookies_async(&wv).await?
+            };
             let mut out = Vec::new();
             for c in list {
                 if is_forum_host(Some(c.clean_domain())) {
@@ -1542,6 +1574,12 @@ pub async fn native_call(
             }
             delete_res?;
             Ok(json!({ "swept": true }))
+        }
+        "clearForumClearance" => {
+            let wv = ensure_bridge_window(&app)?;
+            let cookies = read_forum_clearances(&wv).await?;
+            delete_forum_cookies_best_effort(&wv, method, cookies).await?;
+            Ok(json!({}))
         }
         "clearCookies" | "deleteCookie" => {
             let wv = ensure_bridge_window(&app)?;

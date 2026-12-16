@@ -6,6 +6,25 @@ use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 const TTL: u64 = 86400;
 const LIMIT: usize = 16;
 
+/// Both the route cache and the startup cookie migration must see the same packaged build.
+/// The macOS preview pipeline overrides CFBundleVersion even when the short version is unchanged.
+pub(super) fn build_id() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn lindo_network_build_id() -> *const std::ffi::c_char;
+        }
+        // The bridge returns a process-lifetime C string or null for an unbundled executable.
+        let id = unsafe { lindo_network_build_id() };
+        if !id.is_null() {
+            return unsafe { std::ffi::CStr::from_ptr(id) }.to_string_lossy().into_owned();
+        }
+    }
+    crate::bridge::global_app_handle()
+        .and_then(|app| app.config().version.clone())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
+}
+
 pub(super) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -22,18 +41,24 @@ struct Entry {
 pub(super) struct History {
     #[serde(skip)]
     file: PathBuf,
+    // Required on disk. An unversioned file belongs to the previous routing policy.
+    app_version: String,
     salt: [u8; 32],
     entries: Vec<Entry>,
 }
 
 impl History {
     pub fn load(file: PathBuf, at: u64) -> Self {
+        Self::load_for_build(file, at, build_id())
+    }
+    fn load_for_build(file: PathBuf, at: u64, version: String) -> Self {
         let loaded = fs::metadata(&file).ok().filter(|m| m.len() < 16384)
             .and_then(|_| fs::read(&file).ok())
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(|h| h.entries.len() <= LIMIT && h.salt != [0; 32]);
+            .filter(|h| h.app_version == version && h.entries.len() <= LIMIT && h.salt != [0; 32]);
         let mut h = loaded.unwrap_or_else(|| Self {
-            file: PathBuf::new(), salt: rand::random(), entries: Vec::new(),
+            file: PathBuf::new(), app_version: version,
+            salt: rand::random(), entries: Vec::new(),
         });
         h.file = file;
         h.prune(at);
@@ -124,6 +149,45 @@ pub(super) fn gateway_identity(iface: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_preview_builds_with_the_same_short_version_do_not_share_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cache");
+        let first = "1.1.65|1165.20261216.1200";
+        let next = "1.1.65|1165.20261216.1230";
+        let mut history = History::load_for_build(file.clone(), 100, first.into());
+        let key = history.key("network");
+        history.record(&key, true, 100);
+        assert!(History::load_for_build(file.clone(), 101, first.into()).hint(&key, 101));
+        assert!(!History::load_for_build(file, 101, next.into()).hint(&key, 101));
+    }
+
+    #[test]
+    fn upgrade_ignores_old_and_unversioned_hints_before_first_dns_result() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cache");
+        let mut history = History::load(file.clone(), 100);
+        let key = history.key("network");
+        history.record(&key, true, 100);
+        history.success(&key, true, 101);
+        let mut old = serde_json::to_value(&history).unwrap();
+        old.as_object_mut().unwrap().remove("app_version");
+        let mut previous = old.clone();
+        previous["app_version"] = "previous".into();
+        for old in [old, previous] {
+            fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+            let mut upgraded = History::load(file.clone(), 102);
+            assert!(upgraded.entries.is_empty());
+            assert!(!upgraded.hint(&key, 102));
+            upgraded.record(&upgraded.key("network"), true, 103);
+            let restarted = History::load(file.clone(), 104);
+            assert!(restarted.hint(&restarted.key("network"), 104));
+            assert_eq!(restarted.entries[0].ech_success, None);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn different_process_reads_only_same_network_before_expiration() {

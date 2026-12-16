@@ -1,6 +1,9 @@
 package do_.linux.lindo
 
 import do_.linux.lindo.core.network.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
@@ -12,6 +15,7 @@ class SessionRetentionRegressionTest {
 
     @BeforeTest fun reset() {
         SavedAccounts.resetForTest()
+        CfClearanceAuthority.reset()
         NetworkPolicyEngine.resetForTesting()
         UserApiKeyAuthManager.onPersistSession = null
         UserApiKeyAuthManager.onLogoutPlatformClear = null
@@ -96,6 +100,78 @@ class SessionRetentionRegressionTest {
             "_t=rotated; _forum_session=new", "_t=stale; _forum_session=old"))
         assertEquals("", sessionCookiesForRestore("", "cf_clearance=expired"))
     }
+    @Test fun startupDiscardsOnlyOldClearanceBeforeRestoreAndSharesCleanupAcrossActivities() = runTest {
+        val current = "2|webview"
+        val raw = "_t=rotated==; cf_clearance=old; _forum_session=live; __cf_bm=bm; _rt=once; cf_clearance=shadow"
+        val gate = StartupClearance()
+        val pending = CompletableDeferred<Unit>()
+        val first = gate.prepare(raw, "1|previous", current) { pending }
+        val restored = sessionCookiesForRestore(first, "_t=disk; _forum_session=stale; cf_clearance=disk")
+        assertEquals("_t=rotated==; _forum_session=live; __cf_bm=bm; _rt=once", restored)
+        assertEquals("_t=rotated==; _forum_session=live", accountCookieSnapshot(restored))
+        assertTrue(CfClearanceAuthority.isChallenged("shadow"))
+        assertTrue(CfClearanceAuthority.isChallenged("old"))
+        assertEquals(first, gate.prepare(raw, "1|previous", current) { error("activity recreation") })
+        val bridge = async(start = CoroutineStart.UNDISPATCHED) { gate.await() }
+        assertFalse(bridge.isCompleted)
+        pending.complete(Unit)
+        bridge.await()
+        val fresh = "_t=rotated; cf_clearance=fresh"
+        assertEquals(fresh, gate.prepare(fresh, "1|previous", current) { error("no second sweep") })
+        assertEquals(fresh, StartupClearance().prepare(fresh, current, current) { error("ordinary restart") })
+    }
+
+    @Test fun partitionedClearanceIsRejectedBeforeRestoreAndCountedUntilLastCopyExpires() {
+        val partition = "cf_clearance=chips; Secure; Partitioned; Path=/"
+        val infos = listOf(partition, partition, "_t=keep; HttpOnly")
+        val gate = StartupClearance()
+        val raw = "_t=keep"
+        assertEquals(raw, gate.prepare(raw, "1|old-ua", "2|ua", { infos }) {
+            assertTrue(CfClearanceAuthority.isChallenged("chips"))
+            CompletableDeferred(Unit)
+        })
+        fun count(header: String, entries: List<String>) =
+            AndroidVerificationEnginePolicy.ClearanceEntries(header, entries).count
+        assertEquals(listOf(2, 1, 0), (0..2).map { count(raw, infos.drop(it)) })
+        assertEquals(2, count("cf_clearance=chips; cf_clearance=chips", infos))
+        assertEquals(2, count("cf_clearance=other", infos.drop(1)))
+        assertEquals(1, count("cf_clearance=chips", infos.drop(1)))
+        assertEquals(raw, StartupClearance().prepare(raw, "2|ua", "2|ua", { error("extra IPC") }) {
+            error("ordinary restart")
+        })
+    }
+
+    @Test fun buildChangeAndFirstMigrationKeepLiveBrowserSessionWithoutStartingCleanup() {
+        val raw = "_t=rotated; _forum_session=live; _rt=browser; cf_clearance=healthy; __cf_bm=bm"
+        CfClearanceAuthority.confirmHealthy("healthy")
+        for (previous in listOf(null, "", "unknown", "legacy|webview", "198|webview", "200|webview")) {
+            val restored = StartupClearance().prepare(raw, previous, "200|webview", { error("unnecessary IPC") }) {
+                error("do not purge a browser ticket solely because the build changed")
+            }
+            assertEquals(raw, sessionCookiesForRestore(restored, "_t=older; _forum_session=old"))
+            assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+            assertFalse(CfClearanceAuthority.isChallenged("healthy"))
+            assertEquals("_t=rotated; _forum_session=live", accountCookieSnapshot(restored))
+        }
+    }
+
+    @Test fun knownWebViewChangeRejectsASingleTicketButKeepsSavedCredentials() {
+        for (old in listOf("legacy|older-webview", "1|older-webview", "2|older-webview")) {
+            val raw = "cf_clearance=stale"
+            val filtered = StartupClearance().prepare(raw, old, "2|webview") { CompletableDeferred(Unit) }
+            assertEquals("_t=saved; _forum_session=session", sessionCookiesForRestore(
+                filtered, "_t=saved; _forum_session=session; cf_clearance=old; _rt=consumed"
+            ))
+            val report = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+                raw, listOf("cf_clearance=stale; Path=/; Domain=.linux.do; Secure; Partitioned"),
+                CfClearanceAuthority::isChallenged, purgeIfOnlyChallenged = true
+            )
+            assertTrue(report.shouldPurgeStale)
+            assertTrue(report.expirySpecs.any { "Partitioned" in it.second })
+            assertTrue(report.expirySpecs.all { it.second.startsWith("cf_clearance=;") })
+        }
+    }
+
     @Test fun twoEndpointFailuresDoNotDestroySavedAccountWithoutIndependentGuestEvidence() = runTest {
         login()
         var probes = 0

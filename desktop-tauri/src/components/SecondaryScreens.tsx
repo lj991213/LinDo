@@ -3206,7 +3206,7 @@ export const MessagesView: React.FC<{
                   <span className="lindo-tab-label" data-label={t.label}>
                     <span>{t.label}</span>
                   </span>
-                  {t.key === "CHAT" && chatUnread && <span role="img" aria-label="有未读聊天" className="absolute -right-2 top-0 h-1.5 w-1.5 rounded-full bg-red-500" />}
+                  {t.key === "CHAT" && chatUnread && <span role="img" aria-label="有未读聊天" className="absolute -right-2.5 top-0 h-2 w-2 rounded-full bg-red-500" />}
                   {active && (
                     <span
                       className="absolute inset-x-0.5 bottom-0 h-[2.5px] rounded-full"
