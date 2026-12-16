@@ -115,7 +115,7 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, onRemoveAll
     ref={shell}
     aria-label="打开的帖子"
     onMouseDown={topEdge ? handleTitlebarMouseDown : undefined}
-    className={`lindo-topic-tabs${topEdge ? " lindo-win-top-edge" : ""}`}
+    className={`lindo-topic-tabs${topEdge ? " lindo-win-top-edge lindo-open-topics-topbar-inset" : ""}`}
   >
     <div ref={viewport} className="lindo-tab-viewport no-scrollbar">
       <div ref={track} className="lindo-tab-track">

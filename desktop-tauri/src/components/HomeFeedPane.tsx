@@ -95,6 +95,10 @@ interface HomeFeedPaneProps {
   onToggleCustomTopMode?: (active: boolean) => void;
   onApplyCustomTopRange?: (range: CustomTopDateRange) => void;
   onRequestCustomTopGuestLogin?: () => void;
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  topHeaderCollapsed?: boolean;
+  onToggleTopHeader?: () => void;
 }
 
 const POPULAR_BROWSE_TAGS: readonly string[] = [
@@ -457,6 +461,10 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   onToggleCustomTopMode,
   onApplyCustomTopRange,
   onRequestCustomTopGuestLogin,
+  sidebarCollapsed = false,
+  onToggleSidebar,
+  topHeaderCollapsed = false,
+  onToggleTopHeader,
 }) => {
   const [localCustomTopMode, setLocalCustomTopMode] = useState(false);
   const effectiveCustomTopMode = customTopMode ?? localCustomTopMode;
@@ -851,6 +859,62 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
     ? { maxWidth: `${centeredFeedMaxWidthPx}px` }
     : undefined;
 
+  const headerActionButtons = (
+    <>
+      {!isAuthorized && (
+        <button
+          type="button"
+          onClick={onOpenAuth}
+          className="lindo-interactive mr-1 rounded-full px-2.5 py-0.5 text-[12.5px] font-semibold"
+          style={{ color: "var(--active-chip-text)" }}
+        >
+          登录
+        </button>
+      )}
+
+      <button
+        type="button"
+        onClick={() => {
+          scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+          onRefresh();
+        }}
+        title={`刷新列表 (${modKey}R)`}
+        className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
+        style={{ color: "var(--ink-secondary)" }}
+      >
+        <SmoothRefreshIcon spinning={isLoading} failed={Boolean(errorMessage)} size={19} />
+      </button>
+
+      <button
+        type="button"
+        onClick={onToggleCompact}
+        title={isCompact ? "切换宽松列表视图" : "切换紧凑列表视图"}
+        className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
+        style={{ color: "var(--ink-secondary)" }}
+      >
+        {isCompact ? (
+          <LinDoIcons.LayoutCards size={18} />
+        ) : (
+          <LinDoIcons.LayoutCompact size={18} />
+        )}
+      </button>
+
+      {onToggleReaderCollapse && (
+        <button
+          type="button"
+          onClick={onToggleReaderCollapse}
+          title={readerCollapsed ? `展开右侧阅读栏 (${modKey}←)` : `收起右侧阅读栏，居中浏览 (${modKey}→)`}
+          aria-label={readerCollapsed ? "展开右侧阅读栏" : "收起右侧阅读栏"}
+          aria-pressed={readerCollapsed}
+          className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
+          style={{ color: "var(--ink-secondary)" }}
+        >
+          <PanelRightToggleIcon collapsed={readerCollapsed} size={16} />
+        </button>
+      )}
+    </>
+  );
+
   const topBar = (
     <div ref={header.ref} className="pointer-events-none sticky top-0 z-20 flex shrink-0 flex-col">
       <div
@@ -858,8 +922,10 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
         className="lindo-feed-header lindo-hairline-b pointer-events-auto select-none"
       >
         <div className="lindo-feed-centered-track px-4 pt-3 pb-2" style={centeredTrackStyle}>
+        {!topHeaderCollapsed && (
         <div
-          className={`flex items-center justify-between gap-2${
+          data-testid="home-top-header-row"
+          className={`lindo-feed-topbar-row flex items-center justify-between gap-2${
             winCaptionInset ? " lindo-win-top-edge" : ""
           }`}
         >
@@ -880,63 +946,38 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
           </div>
 
           <div className="lindo-no-drag flex shrink-0 items-center gap-0.5">
-            {!isAuthorized && (
-              <button
-                type="button"
-                onClick={onOpenAuth}
-                className="lindo-interactive mr-1 rounded-full px-2.5 py-0.5 text-[12.5px] font-semibold"
-                style={{ color: "var(--active-chip-text)" }}
-              >
-                登录
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                onRefresh();
-              }}
-              title={`刷新列表 (${modKey}R)`}
-              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <SmoothRefreshIcon spinning={isLoading} failed={Boolean(errorMessage)} size={19} />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleCompact}
-              title={isCompact ? "切换宽松列表视图" : "切换紧凑列表视图"}
-              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              {isCompact ? (
-                <LinDoIcons.LayoutCards size={18} />
-              ) : (
-                <LinDoIcons.LayoutCompact size={18} />
-              )}
-            </button>
-
-            {onToggleReaderCollapse && (
-              <button
-                type="button"
-                onClick={onToggleReaderCollapse}
-                title={readerCollapsed ? `展开右侧阅读栏 (${modKey}←)` : `收起右侧阅读栏，居中浏览 (${modKey}→)`}
-                aria-label={readerCollapsed ? "展开右侧阅读栏" : "收起右侧阅读栏"}
-                aria-pressed={readerCollapsed}
-                className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <PanelRightToggleIcon collapsed={readerCollapsed} size={16} />
-              </button>
-            )}
+            {headerActionButtons}
           </div>
         </div>
+        )}
 
         {/* 2. 排序标签栏（完整展示「动态 · 热门 · 新帖 · 未读 · 关注」，绝不截断）与分类切换 */}
-        <div className="lindo-no-drag mt-2.5 flex items-center justify-between gap-2">
-          <div className="no-scrollbar flex flex-1 items-center gap-4 overflow-x-auto">
+        <div
+          data-testid="home-sort-row"
+          className={`${
+            topHeaderCollapsed
+              ? `lindo-feed-topbar-row${winCaptionInset ? " lindo-win-top-edge" : ""}`
+              : "lindo-no-drag mt-2.5"
+          } flex items-center justify-between gap-2`}
+        >
+          <div className={`${topHeaderCollapsed ? "" : "lindo-no-drag "}no-scrollbar flex flex-1 items-center gap-4 overflow-x-auto`}>
+            {onToggleSidebar && (
+              <button
+                type="button"
+                data-testid="sidebar-toggle-btn"
+                onClick={onToggleSidebar}
+                title={sidebarCollapsed ? "显示左侧导航栏" : "隐藏左侧导航栏"}
+                aria-label={sidebarCollapsed ? "显示左侧导航栏" : "隐藏左侧导航栏"}
+                aria-expanded={!sidebarCollapsed}
+                aria-controls="lindo-side-rail"
+                className="lindo-no-drag lindo-interactive -ml-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] cursor-pointer select-none"
+                style={{
+                  color: sidebarCollapsed ? "var(--ink-secondary)" : "var(--ink-primary)",
+                }}
+              >
+                <LinDoIcons.Sidebar size={17} />
+              </button>
+            )}
             {visibleSorts.map((tab) => {
               const selected = currentSort === tab.key;
               return (
@@ -969,7 +1010,27 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             })}
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
+          <div
+            data-testid="home-sort-row-actions"
+            className="lindo-no-drag flex shrink-0 items-center gap-0.5"
+          >
+            {topHeaderCollapsed && headerActionButtons}
+            {onToggleTopHeader && (
+              <button
+                type="button"
+                data-testid="home-top-header-toggle-btn"
+                onClick={onToggleTopHeader}
+                title={topHeaderCollapsed ? "显示顶部导航栏" : "隐藏顶部导航栏"}
+                aria-label={topHeaderCollapsed ? "显示顶部导航栏" : "隐藏顶部导航栏"}
+                aria-expanded={!topHeaderCollapsed}
+                className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full cursor-pointer select-none"
+                style={{
+                  color: topHeaderCollapsed ? "var(--brand-gold)" : "var(--ink-secondary)",
+                }}
+              >
+                <LinDoIcons.PanelTop size={17} />
+              </button>
+            )}
             <button
               type="button"
               data-testid="home-category-filter-btn"

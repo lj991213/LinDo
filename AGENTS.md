@@ -33,7 +33,6 @@ Always report exact fresh counts (JUnit XML / vitest / cargo) from the commands 
   - Android: `./gradlew :composeApp:assembleRelease -PlindoAppIdSuffix=.preview -PlindoAppLabel="Lindo 内测" -PlindoVersionCode=<N> -PlindoVersionName=<x.y.z-preview.YYYYMMDD.HHMM>`
   - macOS: `tauri build --target <aarch64|x86_64>-apple-darwin --bundles app --config '{"version":"<x.y.z>","build":{"beforeBuildCommand":"npm run build"},"bundle":{"macOS":{"bundleVersion":"<digits.YYYYMMDD.HHMM>"}}}' -- --locked`, then ad-hoc `codesign --force --deep --sign -` and package with `scripts/build_macos_dmg.py`.
 - Only one agent edits a given file at a time; split work by directory (`composeApp/`, `desktop-tauri/src/`, `desktop-tauri/src-tauri/`).
-- **Branch naming:** always use conventional prefixes such as `feature/...`, `fix/...`, `release/...`, `hotfix/...`, or `perf/...`; **never** name branches `codex/...` or after an AI tool.
 
 ## 3. Git branching, PR integration & release workflow
 

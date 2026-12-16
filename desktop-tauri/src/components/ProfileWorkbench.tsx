@@ -140,7 +140,7 @@ export const ProfileDraftPreviewPane: React.FC<{
     >
       <header
         onMouseDown={handleTitlebarMouseDown}
-        className={`lindo-hairline-b flex h-[50px] shrink-0 items-center justify-between px-4 select-none${
+        className={`lindo-hairline-b lindo-right-pane-topbar-inset flex h-[50px] shrink-0 items-center justify-between px-4 select-none${
           winCaptionInset ? " lindo-win-reader-header" : ""
         }`}
         style={{ backgroundColor: "var(--canvas)" }}
@@ -774,7 +774,7 @@ export const ProfileWorkbenchPane: React.FC<{
           style={centeredTrackStyle}
         >
           <div
-            className={`flex items-center justify-between gap-2${
+            className={`lindo-feed-topbar-row flex items-center justify-between gap-2${
               winCaptionInset ? " lindo-win-top-edge" : ""
             }`}
           >

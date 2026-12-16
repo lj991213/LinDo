@@ -214,6 +214,10 @@ pub struct UserPreferences {
     pub reader_paper_mode: String,
     #[serde(default)]
     pub floating_refresh_button: bool,
+    #[serde(default)]
+    pub show_sidebar_toggle_button: bool,
+    #[serde(default)]
+    pub show_top_header_toggle_button: bool,
     #[serde(default = "default_floating_refresh_edge")]
     pub floating_refresh_edge: String,
     #[serde(default = "default_floating_refresh_y_ratio")]
@@ -333,6 +337,8 @@ impl Default for UserPreferences {
             reader_width_mode: default_reader_width_mode(),
             reader_paper_mode: default_reader_paper_mode(),
             floating_refresh_button: false,
+            show_sidebar_toggle_button: false,
+            show_top_header_toggle_button: false,
             floating_refresh_edge: default_floating_refresh_edge(),
             floating_refresh_y_ratio: default_floating_refresh_y_ratio(),
             nav_order: Vec::new(),
