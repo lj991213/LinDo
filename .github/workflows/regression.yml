@@ -38,13 +38,8 @@ jobs:
           pnpm exec vitest run --maxWorkers 2 --testTimeout 15000
 
       - name: Run cross-platform WebView bridge & verification probe contract tests
-        run: |
-          node --test \
-            scripts/test-android-webview-bridge.mjs \
-            scripts/test-desktop-webview-bridge.mjs \
-            scripts/test-passive-session-expiry.mjs \
-            scripts/test-web-verification-probe.mjs \
-            scripts/test-web-login-session-probe.mjs
+        shell: bash
+        run: node --test scripts/test-android-webview-bridge.mjs scripts/test-desktop-webview-bridge.mjs scripts/test-passive-session-expiry.mjs scripts/test-web-verification-probe.mjs scripts/test-web-login-session-probe.mjs
 
       - name: Install Linux WebKitGTK & BoringSSL dependencies for Rust tests
         if: runner.os == 'Linux'
