@@ -1,14 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { isImeComposingEvent } from "../lib/imeGuard";
+import { handleTitlebarMouseDown } from "../lib/api";
+import { isImeComposingEvent, matchesShortcutKey } from "../lib/imeGuard";
 import type { TopicSummary } from "../lib/types";
 import { LinDoIcons } from "./LinDoIcons";
 
-export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = false }: {
+export function OpenTopicBar({ topics, activeId, onSelect, onRemove, onRemoveAll, blocked = false, topEdge = false }: {
   blocked?: boolean;
+  topEdge?: boolean;
   topics: TopicSummary[];
   activeId?: number;
   onSelect: (topic: TopicSummary) => void;
   onRemove: (id: number) => void;
+  onRemoveAll?: () => void;
 }) {
   const selected = useRef<HTMLDivElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
@@ -24,7 +27,7 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
     if (!view || !row || !nav) return;
     let scrollRafId = 0;
     const measure = () => {
-      setOverflow(row.offsetWidth > nav.clientWidth + 1);
+      setOverflow(row.offsetWidth > view.clientWidth + 1);
       const left = view.scrollLeft > 1;
       const right = view.scrollLeft + view.clientWidth < view.scrollWidth - 1;
       setEdges(old => old.left === left && old.right === right ? old : { left, right });
@@ -72,17 +75,27 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
   const mac = document.documentElement.dataset.platform === "macos";
   useLayoutEffect(() => {
     if (!activeInBar || activeId === undefined) return;
+    const hasVisibleModalDialog = (): boolean => {
+      const nodes = document.querySelectorAll('dialog[open],[aria-modal="true"]');
+      for (const node of nodes) {
+        if (!(node instanceof HTMLElement)) return true;
+        if (node.hidden || node.getAttribute("aria-hidden") === "true") continue;
+        if (node.style.display === "none") continue;
+        return true;
+      }
+      return false;
+    };
     const close = (e: Event) => {
       if (e.defaultPrevented) return;
       const key = e instanceof KeyboardEvent ? e : null;
-      if (key && (key.key.toLowerCase() !== "w" || key.shiftKey || key.altKey ||
+      if (key && (!matchesShortcutKey(key, "w", "KeyW") || key.shiftKey || key.altKey ||
           (mac ? !key.metaKey || key.ctrlKey : !key.ctrlKey || key.metaKey))) return;
-      e.preventDefault();
       const editable = 'input,textarea,select,[contenteditable="true"],[role="textbox"]';
       if (blocked || (key && (key.repeat || isImeComposingEvent(key))) ||
           (e.target instanceof Element && e.target.closest(editable)) ||
           document.activeElement?.closest(editable) ||
-          document.querySelector('dialog[open],[aria-modal="true"]')) return;
+          hasVisibleModalDialog()) return;
+      e.preventDefault();
       onRemove(activeId);
     };
     window.addEventListener("keydown", close);
@@ -98,12 +111,17 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
     if (view) view.scrollBy({ left: direction * view.clientWidth * 0.8, behavior: "auto" });
   };
   if (!hasTopics) return null;
-  return <nav ref={shell} aria-label="打开的帖子" className="lindo-topic-tabs">
+  return <nav
+    ref={shell}
+    aria-label="打开的帖子"
+    onMouseDown={topEdge ? handleTitlebarMouseDown : undefined}
+    className={`lindo-topic-tabs${topEdge ? " lindo-win-top-edge" : ""}`}
+  >
     <div ref={viewport} className="lindo-tab-viewport no-scrollbar">
       <div ref={track} className="lindo-tab-track">
         {topics.map(topic => {
           const active = activeId === topic.id;
-          return <div key={topic.id} ref={active ? selected : undefined} data-active={active} className="lindo-topic-tab lindo-glass-pill">
+          return <div key={topic.id} ref={active ? selected : undefined} data-active={active} className="lindo-no-drag lindo-topic-tab lindo-glass-pill">
             <button type="button" aria-current={active ? "page" : undefined} title={topic.title}
               className="lindo-tab-title" onClick={() => { if (!active) onSelect(topic); }}>{topic.title}</button>
             <button type="button" aria-label={`关闭帖子：${topic.title}`} title={active ? `关闭帖子（${mac ? "⌘W" : "Ctrl+W"}）` : "关闭帖子"} className="lindo-tab-close"
@@ -113,9 +131,26 @@ export function OpenTopicBar({ topics, activeId, onSelect, onRemove, blocked = f
         })}
       </div>
     </div>
-    {overflow && <div className="lindo-tab-arrows">
+    {overflow && <div className="lindo-no-drag lindo-tab-arrows">
       <button type="button" aria-label="向左滚动帖子" disabled={!edges.left} onClick={() => page(-1)}><LinDoIcons.ChevronLeft size={16} /></button>
       <button type="button" aria-label="向右滚动帖子" disabled={!edges.right} onClick={() => page(1)}><LinDoIcons.ChevronRight size={16} /></button>
     </div>}
+    {onRemoveAll && topics.length >= 2 && (
+      <button
+        type="button"
+        data-testid="open-topics-close-all"
+        aria-label="关闭全部打开的帖子"
+        title="关闭全部打开的帖子"
+        onClick={onRemoveAll}
+        className="lindo-no-drag lindo-interactive mr-2 ml-1 inline-flex h-7 shrink-0 items-center rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap w-max cursor-pointer"
+        style={{
+          backgroundColor: "var(--subtle-surface)",
+          border: "0.5px solid var(--hairline)",
+          color: "var(--ink-secondary)",
+        }}
+      >
+        关闭全部
+      </button>
+    )}
   </nav>;
 }

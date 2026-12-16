@@ -131,6 +131,12 @@ check_desktop_frontend() {
 
 check_linux_webkit_scripts() {
   cd "$ROOT_DIR" || return 1
+  node --test \
+    scripts/test-android-webview-bridge.mjs \
+    scripts/test-desktop-webview-bridge.mjs \
+    scripts/test-passive-session-expiry.mjs \
+    scripts/test-web-verification-probe.mjs \
+    scripts/test-web-login-session-probe.mjs || return 1
   bash -n scripts/test-linux-webkit.sh || return 1
   python3 -m py_compile scripts/fixtures/linux-webkit/run.py || return 1
   node --check scripts/fixtures/linux-webkit/journey.js || return 1

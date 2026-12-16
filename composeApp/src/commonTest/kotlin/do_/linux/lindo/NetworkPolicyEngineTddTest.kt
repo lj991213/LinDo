@@ -3,9 +3,11 @@ package do_.linux.lindo
 import do_.linux.lindo.core.compose.toCloudItem
 import do_.linux.lindo.core.network.AdaptiveTokenBucket
 import do_.linux.lindo.core.network.AttemptBudget
+import do_.linux.lindo.core.network.AuthenticatedUserProfile
 import do_.linux.lindo.core.network.Cf429AdaptiveClassifier
 import do_.linux.lindo.core.network.CfClearanceAuthority
 import do_.linux.lindo.core.network.NetworkPolicyEngine
+import do_.linux.lindo.core.network.PlatformMediaPicker
 import do_.linux.lindo.core.network.PriorityGate
 import do_.linux.lindo.core.network.RequestPriority
 import do_.linux.lindo.core.network.TimeoutBlackholeDetector
@@ -569,6 +571,22 @@ class NetworkPolicyEngineTddTest {
             NetworkPolicyEngine.resetForTesting()
             CookieSentinel.clearAll()
         }
+    }
+
+    @Test
+    fun simultaneousReservationsStaggerOnlyTheQueuedTail() {
+        val pacer = do_.linux.lindo.core.network.SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
+        val departures = (0 until 15).map { pacer.reserveDelayMs(1_000L) }
+        assertEquals(List(6) { 0L }, departures.take(6))
+        assertEquals(listOf(3000L, 3100L, 3200L), departures.drop(6).take(3))
+        assertTrue(departures.drop(6).zipWithNext().all { (a, b) -> b - a >= 100L })
+        assertTrue(departures.windowed(7).all { it.last() - it.first() >= 3000L })
+        pacer.reset()
+        repeat(6) { assertEquals(0L, pacer.reserveDelayMs(1_000L)) }
+        assertEquals(3000L, pacer.reserveDelayMs(1_000L))
+        // Original six reservations expired, but the waiting seventh is just waking.
+        assertEquals(100L, pacer.reserveDelayMs(4_000L))
+        assertEquals(0L, pacer.reserveDelayMs(8_000L))
     }
 
     @Test
@@ -1228,5 +1246,85 @@ class NetworkPolicyEngineTddTest {
         assertEquals(darkPalette.cardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(darkPalette, verification = false))
         assertEquals(lightPalette.elevatedCardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(lightPalette, verification = true))
         assertEquals(lightPalette.cardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(lightPalette, verification = false))
+    }
+
+    @Test
+    fun t27_tokenBucketShrinksBurstAfter429_and_writeChallengePreservesVerifyAcrossGet200_and_chatUploadType() = runBlocking {
+        // 1. AdaptiveTokenBucket shrinks burst allowance proportionally after 429s so post-backoff bursts are paced
+        val bucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.5, maxRate = 2.0, maxBurst = 6.0)
+        assertEquals(6.0, bucket.currentMaxBurst())
+        bucket.onTrue429(nowMs = 1_000L)
+        assertTrue(bucket.currentMaxBurst() < 4.0, "1st 429 must shrink effective burst below 4, got ${bucket.currentMaxBurst()}")
+        bucket.onTrue429(nowMs = 2_000L)
+        assertEquals(2.0, bucket.currentMaxBurst(), "Repeated 429 must clamp effective burst down to 2.0")
+        // After 60s idle refill, only 2 requests go through immediately and the 3rd must be paced (>0ms)
+        assertEquals(0L, bucket.reserveDelayMs(nowMs = 62_000L))
+        assertEquals(0L, bucket.reserveDelayMs(nowMs = 62_000L))
+        assertTrue(bucket.reserveDelayMs(nowMs = 62_000L) > 0L, "3rd immediate burst request after 429s must be paced")
+
+        // 2. Foreground GET 200 must NOT wipe verifyAttentionNeeded while a foreground write 403 challenge is unresolved
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevUpload = PlatformMediaPicker.webViewBinaryUploadExecutor
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val prevBrowserOnly = UserApiKeyAuthManager.requireBrowserTransportOnly
+        try {
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+            UserApiKeyAuthManager.requireBrowserTransportOnly = true
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            UserApiKeyAuthManager.restorePersistedSession(
+                AuthenticatedUserProfile(userId = 1, username = "alice", displayName = "Alice"),
+                null,
+                "_t=valid_tok; cf_clearance=cf_expired_8h"
+            )
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=valid_tok; cf_clearance=cf_expired_8h")
+            CfClearanceAuthority.noteChallenged("cf_expired_8h")
+            NetworkPolicyEngine.noteForegroundWriteChallenge()
+            NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+            do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = true
+
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                if (url.contains("/chat/api/channels/")) {
+                    200 to """{"messages":[]}"""
+                } else {
+                    200 to """{"success":"OK","message_id":9}"""
+                }
+            }
+            LinuxDoRepository.fetchChatHistory("alice", 7, null)
+            assertTrue(
+                NetworkPolicyEngine.verifyAttentionNeeded,
+                "GET 200 chat refresh must NOT clear verifyAttentionNeeded while cf_clearance is 403-challenged"
+            )
+            assertTrue(
+                do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible,
+                "GET 200 chat refresh must NOT hide verifyPillVisible while write 403 challenge is unresolved"
+            )
+
+            // 3. uploadChatFile propagates ActiveUploadTypeContext("chat-composer")
+            var observedUploadType: String? = null
+            PlatformMediaPicker.webViewBinaryUploadExecutor = { _, _, _ ->
+                observedUploadType = kotlin.coroutines.coroutineContext[do_.linux.lindo.core.network.ActiveUploadTypeContext]?.uploadType
+                200 to """{"id":88,"original_filename":"shot.png","short_path":"/uploads/short-url/xyz","width":100,"height":80}"""
+            }
+            val uploaded = LinuxDoRepository.uploadChatFile("alice", 7, "shot.png", "image/png", byteArrayOf(1, 2, 3))
+            assertEquals("chat-composer", observedUploadType)
+            assertEquals("https://linux.do/uploads/short-url/xyz", uploaded.url)
+            assertTrue(uploaded.image)
+
+            // 4. Completing verification (or a succeeding write) clears the pending write challenge and attention UI
+            NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
+            assertFalse(NetworkPolicyEngine.hasUnresolvedForegroundWriteChallenge())
+            assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+        } finally {
+            PlatformMediaPicker.webViewBinaryUploadExecutor = prevUpload
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            UserApiKeyAuthManager.requireBrowserTransportOnly = prevBrowserOnly
+            UserApiKeyAuthManager.logout()
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+        }
     }
 }

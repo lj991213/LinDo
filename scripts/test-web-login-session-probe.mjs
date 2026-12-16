@@ -15,7 +15,7 @@ function page({path='/',challenge=false,preload=null,response,legacyThrows=false
   fetch:async()=>{calls++;return response?response(calls):{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})};}});
  context.window=context;
  if(legacyThrows) context.Discourse={__container__:{lookup(){throw Error('legacy removed');}}};
- return {poll(owner='unchanged-cookie',localOnly=false){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+','+localOnly+')',context));},
+ return {poll(owner='unchanged-cookie',localOnly=false,settle=false){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+','+localOnly+','+settle+')',context));},
   tick(ms){now+=ms;},get calls(){return calls;},context};
 }
 test('string and object preloads both complete immediately without requests',()=>{
@@ -97,4 +97,68 @@ test('early login navigation signals read the document only and never start or r
  p.poll('early',true);
  assert.equal(p.poll('normal').state,'ready');
  assert.equal(p.calls,1);
+});
+
+test('Android login keeps the live document through boot without another HTTP lookup',()=>{
+ const p=page({preload:user,readyState:'interactive'});
+ assert.equal(p.poll('a',true,true).state,'settling');
+ p.tick(250);p.context.document.readyState='complete';
+ p.context.getComputedStyle=()=>({display:'block'});
+ assert.equal(p.poll('a',false,true).state,'settling');
+ p.context.getComputedStyle=()=>({display:'none'});
+ assert.equal(p.poll('a',true,true).user.id,user.id);
+ assert.equal(p.calls,0);
+});
+test('a stuck subresource cannot trap Android login or turn a later challenge into success',()=>{
+ const p=page({preload:user,readyState:'interactive'});
+ assert.equal(p.poll('a',false,true).state,'settling');
+ p.tick(2000);
+ assert.equal(p.poll('b',false,true).state,'settling');
+ p.tick(2000);
+ assert.equal(p.poll('b',false,true).state,'ready');
+ p.context.document.title='Just a moment...';
+ assert.equal(p.poll('b',false,true).state,'challenge');
+ p.context.location.pathname='/login';
+ assert.equal(p.poll('b',false,true).state,'login');
+ assert.equal(p.calls,0);
+});
+
+test('Android reuses a successful session lookup while the page completes',async()=>{
+ const p=page({readyState:'interactive'});
+ assert.equal(p.poll('a',false,true).state,'waiting');
+ await flush();
+ for(let i=0;i<4;i++){
+  p.tick(250);
+  assert.equal(p.poll('a',false,true).state,'settling');
+ }
+ p.context.document.readyState='complete';
+ assert.equal(p.poll('a',false,true).user.id,user.id);
+ assert.equal(p.calls,1);
+});
+
+test('login challenges are observable without sending a session lookup or leaving login',()=>{
+ for(const path of ['/login','/session/otp/redacted']){
+  const p=page({path,challenge:true});
+  assert.equal(p.poll().state,'login');
+  assert.equal(p.poll().challengePage,true);
+  assert.equal(p.calls,0);
+  assert.equal(page({path}).poll().challengePage,false);
+ }
+});
+test('session lookup skips a zero or stale Retry-After before choosing a reset or body hint',async()=>{
+ for(const [retry,reset,seconds,source] of [
+  ['0','8',8,'rate-limit-reset'],['Wed, 21 Oct 2015 07:28:00 GMT','1900000008',8,'rate-limit-reset'],
+  ['2','8',2,'retry-after'],['0','0',7,'body']
+ ]){
+  const p=page({response:()=>({status:429,
+   headers:new Headers({'Retry-After':retry,'X-RateLimit-Reset':reset}),
+   json:async()=>({extras:{wait_seconds:6.5}})})});
+  p.tick(1900000000000);
+  p.poll();await flush();
+  assert.equal(p.poll().waitSource,source);
+  assert.equal(p.poll().waitMs,seconds*1000);
+  p.tick(seconds*1000-1);p.poll();assert.equal(p.calls,1);
+  p.tick(1);p.poll();await flush();assert.equal(p.calls,2);
+  assert.equal(p.poll().state,'error');
+ }
 });

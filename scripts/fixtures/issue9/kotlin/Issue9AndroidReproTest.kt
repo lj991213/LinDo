@@ -20,7 +20,7 @@ class Issue9AndroidReproTest {
                     for (mode in listOf(EchRoutingMode.SMART_AUTO, EchRoutingMode.SYSTEM_DEFAULT)) {
                         val route = decideEchGatewayRoute(
                             mode = mode, vpnNow = vpn, hasSysProxy = systemProxy,
-                            canBindPhys = false, upstreamFakeIpDetected = routerFakeIp
+                            upstreamFakeIpDetected = routerFakeIp
                         )
                         val direct = mode == EchRoutingMode.SMART_AUTO && !vpn && !systemProxy && !routerFakeIp
                         val scenario = "$mode vpn=$vpn systemProxy=$systemProxy routerFakeIp=$routerFakeIp"

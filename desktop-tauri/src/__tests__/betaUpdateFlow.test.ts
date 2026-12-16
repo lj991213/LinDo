@@ -3,6 +3,10 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { destinations, readGuestChoice, writeGuestChoice } from "../lib/guestAndLinks";
+import { CopyFeature } from "../components/FeatureControls";
+import { ChatBody } from "../components/ChatEditor";
+import { prepareCookedHtml } from "../lib/cooked";
 import { App } from "../App";
 import { ProfileSettingsView } from "../components/SecondaryScreens";
 import type { DesktopUpdateInfo, UserPreferences } from "../lib/types";
@@ -55,6 +59,55 @@ describe("Desktop opt-in Beta update flow", () => {
     localStorage.clear();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("copies domain-free diagnostic links from both menu actions and renders chat locally", async () => {
+    const writeText = vi.fn(async (_text:string) => {});
+    Object.assign(navigator, { clipboard: { writeText } });
+    activeContainer = document.createElement("div");
+    document.body.append(activeContainer);
+    activeRoot = createRoot(activeContainer);
+    await act(async () => activeRoot!.render(React.createElement(CopyFeature, {id:"diagnostics"})));
+    const trigger = activeContainer.querySelector("button")!;
+    await act(async () => trigger.click());
+    expect(writeText).toHaveBeenCalledWith("lindo://go/diagnostics");
+    expect(trigger.textContent).toBe("");
+    expect(trigger.getAttribute("aria-label")).toContain("已复制");
+    await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles:true })); });
+    await act(async () => findExactButton(document.body, "复制为 Markdown")!.click());
+    const md = "[LinDo · 我的 → 诊断日志](#lindo-go-diagnostics)";
+    expect(writeText.mock.calls).toEqual([["lindo://go/diagnostics"], [md]]);
+    await act(async () => activeRoot!.render(React.createElement(ChatBody, {
+      text: md + " lindo://go/beta。 `lindo://go/apps`"
+    })));
+    expect([...activeContainer.querySelectorAll("a")].map(a => a.getAttribute("href")))
+      .toEqual(["#lindo-go-diagnostics", "#lindo-go-beta"]);
+  });
+
+  it.each([200,429,503])("boots a remembered guest once, HTTP %i never prompts for an account", async status => {
+    vi.stubGlobal("IntersectionObserver", class { observe(){} unobserve(){} disconnect(){} });
+    writeGuestChoice("browse");
+    const reads: string[] = [];
+    mockWindows("main");
+    mockIPC((command, args: any) => {
+      if (command === "bootstrap_state") return {
+        platform:"windows", isAuthorized:false, state:{preferences:DEFAULT_PREFS}
+      };
+      if (command === "site_request") {
+        reads.push(args.url);
+        return {status, body:status===200 ? '{"topic_list":{"topics":[]}}' : '{"errors":["busy"]}'};
+      }
+      return {};
+    }, {shouldMockEvents:true});
+    activeContainer = document.createElement("div");
+    document.body.appendChild(activeContainer);
+    activeRoot = createRoot(activeContainer);
+    await act(async () => activeRoot!.render(React.createElement(App)));
+    expect(reads.filter(url=>url.includes("/latest.json"))).toHaveLength(1);
+    expect(reads.filter(url=>/session|notifications|chat|private-messages/.test(url))).toEqual([]);
+    expect(activeContainer.textContent).not.toContain("先逛逛");
+    expect(activeContainer.textContent).not.toContain("二维码 / 口令登录");
+    expect(readGuestChoice()).toBe("browse");
   });
 
   it("places Beta 版本 directly under 检查更新, shows warning modal, and cancels with zero side effects", () => {
@@ -124,13 +177,13 @@ describe("Desktop opt-in Beta update flow", () => {
     expect(activeContainer.querySelector('[role="dialog"]')).toBeNull();
     expect(onConfirmBetaUpdate).not.toHaveBeenCalled();
 
-    // Reopen and click 确定 -> invokes callback and closes modal
+    // Reopen and click 检查 Beta 版本 -> invokes callback and closes modal
     act(() => {
       betaBtn!.click();
     });
     const confirmBtn = findExactButton(
       activeContainer.querySelector('[role="dialog"]') as HTMLElement,
-      "确定"
+      "检查 Beta 版本"
     );
     expect(confirmBtn).toBeDefined();
     act(() => {
@@ -140,7 +193,7 @@ describe("Desktop opt-in Beta update flow", () => {
     expect(onConfirmBetaUpdate).toHaveBeenCalledOnce();
   });
 
-  it("checks check_beta_app_update on confirm, installs directly with channel=beta, and never triggers global stable prompt", async () => {
+  it("checks check_beta_app_update on confirm, requires a second confirmation to install with channel=beta, and never triggers global stable prompt", async () => {
     vi.stubGlobal(
       "IntersectionObserver",
       class {
@@ -221,7 +274,25 @@ describe("Desktop opt-in Beta update flow", () => {
     // Never calls check_beta_app_update automatically on boot
     expect(ipcCalls.some((c) => c.cmd === "check_beta_app_update")).toBe(false);
 
-    // Navigate to 我的 -> Beta 版本 -> 确定
+    const post = document.createElement("div");
+    const beta = destinations.find(item => item.id === "beta")!;
+    post.innerHTML = prepareCookedHtml('<p><a href="#lindo-go-beta">版本说明</a> 或 ' + beta.url + '。</p>');
+    document.body.append(post);
+    const callsBefore = ipcCalls.length;
+    expect(post.querySelectorAll("a")).toHaveLength(2);
+    for (const anchor of post.querySelectorAll("a")) {
+      const click = new MouseEvent("click", {bubbles:true, cancelable:true});
+      act(() => { anchor.dispatchEvent(click); });
+      expect(click.defaultPrevented).toBe(true);
+      const prompt = document.body.querySelector('[role="dialog"]') as HTMLElement;
+      expect(prompt.textContent).toContain("检查 Beta 版本");
+      act(() => findExactButton(prompt,"取消")!.click());
+    }
+    expect(ipcCalls.slice(callsBefore).filter(call => ["site_request","plugin:opener|open_url","open_in_app_url",
+      "check_beta_app_update","download_and_install_update"].includes(call.cmd))).toEqual([]);
+    post.remove();
+
+    // Navigate to 我的 -> Beta 版本 -> 检查 Beta 版本
     await act(async () => {
       findExactButton(activeContainer!, "我的")!.click();
     });
@@ -231,10 +302,11 @@ describe("Desktop opt-in Beta update flow", () => {
     expect(activeContainer.textContent).toContain("体验 Beta 测试版");
 
     await act(async () => {
-      findExactButton(activeContainer!, "确定")!.click();
+      findExactButton(activeContainer!, "检查 Beta 版本")!.click();
     });
 
-    // Directly invokes check_beta_app_update and then download_and_install_update with channel: "beta"
+    expect(ipcCalls.some(c => c.cmd === "download_and_install_update")).toBe(false);
+    await act(async () => { findExactButton(activeContainer!, "下载 Beta")!.click(); });
     expect(ipcCalls.some((c) => c.cmd === "check_beta_app_update")).toBe(true);
     const installCall = ipcCalls.find((c) => c.cmd === "download_and_install_update");
     expect(installCall).toBeDefined();
@@ -264,8 +336,9 @@ describe("Desktop opt-in Beta update flow", () => {
       findButton(activeContainer!, "Beta 版本")!.click();
     });
     await act(async () => {
-      findExactButton(activeContainer!, "确定")!.click();
+      findExactButton(activeContainer!, "检查 Beta 版本")!.click();
     });
+    await act(async () => { findExactButton(activeContainer!, "下载 Beta")!.click(); });
     const errModal = activeContainer.querySelector('[role="dialog"]');
     expect(errModal).not.toBeNull();
     expect(errModal!.textContent).toContain("网络波动，下载中断");
@@ -289,7 +362,7 @@ describe("Desktop opt-in Beta update flow", () => {
       findButton(activeContainer!, "Beta 版本")!.click();
     });
     await act(async () => {
-      findExactButton(activeContainer!, "确定")!.click();
+      findExactButton(activeContainer!, "检查 Beta 版本")!.click();
     });
     expect(
       ipcCalls.filter((c) => c.cmd === "download_and_install_update")
@@ -307,7 +380,7 @@ describe("Desktop opt-in Beta update flow", () => {
       findButton(activeContainer!, "Beta 版本")!.click();
     });
     await act(async () => {
-      findExactButton(activeContainer!, "确定")!.click();
+      findExactButton(activeContainer!, "检查 Beta 版本")!.click();
     });
     expect(activeContainer.textContent).toContain("当前已是最新 Beta 测试版");
   });

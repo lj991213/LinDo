@@ -11,6 +11,7 @@ import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.core.network.VerifyTicketOutcome
+import io.ktor.http.Headers
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.test.AfterTest
@@ -22,6 +23,70 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AndroidBridgeConvergenceRegressionTest {
+
+    @Test
+    fun bridgeResetDeadlineIsConvertedOnceAndPreservesExplicitRetryAfter() {
+        val now = 1_900_000_000_000L
+        fun header(reset: String, retry: String = "", status: Int = 429) =
+            AndroidWebViewBridgeContract.effectiveRetryAfter(status, retry, reset, now)
+        assertEquals("17", header("1900000017"))
+        assertEquals("17", header("17"))
+        assertEquals("21", header("17", "21"))
+        assertEquals("17", header("17", "invalid"))
+        assertEquals("", header("1899999999"))
+        assertEquals("", header("17", status = 403))
+        assertEquals("604800", header("9999999999"))
+    }
+
+    @Test
+    fun zeroRetryDoesNotMaskTheResetWindowOrTriggerNoWaitChallengeRecovery() {
+        val now = 1_900_000_000_000L
+        val html = CF_MITIGATED_CHALLENGE_PREFIX + "<html>Just a moment...</html>"
+        val body = """{"extras":{"wait_seconds":12}}"""
+        for (retry in listOf("0", "Wed, 21 Oct 2015 07:28:00 GMT", "2015-10-21T07:28:00Z")) {
+            assertEquals(8_000L, NetworkPolicyEngine.serverRetryAfterMillis(retry, "8", body, now))
+            assertEquals("8", AndroidWebViewBridgeContract.effectiveRetryAfter(429, retry, "1900000008", now))
+            assertFalse(NetworkPolicyEngine.isNoRetryAfterChallenge429(429, html, retry, "8", now))
+            assertEquals(12_000L, NetworkPolicyEngine.serverRetryAfterMillis(retry, "0", body, now))
+            assertEquals(null, NetworkPolicyEngine.serverRetryAfterMillis(retry, nowMs = now))
+        }
+        assertTrue(NetworkPolicyEngine.isNoRetryAfterChallenge429(429, html, "0", null, now))
+        assertEquals(2_000L, NetworkPolicyEngine.serverRetryAfterMillis("2", "8", body, now))
+    }
+
+    @Test
+    fun backgroundQueueHonoursResetWhenRetryAfterIsZero() {
+        val retry = AndroidWebViewBridgeContract.effectiveRetryAfter(429, "0", "8")
+        val before = System.currentTimeMillis()
+        LinuxDoRepository.recordBackgroundReadRateLimit(retry, null)
+        assertTrue(LinuxDoRepository.isBackgroundReadWaiting(before + 7_999))
+        assertFalse(LinuxDoRepository.isBackgroundReadWaiting(System.currentTimeMillis() + 8_000))
+    }
+
+    @Test
+    fun fallbackHttpUsesResetForReadsAndChallengesWithoutBlockingOtherActions() {
+        for (reset in listOf("X-RateLimit-Reset", "RateLimit-Reset", "X-Rate-Limit-Reset")) {
+            for (challenge in listOf(false, true)) {
+                LinuxDoRepository.clearTransientRateLimit()
+                val headers = Headers.build {
+                    append("Retry-After", "0")
+                    append(reset, "8")
+                    if (challenge) append("cf-mitigated", "challenge")
+                }
+                val body = if (challenge) "<html>Just a moment...</html>" else """{"extras":{"wait_seconds":12}}"""
+                if (!challenge) {
+                    LinuxDoRepository.recordHttpRateLimit(headers, body, isRead = false, isBackground = false)
+                    LinuxDoRepository.recordHttpRateLimit(headers, body, isRead = true, isBackground = true)
+                    assertTrue(LinuxDoRepository.isBackgroundReadWaiting(System.currentTimeMillis()))
+                    assertFalse(LinuxDoRepository.hasActiveServerRateLimitWait())
+                }
+                val before = System.currentTimeMillis()
+                LinuxDoRepository.recordHttpRateLimit(headers, body, isRead = true, isBackground = false)
+                assertTrue(LinuxDoRepository.hasActiveServerRateLimitWait(before + 7_999))
+                assertFalse(LinuxDoRepository.hasActiveServerRateLimitWait(System.currentTimeMillis() + 8_000))
+            }
+        }
+    }
 
     @BeforeTest
     fun setUp() {

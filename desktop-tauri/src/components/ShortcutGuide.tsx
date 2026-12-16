@@ -42,9 +42,10 @@ function group(title: string, rows: Shortcut[]) {
   );
 }
 
-export function ShortcutGuide({ platform, keepOpenTopics }: {
+export function ShortcutGuide({ platform, keepOpenTopics, mouseSideButtonToggleFeed }: {
   platform: "macOS" | "Windows" | "Linux";
   keepOpenTopics?: boolean;
+  mouseSideButtonToggleFeed?: boolean;
 }) {
   const mod = platform === "macOS" ? "⌘" : "Ctrl";
   const common: Shortcut[] = [
@@ -63,7 +64,9 @@ export function ShortcutGuide({ platform, keepOpenTopics }: {
         {group("常用", common)}
         {group("阅读帖子", [
           ["返回上一话题或列表", [mod, "["]],
+          ["新标签打开帖子", ["鼠标中键", "或", mod, "点击"], keepOpenTopics ? "多标签模式" : "需在「佬友定制」开启「保留多个打开的帖子」"],
           ["关闭当前标签", [mod, "W"], keepOpenTopics ? "多标签模式" : "需在「佬友定制」开启「保留多个打开的帖子」"],
+          ["沉浸阅读模式", ["Ctrl", "Alt", "R"]],
           ["帖内查找", [mod, "F"]],
           ["下一个匹配项", ["Enter"]],
           ["上一个匹配项", ["Shift", "Enter"]],
@@ -74,6 +77,7 @@ export function ShortcutGuide({ platform, keepOpenTopics }: {
           ["收起列表或展开阅读栏", [mod, "←"]],
           ["收起阅读栏或展开列表", [mod, "→"]],
           ["展开或收起列表栏", [mod, "\\"], "打开帖子后可收起列表"],
+          ["鼠标侧键收起或展开列表栏", ["鼠标返回侧键"], mouseSideButtonToggleFeed ? "打开帖子后可收起列表" : "需在「佬友定制」开启「鼠标返回侧键收起/展开列表」"],
           ["展开或收起阅读栏", [mod, "Shift", "\\"]],
         ])}
         {group("我的", [

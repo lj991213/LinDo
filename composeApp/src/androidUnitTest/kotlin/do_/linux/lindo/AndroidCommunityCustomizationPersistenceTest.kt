@@ -117,7 +117,7 @@ class AndroidCommunityCustomizationPersistenceTest {
             NavigationItem.PUBLISH,
             NavigationItem.MESSAGES
         )
-        val expected = CustomizationPreferences(
+        val persistedInput = CustomizationPreferences(
             showHomeMotto = true,
             keepOpenTopics = true,
             navOrder = customNav,
@@ -127,10 +127,21 @@ class AndroidCommunityCustomizationPersistenceTest {
             hideMascot = true,
             expandFloorRepliesByDefault = true,
             showExactPostTime = true,
-            compactAdjacentReplyQuote = false
+            compactAdjacentReplyQuote = false,
+            flatPostStreamLayout = true,
+            quickSilentBookmark = true,
+            showPostSignatures = false,
+            playAnimatedSignatures = false,
+            readerFontFamily = "serif",
+            readerFontStep = 3,
+            readerWidthMode = "narrow",
+            readerPaperMode = "sepia",
+            openExternalLinksInAppTab = false,
+            lockPhonePortrait = true,
+            pendingFeedNewTopicsOnly = true
         )
 
-        persistAndroidCommunityCustomization(prefs, expected)
+        persistAndroidCommunityCustomization(prefs, persistedInput)
 
         assertEquals("ECOSYSTEM,TAGS,HOT_TOPICS,CATEGORIES", prefs.getString("ui_discover_section_order", null))
         assertEquals("PROFILE,HOME,DISCOVER,PUBLISH,MESSAGES", prefs.getString("ui_nav_order", null))
@@ -138,12 +149,23 @@ class AndroidCommunityCustomizationPersistenceTest {
         assertEquals(true, prefs.getBoolean("ui_expand_floor_replies_by_default", false))
         assertEquals(true, prefs.getBoolean("ui_show_exact_post_time", false))
         assertEquals(false, prefs.getBoolean("ui_compact_adjacent_reply_quote", true))
+        assertEquals(true, prefs.getBoolean("ui_flat_post_stream_layout", false))
+        assertEquals(true, prefs.getBoolean("ui_quick_silent_bookmark", false))
+        assertEquals(false, prefs.getBoolean("ui_show_post_signatures", true))
+        assertEquals(false, prefs.getBoolean("ui_play_animated_signatures", true))
+        assertEquals("serif", prefs.getString("ui_reader_font_family", null))
+        assertEquals(3, prefs.getInt("ui_reader_font_step", 0))
+        assertEquals("narrow", prefs.getString("ui_reader_width_mode", null))
+        assertEquals("sepia", prefs.getString("ui_reader_paper_mode", null))
+        assertEquals(false, prefs.getBoolean("ui_open_external_links_in_app_tab", true))
+        assertEquals(true, prefs.getBoolean("ui_lock_phone_portrait", false))
+        assertEquals(true, prefs.getBoolean("ui_pending_feed_new_topics_only", false))
 
-        // Reset in-memory state to defaults, then verify restore reconstructs exact persisted prefs
+        // Reset in-memory state to defaults, then verify restore normalizes mobile keepOpenTopics to false
         CommunityCustomization.restore(false, false, null, false, true, null, false)
         restoreAndroidCommunityCustomization(prefs)
 
-        assertEquals(expected, CommunityCustomization.preferences)
+        assertEquals(persistedInput.copy(keepOpenTopics = false), CommunityCustomization.preferences)
     }
 
     @Test

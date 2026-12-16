@@ -1,5 +1,6 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.NativeFeature
 import do_.linux.lindo.core.network.EchRoutingMode
 import do_.linux.lindo.core.network.EchRoutingPolicy
 import do_.linux.lindo.core.network.LinuxDoRepository
@@ -26,9 +27,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.luminance
 import do_.linux.lindo.ui.components.LinDoIcons
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.animation.core.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -53,11 +58,13 @@ internal fun ExpandableSetting(
     value: String,
     valueVisual: (@Composable () -> Unit)? = null,
     fullWidth: Boolean = false,
+    initialExpanded: Boolean = false,
+    share: NativeFeature? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalPalette.current
     val animations = LocalLinDoAnimations.current
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(initialExpanded) }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = LinDoTokens.SettingRowHeight)
@@ -81,6 +88,7 @@ internal fun ExpandableSetting(
                     color = palette.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(8.dp))
+            if (expanded && share != null && !initialExpanded) CopyFeatureLink(share)
             Icon(if (expanded) LinDoIcons.ChevronUp else LinDoIcons.ChevronDown,
                 null, Modifier.size(14.dp), tint = palette.inkTertiary)
         }
@@ -108,10 +116,11 @@ internal fun <T> SettingsChoices(
     selected: T,
     label: (T) -> String,
     optionVisual: (@Composable (T, Color) -> Unit)? = null,
+    fillRow: Boolean = false,
     onSelect: (T) -> Unit
 ) {
     val palette = LocalPalette.current
-    BoxWithConstraints(Modifier.widthIn(max = (options.size * 112 * LocalDensity.current.fontScale).dp)
+    BoxWithConstraints(Modifier.widthIn(max = if (fillRow) androidx.compose.ui.unit.Dp.Infinity else (options.size * 112 * LocalDensity.current.fontScale).dp)
         .fillMaxWidth().selectableGroup()) {
         // Keep five text sizes on one line when they fit; retain usable targets at larger system text sizes.
         val columns = if (options.size > 3 && maxWidth / options.size < (48 * LocalDensity.current.fontScale).dp) 3 else options.size
@@ -130,7 +139,7 @@ internal fun <T> SettingsChoices(
                             val segShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(7.dp)
                             Row(Modifier.fillMaxSize().clip(segShape)
                                 .background(if (active) palette.activeChipBg else palette.subtleSurface.copy(alpha = 0.65f))
-                                .then(if (palette.isLightweight) Modifier.border(0.75.dp, if (active) palette.inkPrimary else palette.hairline, segShape) else Modifier)
+                                .then(if (palette.isLightweight) Modifier.border(0.75.dp, if (active) palette.accent.copy(alpha = 0.32f) else palette.hairline, segShape) else Modifier)
                                 .rowStateLayer(interaction, radius = if (palette.isLightweight) 0.dp else 7.dp)
                                 .padding(horizontal = 6.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -302,45 +311,174 @@ internal fun SettingsFontSlider(selected: ReaderFontScalePreset, onSelect: (Read
             lineHeight = (24 * preview.scale / selected.scale).sp, color = palette.inkSecondary)
     }
 }
+
+private enum class RouteAction(val label: String) {
+    IDLE("测试连接"), TESTING("测试中"), OK("连接正常"), VERIFY("需要验证"),
+    LIMITED("请求受限"), FAILED("未能连接"), CONFIRM("清除记忆"), CLEARING("清除中"),
+    CLEARED("已清除记忆"), CLEAR_FAILED("清除失败")
+}
+
 @Composable
-internal fun NetworkRoutingSetting() {
+internal fun NetworkRoutingSetting(
+    initialExpanded: Boolean = false,
+    probe: suspend () -> LinuxDoRepository.ForumProbeResult = { LinuxDoRepository.testForumConnection() }
+) {
     if (!EchRoutingPolicy.snapshot.supported) return
-    val selected = EchRoutingMode.fromSelectablePref(EchRoutingPolicy.mode.prefValue)
+    val selected = EchRoutingPolicy.mode
     val scope = rememberCoroutineScope()
-    var probing by remember { mutableStateOf(false) }
-    var result by remember(selected) { mutableStateOf<String?>(null) }
-    ExpandableSetting(LinDoIcons.Globe, "网络设置", selected.labelZh) {
-        SettingsChoices(
-            options = listOf(EchRoutingMode.SMART_AUTO, EchRoutingMode.SYSTEM_DEFAULT),
-            selected = selected,
-            label = { it.labelZh },
-            onSelect = EchRoutingPolicy::selectMode
-        )
-        Text(EchRoutingPolicy.statusSubtitle(), color = LocalPalette.current.inkSecondary)
-        TextButton(
-            enabled = !probing && EchRoutingPolicy.snapshot.mode == selected,
-            onClick = {
-                probing = true
-                scope.launch {
-                    try {
-                        result = LinuxDoRepository.testForumConnection()
-                    } finally {
-                        probing = false
+    var working by remember { mutableStateOf(false) }
+    var state by remember(selected) { mutableStateOf(RouteAction.IDLE) }
+    val clear = EchRoutingPolicy.clearNetworkMemory
+    LaunchedEffect(state) {
+        if (state !in listOf(RouteAction.IDLE, RouteAction.TESTING, RouteAction.CLEARING)) {
+            kotlinx.coroutines.delay(if (state == RouteAction.CONFIRM) 6000 else 3200)
+            state = RouteAction.IDLE
+        }
+    }
+    fun runAction(erase: Boolean) {
+        if (working || (!erase && EchRoutingPolicy.snapshot.mode != selected)) return
+        working = true
+        state = if (erase) RouteAction.CLEARING else RouteAction.TESTING
+        scope.launch {
+            try {
+                state = if (erase) {
+                    val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { clear?.invoke() == true }
+                    if (ok) RouteAction.CLEARED else RouteAction.CLEAR_FAILED
+                } else {
+                    val response = probe()
+                    when {
+                        response.challenge -> RouteAction.VERIFY
+                        response.deferred || response.status == 429 -> RouteAction.LIMITED
+                        response.status in 200..299 -> RouteAction.OK
+                        else -> RouteAction.FAILED
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                state = if (erase) RouteAction.CLEAR_FAILED else RouteAction.FAILED
+            } finally {
+                working = false
             }
-        ) {
-            Text(if (probing) "正在测试连接…" else "测试连接")
         }
-        EchRoutingPolicy.clearNetworkMemory?.let { clear ->
-            Text("智能模式仅在本机记住最近 24 小时的网络判定，最多 16 条。当前检测结果优先。", color = LocalPalette.current.inkSecondary)
-            TextButton(enabled = !probing, onClick = {
-                scope.launch {
-                    val cleared = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { clear() }
-                    result = if (cleared) "已清除网络记忆，保留当前模式" else "网络记忆清除失败，请重试"
+    }
+    val controls: @Composable () -> Unit = {
+        Column(Modifier.widthIn(max = 360.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SettingsChoices(
+                options = listOf(EchRoutingMode.SMART_AUTO, EchRoutingMode.SYSTEM_DEFAULT),
+                selected = selected, label = { it.labelZh }, fillRow = true,
+                onSelect = { if (it != selected) EchRoutingPolicy.selectMode(it) }
+            )
+            RouteActionRow(
+                state, !working && EchRoutingPolicy.snapshot.mode == selected, clear != null && !working,
+                showClear = clear != null,
+                test = { if (state == RouteAction.CONFIRM) state = RouteAction.IDLE else runAction(false) },
+                erase = { if (state == RouteAction.CONFIRM) runAction(true) else state = RouteAction.CONFIRM }
+            )
+            val snap = EchRoutingPolicy.snapshot
+            if (selected == EchRoutingMode.SYSTEM_DEFAULT &&
+                state == RouteAction.FAILED &&
+                snap.supported &&
+                !snap.vpnActive &&
+                !snap.upstreamFakeIpDetected
+            ) {
+                val p = LocalPalette.current
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "未检测到代理或 VPN，直连建议开启智能推荐",
+                        fontSize = 11.5.sp,
+                        color = p.inkSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "切回智能推荐",
+                        fontSize = 11.8.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.accent,
+                        modifier = Modifier
+                            .clickable(role = Role.Button) { EchRoutingPolicy.selectMode(EchRoutingMode.SMART_AUTO) }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
                 }
-            }) { Text("清除网络记忆") }
+            }
         }
-        result?.let { Text(it, color = LocalPalette.current.inkSecondary) }
+    }
+    if (initialExpanded) controls() else {
+        ExpandableSetting(LinDoIcons.Globe, "网络设置", selected.labelZh, share = NativeFeature.NETWORK) {
+            controls()
+        }
+    }
+}
+
+@Composable
+private fun RouteActionRow(
+    state: RouteAction, canProbe: Boolean, canClear: Boolean, showClear: Boolean,
+    test: () -> Unit, erase: () -> Unit
+) {
+    val p = LocalPalette.current
+    val confirm = state == RouteAction.CONFIRM
+    val success = state == RouteAction.OK || state == RouteAction.CLEARED
+    val failure = state == RouteAction.FAILED || state == RouteAction.CLEAR_FAILED
+    val color = when {
+        success -> p.onSuccessContainer
+        failure -> if (p.isDark) Color(0xFFFF9090) else Color(0xFFB33838)
+        confirm -> p.inkSecondary
+        else -> p.accent
+    }
+    val shape = if (p.isLightweight) RectangleShape else RoundedCornerShape(10.dp)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        val enabled = confirm || canProbe
+        val busy = state == RouteAction.TESTING || state == RouteAction.CLEARING
+        val animate = LocalLinDoAnimations.current && !p.isLightweight
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(shape)
+            .background(if (success) p.successContainer else p.subtleSurface, shape)
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .clickable(enabled = enabled, role = Role.Button, onClick = test).padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+            val tint = if (!enabled && !busy) p.inkTertiary else color
+            Crossfade(state, animationSpec = tween(if (animate) 150 else 0)) { current ->
+                val icon = when (current) {
+                    RouteAction.OK, RouteAction.CLEARED -> LinDoIcons.Check
+                    RouteAction.VERIFY, RouteAction.LIMITED, RouteAction.FAILED, RouteAction.CLEAR_FAILED -> LinDoIcons.AlertTriangle
+                    RouteAction.CLEARING -> LinDoIcons.Trash
+                    RouteAction.CONFIRM -> LinDoIcons.Close
+                    else -> LinDoIcons.WifiSpeed
+                }
+                if (animate && (current == RouteAction.TESTING || current == RouteAction.CLEARING)) {
+                    val spin = rememberInfiniteTransition()
+                    val degrees by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(820, easing = LinearEasing)))
+                    Canvas(Modifier.size(16.dp).rotate(degrees)) {
+                        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(
+                            width = 1.7.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                        drawCircle(tint.copy(alpha = 0.18f), style = stroke)
+                        drawArc(tint, -90f, 242f, false, style = stroke)
+                    }
+                } else Icon(icon, null, Modifier.size(16.dp), tint = tint)
+            }
+            Spacer(Modifier.width(7.dp))
+            Text(if (confirm) "取消" else state.label, fontSize = 13.sp, color = tint, fontWeight = FontWeight.Medium)
+        }
+        if (showClear) {
+            val tint = if (confirm) { if (p.isDark) Color(0xFFFF9090) else Color(0xFFB33838) } else p.inkSecondary
+            Row(Modifier.heightIn(min = 48.dp).clip(shape)
+                .border(1.dp, if (confirm) tint.copy(alpha = 0.42f) else p.hairline, shape)
+                .clickable(enabled = canClear, role = Role.Button, onClick = erase)
+                .padding(horizontal = if (confirm) 12.dp else 16.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                Icon(LinDoIcons.Trash, if (confirm) null else "清除网络记忆", Modifier.size(16.dp),
+                    tint = if (canClear) tint else p.inkTertiary)
+                if (confirm) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(RouteAction.CONFIRM.label, fontSize = 13.sp, color = tint)
+                }
+            }
+        }
     }
 }

@@ -85,6 +85,7 @@ class NotificationJumpAndSessionExpiryTest {
                 waitUntil(timeoutMillis = 10_000L) {
                     edt { onAllNodesWithContentDescription("有未读聊天", useUnmergedTree = true).fetchSemanticsNodes().size == 2 }
                 }
+                captureVerificationScreenshot("phone-messages-chat-unread")
             }
         } finally {
             isAndroidRuntimeOverrideForTest = originalPlatform

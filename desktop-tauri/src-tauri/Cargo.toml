@@ -1,6 +1,6 @@
 [package]
 name = "lindo-desktop"
-version = "1.1.61"
+version = "1.1.64"
 description = "Lindo — Native-Grade High-Performance Linux.do Desktop Client"
 authors = ["Lindo Community"]
 edition = "2021"
@@ -12,6 +12,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2.6", features = [] }
 cc = "1.2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [dependencies]
 tauri = { version = "2.11", features = ["macos-private-api", "tray-icon", "image-png"] }
@@ -34,10 +37,10 @@ log = "0.4"
 lindo_ech = { path = "../../native-ech" }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json", "system-proxy"] }
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "system-proxy"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.18"

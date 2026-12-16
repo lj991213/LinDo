@@ -295,6 +295,13 @@ class TurnstileAndQrLoginTest {
         }
         assertTrue(draftOutcome.isFailure)
 
+        assertEquals(1, recordedCalls.size, "the rejected mark-read must pause the following background delete")
+        assertTrue(LinuxDoRepository.isBackgroundChallengeCooldownActive())
+        LinuxDoRepository.clearBackgroundChallengeCooldown(force = true)
+        assertTrue(runCatching {
+            LinuxDoRepository.deleteCloudDraft(draftKey = "topic_42", sequence = 3, background = true)
+        }.isFailure)
+        assertEquals(2, recordedCalls.size, "after cooldown one explicit delete reaches the bridge")
         val notifCall = recordedCalls.firstOrNull { it.first.contains("/notifications/mark-read.json") }
         assertNotNull(notifCall)
         assertEquals("PUT", notifCall.second)

@@ -3,10 +3,40 @@ package do_.linux.lindo.core.update
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AppUpdateManagerTest {
+    @Test
+    fun plain403BacksOffOnlyTheRejectedReleaseLookup() {
+        val checks = ReleaseCheckBackoff()
+        val latest = AppUpdateManager.GITHUB_LATEST_RELEASE_API
+        val beta = AppUpdateManager.GITHUB_RELEASES_LIST_API
+        val error = checks.reject(latest, 403, null, "31", "3600", 1000L)
+        assertEquals(60_000L, error.waitMs)
+        assertTrue(AppUpdateManager.checkFailureLabel(error, "").contains("GitHub 403"))
+        checks.check(beta, 2000L)
+        assertFailsWith<ReleaseCheckBackoff.Rejected> { checks.check(latest, 60999L) }
+        checks.check(latest, 61000L)
+    }
+
+    @Test
+    fun exhaustedQuotaAndRetryHintsStayOnTheReleaseApiOrigin() {
+        val checks = ReleaseCheckBackoff()
+        val latest = AppUpdateManager.GITHUB_LATEST_RELEASE_API
+        val beta = AppUpdateManager.GITHUB_RELEASES_LIST_API
+        val now = 1_770_000_000_000L
+        val error = checks.reject(beta, 403, "0", "0", "1770000008", now)
+        assertEquals(8_000L, error.waitMs)
+        checks.check("https://linux.do/latest.json", now)
+        assertFailsWith<ReleaseCheckBackoff.Rejected> { checks.check(latest, now + 7999) }
+        checks.check(latest, now + 8000)
+        assertEquals(15_000L, checks.reject(latest, 429, "15", "7", "3600", now + 8000).waitMs)
+        assertFailsWith<ReleaseCheckBackoff.Rejected> { checks.check(beta, now + 22000) }
+        checks.check(beta, now + 23000)
+    }
+
     @Test
     fun parseGithubReleaseDirectlyFromStandardAssetsAndDigest() {
         val newerBuild = LinDoDiagnosticLogger.APP_BUILD + 3

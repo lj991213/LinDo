@@ -1,3 +1,4 @@
+import type { GuestTarget } from "../lib/guestAndLinks";
 import { MascotIllustration } from "./MascotIllustration";
 import { useUiVisualMode } from "../lib/uiVisualMode";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -5,7 +6,7 @@ import { createPortal } from "react-dom";
 import readingMascot from "../assets/lindo_mascot_reading.png?url";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { usePaneHeader } from "../lib/usePaneHeader";
-import { isImeComposingEvent } from "../lib/imeGuard";
+import { isImeComposingEvent, matchesShortcutKey } from "../lib/imeGuard";
 import { resolveEffectiveViewedFloor } from "../lib/topicReadState";
 import {
   LinDoCategoryBadge,
@@ -18,6 +19,9 @@ import type {
   GrantedBadge,
   PostItemModel,
   PostPollModel,
+  ReaderFontFamily,
+  ReaderPaperMode,
+  ReaderWidthMode,
   TopicDetailModel,
   TopicSummary,
   UserProfile,
@@ -49,6 +53,7 @@ import {
   isLotteryTopicTags,
   markManualRetryIntent,
   removePollVote,
+  removeTopicBookmarks,
   sendPostBoost,
   setTopicNotificationLevel,
   SiteError,
@@ -83,6 +88,7 @@ import {
   PmParticipantsBar,
   PostRevisionsModal,
   ReactionUsersModal,
+  ReaderFloorScrubberRail,
   type TopicHeadingItem,
   TopicTocPopover,
 } from "./ReaderEnhancements";
@@ -104,6 +110,18 @@ import {
 } from "./SecondaryScreens";
 
 import { SiteEmojiPicker } from "./SiteEmojiPicker";
+import {
+  ImmersiveReaderTypographyPopover,
+  InlineParentFloorCard,
+  TopicExportModal,
+  TopicMapCard,
+  clampReaderFontStep,
+  normalizeReaderFontFamily,
+  normalizeReaderPaperMode,
+  normalizeReaderWidthMode,
+  resolveImmersivePaperVariables,
+  resolveImmersiveTrackMaxWidth,
+} from "./ReaderModeFeatures";
 import { useLiveTopicReplies } from "../lib/useLiveTopicReplies";
 import {
   type InlineReplyJumpTarget,
@@ -112,6 +130,10 @@ import {
 
 interface TopicReaderPaneProps {
   expandFloorRepliesByDefault?: boolean;
+  flatPostStreamLayout?: boolean;
+  quickSilentBookmark?: boolean;
+  showPostSignatures?: boolean;
+  playAnimatedSignatures?: boolean;
   showExactPostTime?: boolean;
   compactAdjacentReplyQuote?: boolean;
   onViewportScroll?: (topicId: number, scrollTop: number) => void;
@@ -164,13 +186,26 @@ interface TopicReaderPaneProps {
   onSelectTag?: (tag: string) => void;
   onOpenInAppUrl?: (url: string, opts?: { compact?: boolean; appTitle?: string }) => void;
   onPmArchiveChanged?: () => void;
-  onRequestGuestLogin: (title: string, subtitle: string) => void;
+  onRequestGuestLogin: (title: string, subtitle: string, target?: GuestTarget) => void;
   onTriggerVerify: () => void;
   isPinned?: boolean;
   onTogglePin?: () => void;
   cfAttentionNeeded?: boolean;
   onDismissCfAttention?: () => void;
   onFloorSeen: (topicId: number, floor: number) => void;
+  winCaptionInset?: boolean;
+  allowFindShortcut?: boolean;
+  isWideReader?: boolean;
+  readerFontFamily?: ReaderFontFamily;
+  readerFontStep?: number;
+  readerWidthMode?: ReaderWidthMode;
+  readerPaperMode?: ReaderPaperMode;
+  onUpdateReaderTypography?: (patch: {
+    readerFontFamily?: ReaderFontFamily;
+    readerFontStep?: number;
+    readerWidthMode?: ReaderWidthMode;
+    readerPaperMode?: ReaderPaperMode;
+  }) => void;
 }
 
 const REACTION_LABEL_MAP: Record<string, string> = {
@@ -749,6 +784,7 @@ function replaceQuote(quote: HTMLElement, html: string) {
  */
 const MemoizedCookedBody = React.memo<{
   rawHtml: string;
+  inlineReply?: boolean;
   stripPolls: boolean;
   currentTopicId?: number;
   onCookedClick: (e: React.MouseEvent<HTMLDivElement>) => void;
@@ -758,6 +794,7 @@ const MemoizedCookedBody = React.memo<{
 }>(
   ({
     rawHtml,
+    inlineReply,
     stripPolls,
     currentTopicId,
     onCookedClick,
@@ -767,8 +804,8 @@ const MemoizedCookedBody = React.memo<{
   }) => {
     const bodyRef = useRef<HTMLDivElement | null>(null);
     const sanitized = useMemo(
-      () => prepareCookedHtml(rawHtml, { stripPolls, currentTopicId }),
-      [rawHtml, stripPolls, currentTopicId]
+      () => prepareCookedHtml(rawHtml, { stripPolls, currentTopicId, inlineReply }),
+      [rawHtml, stripPolls, currentTopicId, inlineReply]
     );
     useEffect(() => {
       const body = bodyRef.current;
@@ -793,6 +830,7 @@ const MemoizedCookedBody = React.memo<{
   },
   (prev, next) =>
     prev.rawHtml === next.rawHtml &&
+    prev.inlineReply === next.inlineReply &&
     prev.stripPolls === next.stripPolls &&
     prev.currentTopicId === next.currentTopicId &&
     prev.onCookedClick === next.onCookedClick &&
@@ -808,6 +846,123 @@ function ExactFloorTime({ floor, iso }: { floor: number; iso: string }) {
     </span>
   );
 }
+
+const BARE_SIGNATURE_URL_RE = /^(https?:\/\/\S+|\/\/\S+|\/uploads\/\S+)$/i;
+const MD_SIGNATURE_IMG_RE = /^!\[[^\]]*\]\((https?:\/\/[^\s)]+|\/\/[^\s)]+|\/uploads\/[^\s)]+)\)$/i;
+
+function escapeSignatureAttr(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function resolveSignatureUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  if (trimmed.startsWith("/")) return `https://linux.do${trimmed}`;
+  return trimmed;
+}
+
+export function normalizeUserSignatureHtml(rawSignature?: string | null): string {
+  const trimmed = String(rawSignature || "").trim();
+  if (!trimmed) return "";
+  if (!trimmed.includes("<") && BARE_SIGNATURE_URL_RE.test(trimmed)) {
+    const resolved = resolveSignatureUrl(trimmed);
+    return `<img class="lindo-signature-img" src="${escapeSignatureAttr(resolved)}" alt="signature" loading="lazy" decoding="async" />`;
+  }
+  const mdMatch = MD_SIGNATURE_IMG_RE.exec(trimmed);
+  if (mdMatch?.[1]) {
+    const resolved = resolveSignatureUrl(mdMatch[1]);
+    return `<img class="lindo-signature-img" src="${escapeSignatureAttr(resolved)}" alt="signature" loading="lazy" decoding="async" />`;
+  }
+  return trimmed;
+}
+
+const MemoizedPostSignature = React.memo<{
+  rawSignature: string;
+  playAnimated: boolean;
+  currentTopicId?: number;
+  onCookedClick: (e: React.MouseEvent<HTMLDivElement>) => void;
+}>(
+  ({ rawSignature, playAnimated, currentTopicId, onCookedClick }) => {
+    const sigRef = useRef<HTMLDivElement | null>(null);
+    const [inViewport, setInViewport] = useState(true);
+    const sanitized = useMemo(() => {
+      const normalized = normalizeUserSignatureHtml(rawSignature);
+      if (!normalized) return "";
+      return prepareCookedHtml(normalized, { currentTopicId }).trim();
+    }, [rawSignature, currentTopicId]);
+
+    useEffect(() => {
+      const el = sigRef.current;
+      if (!el || !sanitized || typeof IntersectionObserver === "undefined") return;
+      const io = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry) {
+            setInViewport(entry.isIntersecting);
+          }
+        },
+        { rootMargin: "96px 0px" }
+      );
+      io.observe(el);
+      return () => io.disconnect();
+    }, [sanitized]);
+
+    useEffect(() => {
+      const el = sigRef.current;
+      if (!el || !sanitized) return;
+      const cleanupImgs = observeCookedForumImages(el);
+      const syncSvgPlayback = () => {
+        const docVisible = typeof document === "undefined" || !document.hidden;
+        const shouldRun = playAnimated && inViewport && docVisible;
+        el.querySelectorAll("svg").forEach((svg) => {
+          try {
+            const animSvg = svg as SVGSVGElement & {
+              pauseAnimations?: () => void;
+              unpauseAnimations?: () => void;
+            };
+            if (!shouldRun) {
+              animSvg.pauseAnimations?.();
+            } else {
+              animSvg.unpauseAnimations?.();
+            }
+          } catch {
+            // ignore SVG SMIL API absence in jsdom
+          }
+        });
+      };
+      syncSvgPlayback();
+      document.addEventListener("visibilitychange", syncSvgPlayback);
+      return () => {
+        document.removeEventListener("visibilitychange", syncSvgPlayback);
+        cleanupImgs();
+      };
+    }, [sanitized, playAnimated, inViewport]);
+
+    if (!sanitized) return null;
+    const effectivePlay = playAnimated && inViewport;
+    return (
+      <div
+        ref={sigRef}
+        data-post-signature="1"
+        data-sig-offscreen={inViewport ? undefined : "1"}
+        onClick={onCookedClick}
+        className={`lindo-post-signature${effectivePlay ? "" : " lindo-post-signature--static"}`}
+        dangerouslySetInnerHTML={{ __html: sanitized }}
+      />
+    );
+  },
+  (prev, next) =>
+    prev.rawSignature === next.rawSignature &&
+    prev.playAnimated === next.playAnimated &&
+    prev.currentTopicId === next.currentTopicId &&
+    prev.onCookedClick === next.onCookedClick
+);
 
 function ToolbarTopicTitle({ title }: { title: string }) {
   const [expanded, setExpanded] = useState(false);
@@ -828,6 +983,10 @@ function ToolbarTopicTitle({ title }: { title: string }) {
 
 export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   expandFloorRepliesByDefault = false,
+  flatPostStreamLayout = false,
+  quickSilentBookmark = false,
+  showPostSignatures = true,
+  playAnimatedSignatures = true,
   showExactPostTime = false,
   compactAdjacentReplyQuote = true,
   onViewportFloor,
@@ -884,6 +1043,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   cfAttentionNeeded = false,
   onDismissCfAttention,
   onFloorSeen,
+  winCaptionInset = true,
+  allowFindShortcut = true,
+  isWideReader,
+  readerFontFamily,
+  readerFontStep,
+  readerWidthMode,
+  readerPaperMode,
+  onUpdateReaderTypography,
 }) => {
   const { hideMascot } = useUiVisualMode();
   const onOpenComposer = useCallback(
@@ -1201,6 +1368,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     (highest, post) => Math.max(highest, post.postNumber),
     Math.max(postCount, detail?.highestPostNumber ?? 0, summary?.highestPostNumber ?? 0)
   ), [postCount, detail?.posts, detail?.highestPostNumber, summary?.highestPostNumber]);
+  const lastFloorRef = useRef(lastFloor);
+  lastFloorRef.current = lastFloor;
   const jumpSequence = useRef(0);
   const [pendingScroll, setPendingScroll] = useState<{
     floor: number;
@@ -1507,9 +1676,97 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     postId: number;
     initialReactionId?: string | null;
   } | null>(null);
-  const [bookmarkModalPost, setBookmarkModalPost] = useState<PostItemModel | null>(null);
+  const [bookmarkModalTarget, setBookmarkModalTarget] = useState<{
+    postId: number;
+    postNumber: number;
+    bookmarkableType: "Post" | "Topic";
+    isTopicLevel?: boolean;
+    isCurrentlyBookmarked?: boolean;
+    existingBookmarkId?: number | null;
+    initialName?: string | null;
+    initialReminderAt?: string | null;
+    postSnapshot?: PostItemModel | null;
+  } | null>(null);
   const [tocOpen, setTocOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
+  const [immersiveMode, setImmersiveMode] = useState(false);
+  const [immersivePopoverOpen, setImmersivePopoverOpen] = useState(false);
+  const [immersiveAnchorRect, setImmersiveAnchorRect] = useState<{
+    top: number;
+    right: number;
+  } | null>(null);
+  const immersiveTypographyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [expandedParentByPostId, setExpandedParentByPostId] = useState<Record<number, boolean>>({});
+  const [localReaderPrefs, setLocalReaderPrefs] = useState<{
+    readerFontFamily: ReaderFontFamily;
+    readerFontStep: number;
+    readerWidthMode: ReaderWidthMode;
+    readerPaperMode: ReaderPaperMode;
+  }>({
+    readerFontFamily: "sans",
+    readerFontStep: 0,
+    readerWidthMode: "standard",
+    readerPaperMode: "theme",
+  });
+
+  const effectiveReaderFontFamily = normalizeReaderFontFamily(
+    readerFontFamily ?? localReaderPrefs.readerFontFamily
+  );
+  const effectiveReaderFontStep = clampReaderFontStep(
+    readerFontStep ?? localReaderPrefs.readerFontStep
+  );
+  const effectiveReaderWidthMode = normalizeReaderWidthMode(
+    readerWidthMode ?? localReaderPrefs.readerWidthMode
+  );
+  const effectiveReaderPaperMode = normalizeReaderPaperMode(
+    readerPaperMode ?? localReaderPrefs.readerPaperMode
+  );
+
+  const handleUpdateReaderTypography = useCallback(
+    (patch: {
+      readerFontFamily?: ReaderFontFamily;
+      readerFontStep?: number;
+      readerWidthMode?: ReaderWidthMode;
+      readerPaperMode?: ReaderPaperMode;
+    }) => {
+      setLocalReaderPrefs((prev) => ({
+        readerFontFamily:
+          patch.readerFontFamily !== undefined
+            ? normalizeReaderFontFamily(patch.readerFontFamily)
+            : prev.readerFontFamily,
+        readerFontStep:
+          patch.readerFontStep !== undefined
+            ? clampReaderFontStep(patch.readerFontStep)
+            : prev.readerFontStep,
+        readerWidthMode:
+          patch.readerWidthMode !== undefined
+            ? normalizeReaderWidthMode(patch.readerWidthMode)
+            : prev.readerWidthMode,
+        readerPaperMode:
+          patch.readerPaperMode !== undefined
+            ? normalizeReaderPaperMode(patch.readerPaperMode)
+            : prev.readerPaperMode,
+      }));
+      onUpdateReaderTypography?.(patch);
+    },
+    [onUpdateReaderTypography]
+  );
+
+  const openImmersiveTypographyPopover = useCallback((btnEl?: HTMLElement | null) => {
+    const node = btnEl ?? immersiveTypographyBtnRef.current;
+    if (node && typeof window !== "undefined") {
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        setImmersiveAnchorRect({
+          top: rect.bottom + 8,
+          right: Math.max(12, window.innerWidth - rect.right),
+        });
+      }
+    }
+    setImmersivePopoverOpen((v) => !v);
+  }, []);
+
   const [footnotePopover, setFootnotePopover] = useState<{
     html: string;
     targetId: string;
@@ -1521,24 +1778,53 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   }, [detail?.posts]);
 
   useEffect(() => {
-    const onFindKey = (e: KeyboardEvent) => {
-      if (!summary?.id) return;
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+    const onReaderKey = (e: KeyboardEvent) => {
+      if (!summary?.id || !allowFindShortcut) return;
+      if (isImeComposingEvent(e)) return;
+      if (
+        e.ctrlKey &&
+        e.altKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        matchesShortcutKey(e, "r", "KeyR")
+      ) {
+        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const activeTag = (activeEl?.tagName || "").toUpperCase();
+        if (activeTag === "TEXTAREA" || activeTag === "INPUT" || activeEl?.isContentEditable) {
+          return;
+        }
+        e.preventDefault();
+        setImmersiveMode((prev) => {
+          const next = !prev;
+          if (!next) setImmersivePopoverOpen(false);
+          return next;
+        });
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && matchesShortcutKey(e, "f", "KeyF")) {
+        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
         // Don't hijack Find inside an open ComposerModal / input overlay
-        const activeTag = (document.activeElement?.tagName || "").toUpperCase();
-        if (activeTag === "TEXTAREA") return;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const activeTag = (activeEl?.tagName || "").toUpperCase();
+        if (activeTag === "TEXTAREA" || activeEl?.isContentEditable) return;
+        if (activeTag === "INPUT" && !activeEl?.closest("[data-in-topic-find='1']")) return;
         e.preventDefault();
         setFindOpen(true);
+        if (activeEl?.closest("[data-in-topic-find='1']") && activeEl instanceof HTMLInputElement) {
+          activeEl.select();
+        }
       }
     };
-    window.addEventListener("keydown", onFindKey);
-    return () => window.removeEventListener("keydown", onFindKey);
-  }, [summary?.id]);
+    window.addEventListener("keydown", onReaderKey);
+    return () => window.removeEventListener("keydown", onReaderKey);
+  }, [summary?.id, allowFindShortcut]);
 
   const visibleFloorRef = useRef(1);
   const viewportFloorCallback = useRef(onViewportFloor);
   viewportFloorCallback.current = onViewportFloor;
   const floorBadgeTextRef = useRef<HTMLSpanElement | null>(null);
+  const floorScrubberThumbRef = useRef<HTMLDivElement | null>(null);
   const selectionQuoteRef = useRef(selectionQuote);
   selectionQuoteRef.current = selectionQuote;
   const detailRef = useRef(detail);
@@ -2074,10 +2360,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     setReturnFloor(null);
     setTocOpen(false);
     setFindOpen(false);
+    setImmersivePopoverOpen(false);
+    setExportModalOpen(false);
+    setExpandedParentByPostId({});
     setFootnotePopover(null);
     setRevisionModal(null);
     setReactionUsersModal(null);
-    setBookmarkModalPost(null);
+    setBookmarkModalTarget(null);
     visibleFloorRef.current = 1;
     setCurrentVisibleFloor(1);
     activeJumpTargetFloorRef.current = targetFloorRef.current;
@@ -2215,8 +2504,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         visibleFloorRef.current = resolvedFloor;
         setCurrentVisibleFloor(resolvedFloor);
         if (floorBadgeTextRef.current) {
-          const clamped = Math.min(Math.max(1, resolvedFloor), lastFloor);
-          floorBadgeTextRef.current.textContent = `${clamped} / ${lastFloor} 楼`;
+          const totalFloors = lastFloorRef.current;
+          const clamped = Math.min(Math.max(1, resolvedFloor), totalFloors);
+          floorBadgeTextRef.current.textContent = `${clamped} / ${totalFloors} 楼`;
         }
         if (highlightTargetFloor) {
           triggerFloorFlash(detail.id, resolvedFloor);
@@ -2234,6 +2524,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       visibleFloorRef.current = initialFloor;
       setCurrentVisibleFloor(initialFloor);
     }
+  // Do NOT include `lastFloor` in these deps: live replies, tail refreshes, and
+  // background feed updates increment `lastFloor` while the user is reading, which
+  // would otherwise re-run this initial-position effect and yank scrollTop back to #1.
   }, [
     detail?.id,
     targetFloor,
@@ -2241,7 +2534,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     focusTargetFooter,
     targetJumpNonce,
     resumeScrollTop,
-    lastFloor,
     alignFloorElement,
     attachJumpSettleWatch,
     cancelActiveJumpWatch,
@@ -2256,6 +2548,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       !container ||
       !detail ||
       !targetInlineReply ||
+      flatPostStreamLayout ||
       onlyOpFilter ||
       summaryFilter ||
       targetInlineReply.topicId !== detail.id ||
@@ -2385,9 +2678,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
   // Keep imperative 144Hz floor badge text strictly synchronized with topic switches, jumps & refreshes
   useLayoutEffect(() => {
-    if (!floorBadgeTextRef.current) return;
     const cur = Math.min(Math.max(1, visibleFloorRef.current || currentVisibleFloor || 1), lastFloor);
-    floorBadgeTextRef.current.textContent = `${cur} / ${lastFloor} 楼`;
+    if (floorBadgeTextRef.current) {
+      floorBadgeTextRef.current.textContent = `${cur} / ${lastFloor} 楼`;
+    }
+    if (floorScrubberThumbRef.current) {
+      const ratio = lastFloor > 1 ? (cur - 1) / (lastFloor - 1) : 0;
+      floorScrubberThumbRef.current.style.top = `${Math.min(100, Math.max(0, ratio * 100))}%`;
+    }
   }, [currentVisibleFloor, lastFloor, detail?.id, summary?.id]);
 
   // Keep scroll-effect callback props in refs so unrelated parent re-renders (`setReadFloors`, etc.)
@@ -2508,6 +2806,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         visibleFloorRef.current = bestFloor;
         if (floorBadgeTextRef.current) {
           floorBadgeTextRef.current.textContent = `${bestFloor} / ${lastFloor} 楼`;
+        }
+        if (floorScrubberThumbRef.current) {
+          const ratio = lastFloor > 1 ? (bestFloor - 1) / (lastFloor - 1) : 0;
+          floorScrubberThumbRef.current.style.top = `${Math.min(100, Math.max(0, ratio * 100))}%`;
         }
       }
 
@@ -3012,6 +3314,126 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     retryAt,
   });
 
+  const handleOpenTopicMapLink = useCallback(
+    (rawHref: string, hintTitle?: string) => {
+      const {
+        onInspectUser: inspectUser,
+        onNavigateTopicLink: navigateTopicLink,
+        onSelectCategory: selectCategory,
+        onSelectTag: selectTag,
+        onOpenInAppUrl: openInAppUrl,
+      } = cookedClickCallbacksRef.current;
+      const parsed = parseInternalForumLink(rawHref, null);
+      const cleanTitle = (hintTitle || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      if (parsed) {
+        if (parsed.kind === "topic") {
+          if (parsed.topicId === summary?.id && parsed.postNumber && parsed.postNumber > 0) {
+            jumpToFloorRef.current(parsed.postNumber, 1);
+          } else {
+            navigateTopicLink(
+              parsed.topicId,
+              parsed.postNumber,
+              cleanTitle && !/^https?:\/\//i.test(cleanTitle) ? cleanTitle : undefined,
+              1
+            );
+          }
+          return;
+        }
+        if (parsed.kind === "post") {
+          void fetchPostLocationById(parsed.postId).then((loc) => {
+            if (loc) {
+              if (loc.topicId === summary?.id && loc.postNumber > 0) {
+                jumpToFloorRef.current(loc.postNumber, 1);
+              } else {
+                navigateTopicLink(
+                  loc.topicId,
+                  loc.postNumber,
+                  cleanTitle && !/^https?:\/\//i.test(cleanTitle) ? cleanTitle : loc.title,
+                  1
+                );
+              }
+            } else if (openInAppUrl) {
+              openInAppUrl(rawHref);
+            } else {
+              openUrl(rawHref);
+            }
+          });
+          return;
+        }
+        if (parsed.kind === "user") {
+          inspectUser(parsed.username);
+          return;
+        }
+        if (parsed.kind === "category" && selectCategory) {
+          selectCategory(parsed.categoryId, parsed.slug);
+          return;
+        }
+        if (parsed.kind === "tag" && selectTag) {
+          selectTag(parsed.tag);
+          return;
+        }
+      }
+      const assessment = classifyExternalUrl(rawHref, hintTitle);
+      if (assessment.tier === "BLOCKED") {
+        setToastMsg(assessment.riskReason || "已拦截不安全的跳转链接");
+        return;
+      }
+      if (assessment.tier === "INTERNAL") {
+        if (assessment.hostname === "mailto") {
+          openUrl(assessment.normalizedUrl);
+        } else if (openInAppUrl) {
+          const compact = isCompactForumPanelUrl(assessment.normalizedUrl);
+          openInAppUrl(assessment.normalizedUrl, compact ? { compact: true } : undefined);
+        } else {
+          openUrl(assessment.normalizedUrl);
+        }
+        return;
+      }
+      if (assessment.tier === "TRUSTED") {
+        openUrl(assessment.normalizedUrl);
+        return;
+      }
+      setPendingExternalLink(assessment);
+    },
+    [summary?.id]
+  );
+
+  const handleToggleFlatParentPreview = useCallback(
+    (postId: number, targetFloor: number) => {
+      const topicId = detailRef.current?.id ?? summary?.id ?? 0;
+      const willOpen = !expandedParentByPostId[postId];
+      setExpandedParentByPostId((prev) => ({
+        ...prev,
+        [postId]: willOpen,
+      }));
+      if (!willOpen || !topicId || targetFloor <= 0) return;
+      if (postsByFloor.has(targetFloor)) return;
+      setLoadingParentFloors((prev) => {
+        if (prev.has(targetFloor)) return prev;
+        const next = new Set(prev);
+        next.add(targetFloor);
+        return next;
+      });
+      void fetchPostByNumber(topicId, targetFloor, knownAuthorBadgesRef.current)
+        .then((fetched) => {
+          if (!fetched || activeTopicIdRef.current !== topicId) return;
+          setResolvedParentMap((prev) =>
+            prev[targetFloor] ? prev : { ...prev, [targetFloor]: fetched }
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          setLoadingParentFloors((prev) => {
+            if (!prev.has(targetFloor)) return prev;
+            const next = new Set(prev);
+            next.delete(targetFloor);
+            return next;
+          });
+        });
+    },
+    [expandedParentByPostId, postsByFloor, summary?.id]
+  );
+
   if (!summary) {
     return (
       <main
@@ -3144,7 +3566,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     detail?.categoryName || summary.categoryName || "",
     detail?.categoryColorHex || summary.categoryColorHex
   );
-  const firstPost = detail?.posts.find((p) => p.postNumber === 1) ?? detail?.posts[0];
+  const firstPost = detail?.posts.find((p) => p.postNumber === 1) ?? null;
+  const resolvedTopPostId = firstPost?.id ?? detail?.streamIds?.[0] ?? 0;
+  const resolvedTopBookmarkId = firstPost?.bookmarkId ?? detail?.bookmarkId ?? null;
+  const isTopTopicBookmarked = Boolean(
+    firstPost?.bookmarked || detail?.bookmarked || (resolvedTopBookmarkId && resolvedTopBookmarkId > 0)
+  );
   const opAuthorUsername = (
     opFloorPost?.username ||
     detail?.opUsername ||
@@ -3228,14 +3655,26 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const isPrivateMessage = detail?.archetype === "private_message";
   const readerLabel = isPrivateMessage ? "私信" : summaryFilter ? "热门回复" : "话题";
 
+  const handleQuickJumpToTop = () => {
+    setReturnFloor(null);
+    if (detail?.posts.some((p) => p.postNumber === 1) && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTo({ top: 0, behavior: "smooth" });
+    } else {
+      void jumpToFloor(1, undefined, true);
+    }
+  };
+
   const topBar = (
-    <div ref={header.ref} className="sticky top-0 z-20">
+    <div
+      ref={header.ref}
+      onMouseDown={handleTitlebarMouseDown}
+      className={`lindo-reader-top-scrim ${winCaptionInset ? "lindo-win-reader-header " : ""}sticky top-0 z-20`}
+    >
       <header
-        onMouseDown={handleTitlebarMouseDown}
         className="lindo-reader-header-track flex items-center justify-between gap-2 px-3 py-1.5"
         style={{ maxWidth: "940px" }}
       >
-        <div className="lindo-glass-pill flex min-h-9 min-w-0 flex-1 items-center gap-2 px-3" style={{ borderRadius: 18 }}>
+        <div className={`lindo-glass-pill flex min-h-9 min-w-0 ${onCloseTopic || headlineAboveToolbar ? "flex-1 " : "max-w-full "}items-center gap-2 px-3`} style={{ borderRadius: 18 }}>
           {onToggleFeedCollapse && (
             <button
               type="button"
@@ -3244,7 +3683,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               aria-label={feedCollapsed ? "展开左侧列表" : "收起左侧列表"}
               aria-pressed={feedCollapsed}
               className="lindo-no-drag lindo-reader-close -ml-1 flex h-8 w-8 shrink-0 items-center justify-center"
-              style={feedCollapsed ? { color: "var(--brand-gold)" } : undefined}
             >
               {feedCollapsed ? (
                 <LinDoIcons.PanelLeftOpen size={16} />
@@ -3281,7 +3719,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
           <div
             data-reader-title-region="1"
-            className="no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap pr-2"
+            className={`no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap${onCloseTopic || headlineAboveToolbar ? " pr-1" : ""}`}
           >
             {headlineAboveToolbar && topicTitle && topicTitle !== `话题 #${summary.id}` ? (
               <ToolbarTopicTitle key={summary.id} title={topicTitle} />
@@ -3338,6 +3776,24 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             )}
           </div>
 
+          {headlineAboveToolbar && (
+            <button
+              type="button"
+              data-testid="reader-top-pill-back-to-top"
+              aria-label="回到顶部"
+              title="回到首楼顶部 (#1)"
+              onClick={handleQuickJumpToTop}
+              className="lindo-no-drag lindo-interactive inline-flex h-6 shrink-0 items-center gap-0.5 rounded-full px-2 text-[11.5px] font-medium whitespace-nowrap w-max cursor-pointer"
+              style={{
+                backgroundColor: "var(--subtle-surface)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <LinDoIcons.ChevronUp size={12} />
+              <span>回顶</span>
+            </button>
+          )}
+
           {onCloseTopic && (
             <button
               type="button"
@@ -3367,6 +3823,52 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               }}
             >
               <LinDoIcons.ListBullet size={16} />
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="reader-immersive-toggle"
+            aria-label="沉浸阅读"
+            aria-pressed={immersiveMode}
+            title="沉浸阅读 (Ctrl+Alt+R)"
+            onClick={(e) => {
+              const next = !immersiveMode;
+              setImmersiveMode(next);
+              if (!next) {
+                setImmersivePopoverOpen(false);
+              } else {
+                const rect = e.currentTarget.getBoundingClientRect();
+                if (rect.width > 0 || rect.height > 0) {
+                  setImmersiveAnchorRect({
+                    top: rect.bottom + 8,
+                    right: Math.max(12, window.innerWidth - rect.right),
+                  });
+                }
+              }
+            }}
+            className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
+            style={{
+              color: immersiveMode ? "var(--brand-gold)" : "var(--ink-secondary)",
+            }}
+          >
+            <LinDoIcons.BookOpen size={15.5} />
+          </button>
+          {immersiveMode && (
+            <button
+              ref={immersiveTypographyBtnRef}
+              type="button"
+              data-testid="reader-immersive-typography-btn"
+              aria-label="沉浸阅读排版设置"
+              aria-expanded={immersivePopoverOpen}
+              title="排版与护眼纸色设置"
+              onClick={(e) => openImmersiveTypographyPopover(e.currentTarget)}
+              className="lindo-interactive flex h-7 items-center justify-center rounded-full px-2 text-[11.5px] font-semibold whitespace-nowrap w-max"
+              style={{
+                backgroundColor: immersivePopoverOpen ? "var(--active-chip-bg)" : "var(--subtle-surface)",
+                color: immersivePopoverOpen ? "var(--active-chip-text)" : "var(--ink-primary)",
+              }}
+            >
+              Aa
             </button>
           )}
           <button
@@ -3481,25 +3983,98 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 onRequestGuestLogin("登录后收藏话题", "收藏后可在「我的 · 收藏」随时回看");
                 return;
               }
-              if (!firstPost) return;
+              if (!summary) return;
+              const usePostTarget = resolvedTopPostId > 0;
+              const targetId = usePostTarget ? resolvedTopPostId : summary.id;
+              const targetType: "Post" | "Topic" = usePostTarget ? "Post" : "Topic";
+              if (!quickSilentBookmark) {
+                setBookmarkModalTarget({
+                  postId: targetId,
+                  postNumber: 1,
+                  bookmarkableType: targetType,
+                  isTopicLevel: true,
+                  isCurrentlyBookmarked: isTopTopicBookmarked,
+                  existingBookmarkId: resolvedTopBookmarkId,
+                  initialName: firstPost?.bookmarkName ?? detail?.bookmarkName ?? null,
+                  initialReminderAt:
+                    firstPost?.bookmarkReminderAt ?? detail?.bookmarkReminderAt ?? null,
+                  postSnapshot: firstPost,
+                });
+                return;
+              }
               try {
-                const nextId = await togglePostBookmark(firstPost.id, firstPost.bookmarkId);
-                onAppendPosts(
-                  [{ ...firstPost, bookmarked: Boolean(nextId), bookmarkId: nextId }],
-                  "after"
-                );
+                if (isTopTopicBookmarked && !resolvedTopBookmarkId) {
+                  await removeTopicBookmarks(summary.id);
+                  if (firstPost) {
+                    onAppendPosts(
+                      [
+                        {
+                          ...firstPost,
+                          bookmarked: false,
+                          bookmarkId: null,
+                          bookmarkName: null,
+                          bookmarkReminderAt: null,
+                        },
+                      ],
+                      "after"
+                    );
+                  }
+                  onUpdateDetail?.((prev) => ({
+                    ...prev,
+                    bookmarked: false,
+                    bookmarkId: null,
+                    bookmarkName: null,
+                    bookmarkReminderAt: null,
+                  }));
+                  setToastMsg("已移除书签");
+                  return;
+                }
+                if (!usePostTarget) {
+                  setBookmarkModalTarget({
+                    postId: summary.id,
+                    postNumber: 1,
+                    bookmarkableType: "Topic",
+                    isTopicLevel: true,
+                    isCurrentlyBookmarked: isTopTopicBookmarked,
+                    existingBookmarkId: resolvedTopBookmarkId,
+                    initialName: detail?.bookmarkName ?? null,
+                    initialReminderAt: detail?.bookmarkReminderAt ?? null,
+                    postSnapshot: null,
+                  });
+                  return;
+                }
+                const nextId = await togglePostBookmark(resolvedTopPostId, resolvedTopBookmarkId);
+                if (firstPost) {
+                  onAppendPosts(
+                    [
+                      {
+                        ...firstPost,
+                        bookmarked: Boolean(nextId),
+                        bookmarkId: nextId,
+                        ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
+                      },
+                    ],
+                    "after"
+                  );
+                }
+                onUpdateDetail?.((prev) => ({
+                  ...prev,
+                  bookmarked: Boolean(nextId),
+                  bookmarkId: nextId,
+                  ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
+                }));
                 setToastMsg(nextId ? "已加入书签" : "已移除书签");
               } catch (e: any) {
                 setToastMsg(e?.message || "操作未成功");
               }
             }}
-            title="收藏主帖"
+            title={isTopTopicBookmarked ? "编辑主帖书签" : "收藏主帖"}
             className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
             style={{
-              color: firstPost?.bookmarked ? "var(--brand-gold)" : "var(--ink-secondary)",
+              color: isTopTopicBookmarked ? "var(--brand-gold)" : "var(--ink-secondary)",
             }}
           >
-            {firstPost?.bookmarked ? (
+            {isTopTopicBookmarked ? (
               <LinDoIcons.BookmarkFilled size={17.5} />
             ) : (
               <LinDoIcons.Bookmark size={17.5} />
@@ -3794,6 +4369,41 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
           <button
             type="button"
+            data-testid="reader-more-immersive-btn"
+            aria-pressed={immersiveMode}
+            onClick={(e) => {
+              const next = !immersiveMode;
+              setImmersiveMode(next);
+              setMoreMenuOpen(false);
+              if (!next) {
+                setImmersivePopoverOpen(false);
+              } else {
+                openImmersiveTypographyPopover(e.currentTarget);
+              }
+            }}
+            className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
+            style={{ color: immersiveMode ? "var(--brand-gold)" : "var(--ink-primary)" }}
+          >
+            <LinDoIcons.BookOpen size={14} />
+            <span>{immersiveMode ? "退出沉浸阅读" : "沉浸阅读"}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="reader-more-export-btn"
+            onClick={() => {
+              setMoreMenuOpen(false);
+              setExportModalOpen(true);
+            }}
+            className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
+            style={{ color: "var(--ink-primary)" }}
+          >
+            <LinDoIcons.Download size={14} />
+            <span>导出帖子</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               navigator.clipboard.writeText(`https://linux.do/t/topic/${summary.id}`);
               setCopiedLink(true);
@@ -3844,15 +4454,55 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     </div>
   );
 
+  const immersiveMainStyle: React.CSSProperties = immersiveMode
+    ? resolveImmersivePaperVariables(
+        effectiveReaderPaperMode,
+        effectiveReaderFontFamily,
+        effectiveReaderFontStep
+      )
+    : { backgroundColor: "var(--canvas)" };
+
+  const readerTrackMaxWidth = immersiveMode
+    ? resolveImmersiveTrackMaxWidth(effectiveReaderWidthMode)
+    : "900px";
+
+  const effectiveWideReader =
+    isWideReader ?? (typeof window !== "undefined" ? window.innerWidth >= 860 : true);
+
+  const firstReplyFloor =
+    detail?.posts.find((p) => p.postNumber > 1 && !p.isDeletedTombstone)?.postNumber ?? 2;
+
+  const showJumpToCommentsPill = Boolean(
+    returnFloor === null &&
+      (currentVisibleFloor === 1 ||
+        ((scrollContainerRef.current?.scrollTop ?? 0) <= 24 &&
+          detail?.posts[0]?.postNumber === 1)) &&
+      !isLoading &&
+      !errorMessage &&
+      detail &&
+      (detail.posts.length >= 2 || (!onlyOpFilter && !summaryFilter && postCount >= 2))
+  );
+
   return (
-    <main className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--canvas)" }}>
+    <main
+      data-immersive-reader={immersiveMode ? "true" : "false"}
+      data-reader-paper={immersiveMode ? effectiveReaderPaperMode : undefined}
+      data-reader-font={immersiveMode ? effectiveReaderFontFamily : undefined}
+      data-reader-width={immersiveMode ? effectiveReaderWidthMode : undefined}
+      className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      style={immersiveMainStyle}
+    >
       <div
         ref={scrollContainerRef}
         className="lindo-scroll lindo-reader-scroll relative flex-1 min-h-0"
         style={{ scrollPaddingTop: header.height }}
       >
         {topBar}
-        <div className="isolate mx-auto w-full max-w-[900px] px-5">
+        <div
+          data-testid="reader-content-track"
+          className="isolate mx-auto w-full px-5"
+          style={{ maxWidth: readerTrackMaxWidth }}
+        >
         {/* 话题大标题与元数据区 */}
         <div
           className="pt-3.5 pb-3"
@@ -4225,6 +4875,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               const localChildReplies = directChildRepliesByFloor.get(post.postNumber) ?? [];
               const includeRemoteReplies = !onlyOpFilter && !summaryFilter;
               const forcedInlineReply =
+                !flatPostStreamLayout &&
                 includeRemoteReplies &&
                 targetInlineReply &&
                 detail &&
@@ -4233,9 +4884,11 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 targetInlineReply.nonce !== lastHandledInlineJumpNonceRef.current
                   ? targetInlineReply.replyPost
                   : null;
-              const repliesOpen = forcedInlineReply
-                ? true
-                : (replyExpansion[post.id] ?? expandFloorRepliesByDefault);
+              const repliesOpen = flatPostStreamLayout
+                ? Boolean(replyExpansion[post.id])
+                : forcedInlineReply
+                  ? true
+                  : (replyExpansion[post.id] ?? expandFloorRepliesByDefault);
               const remoteReplies = includeRemoteReplies
                 ? forcedInlineReply
                   ? mergeInlineReplies(expandedRepliesMap[post.id] ?? [], [forcedInlineReply])
@@ -4273,6 +4926,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               const parentPreviewMeta = repliedPost
                 ? extractPostReplyPreview(repliedPost.id, repliedPost.cookedHtml)
                 : null;
+              const parentText = parentPreviewMeta?.firstImageUrl && parentPreviewMeta.snippet === "[图片]"
+                ? "" : parentPreviewMeta?.snippet;
               const isParentPreviewLoading = Boolean(
                 targetReplyFloor && !repliedPost && loadingParentFloors.has(targetReplyFloor)
               );
@@ -4301,15 +4956,17 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 currentUser,
                 topicArchived: isTopicArchived,
               });
-              const canComposeBoost = canShowPostBoostAction({
-                isAuthorized,
-                isOwnPost,
-                isDeletedTombstone: post.isDeletedTombstone,
-                isSmallAction: post.isSmallAction,
-                topicArchived: isTopicArchived,
-                canBoost: post.canBoost,
-                hasMyBoost: Boolean(myBoost),
-              });
+              const canComposeBoost =
+                !immersiveMode &&
+                canShowPostBoostAction({
+                  isAuthorized,
+                  isOwnPost,
+                  isDeletedTombstone: post.isDeletedTombstone,
+                  isSmallAction: post.isSmallAction,
+                  topicArchived: isTopicArchived,
+                  canBoost: post.canBoost,
+                  hasMyBoost: Boolean(myBoost),
+                });
 
               const isReplyFloor = post.postNumber > 1;
               const isLastRenderedPost = postIdx === (detail?.posts.length ?? 1) - 1;
@@ -4318,7 +4975,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 <button
                   type="button"
                   onClick={() => onInspectUser(post.username)}
-                  className="mt-0.5 shrink-0 cursor-pointer transition-opacity hover:opacity-85"
+                  className="lindo-immersive-avatar mt-0.5 shrink-0 cursor-pointer transition-opacity hover:opacity-85"
                 >
                   <AvatarWithFlair
                     username={post.username}
@@ -4457,7 +5114,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
                   {/* 第二行：@handle + 社区头衔 +  Apple 设备机型 + 本楼首次解锁徽章 + 生辰/纪念日 */}
                   {hasSubMetaRow && (
-                    <div className="mt-[1px] flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-tight">
+                    <div className="lindo-immersive-soft-meta mt-[1px] flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-tight">
                       {showDistinctHandle && (
                         <span
                           className="truncate"
@@ -4547,10 +5204,73 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 </>
               );
 
+              const isFlatParentExpanded = Boolean(
+                flatPostStreamLayout && targetReplyFloor && expandedParentByPostId[post.id]
+              );
+
               const floorContentBody = (
                 <>
-                  {/* 回复目标楼层上下文预览卡片（紧邻上一楼且开启精简时仅显示一行轻量提示；否则展示完整上下文摘录卡） */}
-                  {targetReplyFloor && !alreadyQuotedSameFloor && (
+                  {/* 回复目标楼层上下文预览卡片（平铺模式下点击原地向上展开/收起原楼卡片，绝不强跳滚动条；常规模式下紧邻精简或点击跳转） */}
+                  {flatPostStreamLayout && targetReplyFloor ? (
+                    <>
+                      <div className="mt-1">
+                        <button
+                          type="button"
+                          data-testid={`flat-parent-toggle-${post.postNumber}`}
+                          aria-expanded={isFlatParentExpanded}
+                          onClick={() => handleToggleFlatParentPreview(post.id, targetReplyFloor)}
+                          title={
+                            isFlatParentExpanded
+                              ? `收起 #${targetReplyFloor} 楼内容`
+                              : `原地查看 #${targetReplyFloor} 楼内容`
+                          }
+                          className="lindo-interactive inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11.8px] cursor-pointer"
+                          style={{
+                            backgroundColor: isFlatParentExpanded
+                              ? "var(--active-chip-bg)"
+                              : "color-mix(in srgb, var(--subtle-surface) 75%, transparent)",
+                            border: "0.5px solid var(--hairline)",
+                            color: isFlatParentExpanded
+                              ? "var(--active-chip-text)"
+                              : "var(--ink-secondary)",
+                          }}
+                        >
+                          <span aria-hidden="true" className="shrink-0 opacity-85">
+                            ↩
+                          </span>
+                          <span className="truncate font-medium">
+                            @{targetReplyUsername || targetReplyDisplayName || "原楼"}
+                          </span>
+                          <span className="shrink-0 tabular-nums opacity-80">
+                            #{targetReplyFloor}
+                          </span>
+                          {isFlatParentExpanded ? (
+                            <LinDoIcons.ChevronUp size={11} className="shrink-0" />
+                          ) : (
+                            <LinDoIcons.ChevronDown size={11} className="shrink-0" />
+                          )}
+                        </button>
+                      </div>
+                      {isFlatParentExpanded && (
+                        <InlineParentFloorCard
+                          targetFloor={targetReplyFloor}
+                          parentPost={repliedPost}
+                          fallbackUsername={targetReplyUsername}
+                          fallbackDisplayName={targetReplyDisplayName}
+                          fallbackAvatarTemplate={targetReplyAvatar}
+                          isOp={targetReplyIsOp}
+                          isLoading={isParentPreviewLoading}
+                          showExactPostTime={showExactPostTime}
+                          currentTopicId={summary.id}
+                          onInspectUser={onInspectUser}
+                          onCookedClick={handleCookedClick}
+                          onJumpToFloor={() => void jumpToFloor(targetReplyFloor, post.postNumber)}
+                          onCollapse={() => handleToggleFlatParentPreview(post.id, targetReplyFloor)}
+                        />
+                      )}
+                    </>
+                  ) : (
+                    targetReplyFloor && !alreadyQuotedSameFloor && (
                     isCompactAdjacentReplyHint ? (
                       <button
                         type="button"
@@ -4649,14 +5369,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         parentPreviewMeta?.firstImageUrl ||
                         isParentPreviewLoading) && (
                         <div className="mt-0.5 flex items-center justify-between gap-2 pl-[24px]">
-                          <p
+                          {(isParentPreviewLoading || parentText) && <p
                             className="min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.48]"
                             style={{ color: "var(--ink-secondary)" }}
                           >
                             {isParentPreviewLoading
                               ? "正在加载原楼内容…"
-                              : parentPreviewMeta?.snippet || "[图片]"}
-                          </p>
+                              : parentText}
+                          </p>}
                           {parentPreviewMeta?.firstImageUrl && (
                             <ReplyThumbPreview
                               url={parentPreviewMeta.firstImageUrl}
@@ -4668,7 +5388,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                       )}
                     </div>
                     )
-                  )}
+                  ))}
 
                   {/* 正文富文本渲染（独立 Memo 隔离，零楼层悬浮重绘，紧凑清晰阅读节奏） */}
                   <MemoizedCookedBody
@@ -4717,8 +5437,21 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     </div>
                   )}
 
-                  {/* 短评 (Boosts) 展示胶囊区（点击展开作者账号与删除入口，对齐移动端） */}
-                  {post.boosts.length > 0 && (
+                  {!immersiveMode &&
+                    showPostSignatures &&
+                    Boolean(post.userSignature?.trim()) &&
+                    !post.isDeletedTombstone &&
+                    !post.isSmallAction && (
+                      <MemoizedPostSignature
+                        rawSignature={post.userSignature!}
+                        playAnimated={playAnimatedSignatures}
+                        currentTopicId={summary.id}
+                        onCookedClick={handleCookedClick}
+                      />
+                    )}
+
+                  {/* 短评 (Boosts) 展示胶囊区（点击展开作者账号与删除入口，对齐移动端；沉浸阅读下自动隐藏防干扰） */}
+                  {!immersiveMode && post.boosts.length > 0 && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {post.boosts.map((boost) => {
                         const isBoostExpanded = expandedBoostId === boost.id;
@@ -4945,7 +5678,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
                       const quoteThisFloor = () => {
                         if (!isAuthorized) {
-                          onRequestGuestLogin("登录后回复话题", "登录后可引用楼层参与讨论");
+                          onRequestGuestLogin("登录后引用并回复", "登录后回到原楼层", {kind:"reply", topic:summary.id, floor:post.postNumber, post:post.id,
+                            quote: selectionQuote?.post.id === post.id ? selectionQuote.text : extractPostReplyPreview(post.id,post.cookedHtml).snippet.slice(0,180)});
                           return;
                         }
                         const capturedSel =
@@ -4976,17 +5710,50 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         });
                       };
 
+                      const openFloorBookmarkEditor = () => {
+                        setBookmarkModalTarget({
+                          postId: post.id,
+                          postNumber: post.postNumber,
+                          bookmarkableType: "Post",
+                          isTopicLevel: post.postNumber === 1,
+                          isCurrentlyBookmarked: Boolean(post.bookmarked),
+                          existingBookmarkId: post.bookmarkId,
+                          initialName: post.bookmarkName,
+                          initialReminderAt: post.bookmarkReminderAt,
+                          postSnapshot: post,
+                        });
+                      };
+
                       const toggleBookmarkFloor = async () => {
                         if (!isAuthorized) {
                           onRequestGuestLogin("登录后收藏回复", "可在我的书签随时直达该楼层");
                           return;
                         }
+                        if (!quickSilentBookmark) {
+                          openFloorBookmarkEditor();
+                          return;
+                        }
                         try {
                           const nextId = await togglePostBookmark(post.id, post.bookmarkId);
                           onAppendPosts(
-                            [{ ...post, bookmarked: Boolean(nextId), bookmarkId: nextId }],
+                            [
+                              {
+                                ...post,
+                                bookmarked: Boolean(nextId),
+                                bookmarkId: nextId,
+                                ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
+                              },
+                            ],
                             "after"
                           );
+                          if (post.postNumber === 1) {
+                            onUpdateDetail?.((prev) => ({
+                              ...prev,
+                              bookmarked: Boolean(nextId),
+                              bookmarkId: nextId,
+                              ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
+                            }));
+                          }
                           setToastMsg(nextId ? "已收藏该楼层" : "已移除书签");
                         } catch (e: any) {
                           setToastMsg(e?.message || "书签操作失败");
@@ -5210,7 +5977,11 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                           {post.bookmarked && post.postNumber > 1 && (
                             <button
                               type="button"
-                              title="已收藏本楼（点击取消收藏）"
+                              title={
+                                quickSilentBookmark
+                                  ? "已收藏本楼（点击取消收藏）"
+                                  : "已收藏本楼（点击编辑书签）"
+                              }
                               onClick={() => void toggleBookmarkFloor()}
                               className={`lindo-interactive flex ${btnSqCls} items-center justify-center rounded-full`}
                               style={{ color: "var(--brand-gold)" }}
@@ -5307,7 +6078,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                         );
                                         return;
                                       }
-                                      setBookmarkModalPost(post);
+                                        openFloorBookmarkEditor();
                                     }}
                                     className="lindo-interactive flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.8px]"
                                     style={{ color: "var(--ink-primary)" }}
@@ -5499,10 +6270,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                 return;
                               }
                               if (!isAuthorized) {
-                                onRequestGuestLogin(
-                                  "登录后参与回复",
-                                  "登录后即可回复楼主或任意楼层"
-                                );
+                                onRequestGuestLogin(`登录后回复 ${post.postNumber} 楼`, `登录后回到这里，继续回复 @${post.username}。`,
+                                        { kind:"reply", topic:summary.id, floor:post.postNumber, post:post.id });
                                 return;
                               }
                               onOpenComposer({
@@ -5630,12 +6399,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
                                 <MemoizedCookedBody
                                   rawHtml={rep.cookedHtml}
+                                  inlineReply
                                   stripPolls={false}
                                   currentTopicId={summary.id}
                                   onCookedClick={handleCookedClick}
                                   quotePostId={rep.id}
                                   quoteFloor={rep.postNumber}
-                                  className="lindo-cooked lindo-cooked-reply mt-1 text-[13.5px]"
+                                  className="lindo-cooked lindo-cooked-reply lindo-cooked-inline mt-1 text-[13.5px]"
                                 />
 
                                 <div className="mt-1.5 flex items-center justify-end gap-2">
@@ -5750,10 +6520,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                     title={`回复 ${rep.displayName || rep.username} · #${rep.postNumber} 楼`}
                                     onClick={() => {
                                       if (!isAuthorized) {
-                                        onRequestGuestLogin(
-                                          "登录后参与回复",
-                                          "登录后即可回复楼主或任意楼层"
-                                        );
+                                        onRequestGuestLogin(`登录后回复 ${rep.postNumber} 楼`, `登录后回到这里，继续回复 @${rep.username}。`,
+                                        { kind:"reply", topic:summary.id, floor:rep.postNumber, post:rep.id });
                                         return;
                                       }
                                       const repMeta = extractPostReplyPreview(rep.id, rep.cookedHtml);
@@ -5767,6 +6535,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                         replyToAvatarTemplate: rep.avatarTemplate,
                                         replyToAnimatedAvatar: rep.animatedAvatar,
                                         replyToSnippet: repMeta.snippet.slice(0, 180),
+                                        replyToThumbnail: repMeta.firstImageUrl || undefined,
                                       });
                                     }}
                                     className="lindo-interactive inline-flex h-6 w-6 items-center justify-center rounded-full cursor-pointer"
@@ -5910,6 +6679,23 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                       style={{ backgroundColor: "var(--hairline-soft)" }}
                     />
                   )}
+
+                  {post.postNumber === 1 &&
+                    !immersiveMode &&
+                    detail.archetype !== "private_message" && (
+                      <TopicMapCard
+                        topicMap={detail.topicMap}
+                        postsCount={postCount}
+                        views={detail.views ?? summary.views}
+                        likeCount={detail.likeCount ?? summary.likeCount}
+                        fallbackCreatedAt={post.createdAt || summary.createdAt}
+                        fallbackLastPostedAt={
+                          detail.posts[detail.posts.length - 1]?.createdAt || summary.lastPostedAt
+                        }
+                        onInspectUser={onInspectUser}
+                        onOpenLink={handleOpenTopicMapLink}
+                      />
+                    )}
 
                   {post.postNumber === 1 && (postCount > 1 || onlyOpFilter || summaryFilter) ? (
                     <div
@@ -6081,7 +6867,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         type="button"
                         onClick={() => {
                           if (!isAuthorized) {
-                            onRequestGuestLogin("登录后回复话题", "登录后即可参与社区讨论");
+                            onRequestGuestLogin("登录后回复话题", "登录后回到原帖", {kind:"reply",topic:summary.id});
                             return;
                           }
                           onOpenComposer({
@@ -6295,7 +7081,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   setSelectionQuote(null);
                   window.getSelection()?.removeAllRanges();
                   if (!isAuthorized) {
-                    onRequestGuestLogin("登录后引用并回复", "登录后即可摘录帖子段落并发表见解");
+                    onRequestGuestLogin("登录后引用并回复", "登录后回到原楼层", {kind:"reply",topic:summary.id,floor:captured.post.postNumber,post:captured.post.id,quote:captured.text});
                     return;
                   }
                   onOpenComposer({
@@ -6321,18 +7107,47 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           return typeof document !== "undefined" ? createPortal(pill, document.body) : pill;
         })()}
 
+      <ReaderFloorScrubberRail
+        lastFloor={lastFloor}
+        thumbRef={floorScrubberThumbRef}
+        onSelectFloor={(target, mode) => selectFloor(target, mode)}
+        persistentTimeline={
+          flatPostStreamLayout && effectiveWideReader && !immersiveMode
+            ? {
+                currentFloor: currentVisibleFloor,
+                createdAt:
+                  detail?.topicMap?.createdAt || opFloorPost?.createdAt || summary.createdAt,
+                lastPostedAt:
+                  detail?.topicMap?.lastPostedAt ||
+                  detail?.posts[detail.posts.length - 1]?.createdAt ||
+                  summary.lastPostedAt,
+              }
+            : null
+        }
+      />
+
       <div className="pointer-events-none absolute inset-x-4 bottom-3 z-20 mx-auto flex max-w-[900px] items-center justify-end gap-2">
         {liveNotice && !pauseLiveUpdates && (
-          <button type="button" className="lindo-reader-glass pointer-events-auto gap-1 px-3 text-[12px] font-medium"
+          <button type="button" className="lindo-reader-glass pointer-events-auto gap-1 px-3 text-[12px] font-medium whitespace-nowrap w-max"
             onClick={() => void jumpToFloor(liveNotice.first, undefined, false, "nearest")}>
             ↓ {liveNotice.count} 条新回复
+          </button>
+        )}
+        {showJumpToCommentsPill && (
+          <button
+            type="button"
+            data-testid="reader-jump-to-comments-pill"
+            onClick={() => void jumpToFloor(firstReplyFloor, 1, false, "nearest")}
+            className="lindo-reader-glass gap-1 px-3 text-[12px] font-medium whitespace-nowrap w-max"
+          >
+            <span>↓ 直达评论</span>
           </button>
         )}
         {returnFloor !== null && returnFloor !== currentVisibleFloor && (
           <button
             type="button"
             onClick={() => void jumpToFloor(returnFloor, undefined, true)}
-            className="lindo-reader-glass gap-1 px-3 text-[12px] font-medium tabular-nums"
+            className="lindo-reader-glass gap-1 px-3 text-[12px] font-medium tabular-nums whitespace-nowrap w-max"
           >
             <LinDoIcons.Reply size={12.5} />
             <span>返回 #{returnFloor} 楼</span>
@@ -6465,7 +7280,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             disabled={isReplyLocked}
             onClick={() => {
               if (!isAuthorized) {
-                onRequestGuestLogin("登录后回复话题", "登录后即可参与社区讨论");
+                onRequestGuestLogin("登录后回复话题", "登录后回到原帖", {kind:"reply",topic:summary.id});
                 return;
               }
               onOpenComposer({
@@ -6651,36 +7466,81 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
         })()}
 
-      {/* 书签备注与定时提醒弹窗 */}
-      {bookmarkModalPost &&
-        (() => {
-          const modal = (
-            <BookmarkReminderModal
-              postId={bookmarkModalPost.id}
-              postNumber={bookmarkModalPost.postNumber}
-              existingBookmarkId={bookmarkModalPost.bookmarkId}
-              initialName={bookmarkModalPost.bookmarkName}
-              initialReminderAt={bookmarkModalPost.bookmarkReminderAt}
-              onSaved={({ id, name, reminderAt }) => {
-                onAppendPosts(
-                  [
-                    {
-                      ...bookmarkModalPost,
-                      bookmarked: Boolean(id),
-                      bookmarkId: id,
-                      bookmarkName: name,
-                      bookmarkReminderAt: reminderAt,
-                    },
-                  ],
-                  "after"
-                );
-                setToastMsg(id ? (reminderAt ? "已保存书签并设置提醒" : "已保存书签") : "已移除书签");
-              }}
-              onClose={() => setBookmarkModalPost(null)}
-            />
-          );
-          return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
-        })()}
+      {/* 书签备注、标签与定时提醒弹窗（Portal 到 document.body） */}
+      {bookmarkModalTarget && (
+        <BookmarkReminderModal
+          postId={bookmarkModalTarget.postId}
+          postNumber={bookmarkModalTarget.postNumber}
+          bookmarkableType={bookmarkModalTarget.bookmarkableType}
+          topicId={bookmarkModalTarget.isTopicLevel ? summary?.id ?? null : null}
+          isCurrentlyBookmarked={bookmarkModalTarget.isCurrentlyBookmarked}
+          existingBookmarkId={bookmarkModalTarget.existingBookmarkId}
+          initialName={bookmarkModalTarget.initialName}
+          initialReminderAt={bookmarkModalTarget.initialReminderAt}
+          accountUsername={currentUser?.username ?? null}
+          knownBookmarkNames={(detail?.posts ?? [])
+            .map((p) => p.bookmarkName)
+            .concat(detail?.bookmarkName ? [detail.bookmarkName] : [])}
+          onSaved={({ id, name, reminderAt }) => {
+            const snap =
+              bookmarkModalTarget.postSnapshot ??
+              (bookmarkModalTarget.bookmarkableType === "Post"
+                ? detail?.posts.find((p) => p.id === bookmarkModalTarget.postId) ?? null
+                : firstPost);
+            if (snap) {
+              onAppendPosts(
+                [
+                  {
+                    ...snap,
+                    bookmarked: Boolean(id),
+                    bookmarkId: id,
+                    bookmarkName: name,
+                    bookmarkReminderAt: reminderAt,
+                  },
+                ],
+                "after"
+              );
+            }
+            if (bookmarkModalTarget.isTopicLevel || bookmarkModalTarget.postNumber === 1) {
+              onUpdateDetail?.((prev) => ({
+                ...prev,
+                bookmarked: Boolean(id),
+                bookmarkId: id,
+                bookmarkName: name,
+                bookmarkReminderAt: reminderAt,
+              }));
+            }
+            setToastMsg(id ? (reminderAt ? "已保存书签并设置提醒" : "已保存书签") : "已移除书签");
+          }}
+          onClose={() => setBookmarkModalTarget(null)}
+        />
+      )}
+
+      {immersiveMode && immersivePopoverOpen && (
+        <ImmersiveReaderTypographyPopover
+          anchorRect={immersiveAnchorRect}
+          fontFamily={effectiveReaderFontFamily}
+          fontStep={effectiveReaderFontStep}
+          widthMode={effectiveReaderWidthMode}
+          paperMode={effectiveReaderPaperMode}
+          onChange={handleUpdateReaderTypography}
+          onExitImmersive={() => {
+            setImmersivePopoverOpen(false);
+            setImmersiveMode(false);
+          }}
+          onClose={() => setImmersivePopoverOpen(false)}
+        />
+      )}
+
+      {exportModalOpen && (
+        <TopicExportModal
+          summary={summary}
+          detail={detail}
+          opUsername={resolvedTopicOp.username}
+          onNotice={(msg) => setToastMsg(msg)}
+          onClose={() => setExportModalOpen(false)}
+        />
+      )}
 
       {/* 轻提示 Toast */}
       {toastMsg && (

@@ -18,7 +18,6 @@ use tauri::{AppHandle, Emitter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EchRoutingMode {
     SmartAuto,
-    EchPriority,
     SystemDefault,
 }
 
@@ -26,7 +25,6 @@ impl EchRoutingMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             EchRoutingMode::SmartAuto => "smart_auto",
-            EchRoutingMode::EchPriority => "ech_priority",
             EchRoutingMode::SystemDefault => "system_default",
         }
     }
@@ -34,7 +32,7 @@ impl EchRoutingMode {
     pub fn from_pref(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "system_default" => EchRoutingMode::SystemDefault,
-            "smart_auto" | "smart_bypass" | "" => EchRoutingMode::SmartAuto,
+            "smart_auto" | "smart_bypass" | "ech_priority" | "direct_only" => EchRoutingMode::SmartAuto,
             _ => EchRoutingMode::SmartAuto,
         }
     }
@@ -97,6 +95,32 @@ impl NetEnv {
             self.local_ip,
             self.route_iface,
             self.dns_configuration, self.network_identity
+        )
+    }
+
+    /// Stable routing-change signature used by the background network watcher.
+    /// Excludes volatile ARP-table `network_identity` (on Windows `GetIpNetEntry2` ages out every
+    /// 5–15 minutes and flips `Some <-> None`, which previously triggered phantom `NET/NetworkChanged`
+    /// storms, double `sticky_ip` blacklisting, and `/about` reloads with zero real route change).
+    pub fn route_watch_signature(&self) -> String {
+        let proxy_str = self
+            .upstream_proxy
+            .as_ref()
+            .map(|p| p.display_redacted())
+            .or_else(|| self.http_proxy.map(|a| a.to_string()))
+            .unwrap_or_default();
+        let pac_str = self.pac_url.as_deref().unwrap_or("");
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.sys_proxy,
+            proxy_str,
+            pac_str,
+            self.proxy_bypass,
+            self.raw_proxy_server,
+            self.tun_active,
+            self.local_ip,
+            self.route_iface,
+            self.dns_configuration
         )
     }
 
@@ -588,8 +612,102 @@ pub(crate) fn canonicalize_windows_dns_entries(
     parts.join(";")
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_windows_tun_adapter_metadata(if_type: u32, alias: &str, description: &str) -> bool {
+    // Win32 IF_TYPE_TUNNEL = 131, IF_TYPE_PROP_VIRTUAL = 53 (Wintun / WireGuard / Sing-box / Clash TUN).
+    if if_type == 131 || if_type == 53 {
+        return true;
+    }
+    let combined = format!("{} {}", alias.to_ascii_lowercase(), description.to_ascii_lowercase());
+    [
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singtun",
+        "nekoray",
+        "v2ray",
+        "openvpn",
+        "tap-windows",
+        "utun",
+        "meta",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
 #[cfg(target_os = "windows")]
-fn read_windows_dns_configuration() -> String {
+struct WindowsDefaultRouteInfo {
+    guid_braced: Option<String>,
+    is_tun: bool,
+    iface_label: String,
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_default_route_info() -> WindowsDefaultRouteInfo {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetBestRoute, GetIfEntry2, MIB_IF_ROW2, MIB_IPFORWARDROW,
+    };
+
+    let mut route = MIB_IPFORWARDROW::default();
+    let ok_route = unsafe { GetBestRoute(u32::from_ne_bytes([104, 18, 10, 118]), 0, &mut route) == 0 };
+    if !ok_route || route.dwForwardIfIndex == 0 {
+        return WindowsDefaultRouteInfo {
+            guid_braced: None,
+            is_tun: false,
+            iface_label: String::new(),
+        };
+    }
+
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceIndex = route.dwForwardIfIndex;
+    if unsafe { GetIfEntry2(&mut row) } != 0 {
+        return WindowsDefaultRouteInfo {
+            guid_braced: None,
+            is_tun: false,
+            iface_label: String::new(),
+        };
+    }
+
+    let utf16_to_string = |buf: &[u16]| -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_string()
+    };
+    let alias = utf16_to_string(&row.Alias);
+    let description = utf16_to_string(&row.Description);
+    let is_tun = is_windows_tun_adapter_metadata(row.Type, &alias, &description);
+
+    let g = row.InterfaceGuid;
+    let guid_braced = Some(format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    ));
+
+    WindowsDefaultRouteInfo {
+        guid_braced,
+        is_tun,
+        iface_label: if is_tun {
+            "tun".to_string()
+        } else {
+            String::new()
+        },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_dns_configuration(active_iface_guid: Option<&str>) -> String {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
@@ -598,45 +716,49 @@ fn read_windows_dns_configuration() -> String {
     let mut global_dhcp = String::new();
     let mut ifaces = Vec::new();
 
-    for (prefix, path, dhcp_key) in [
-        (
-            "v4",
-            "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-            "DhcpNameServer",
-        ),
-        (
-            "v6",
-            "SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters",
-            "Dhcpv6DNSServers",
-        ),
-    ] {
-        let Ok(params) = hklm.open_subkey(path) else {
-            continue;
-        };
+    // Only inspect IPv4 `Tcpip\Parameters` (and narrow to the active default-route interface GUID
+    // when available) so unrelated Hyper-V / WSL2 / Docker / Bluetooth / IPv6 DHCPv6 lease renewals
+    // never trigger phantom `NET/NetworkChanged` storms on Windows.
+    if let Ok(params) = hklm.open_subkey("SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters") {
         let ns: String = params.get_value("NameServer").unwrap_or_default();
-        let dhcp: String = params.get_value(dhcp_key).unwrap_or_default();
+        let dhcp: String = params.get_value("DhcpNameServer").unwrap_or_default();
         if !ns.trim().is_empty() {
-            if !global_ns.is_empty() {
-                global_ns.push(',');
-            }
             global_ns.push_str(ns.trim());
         }
         if !dhcp.trim().is_empty() {
-            if !global_dhcp.is_empty() {
-                global_dhcp.push(',');
-            }
             global_dhcp.push_str(dhcp.trim());
         }
         if let Ok(ifaces_root) = params.open_subkey("Interfaces") {
-            for sub_res in ifaces_root.enum_keys() {
-                let Ok(sub_name) = sub_res else { continue };
-                let Ok(sub_key) = ifaces_root.open_subkey(&sub_name) else {
-                    continue;
-                };
-                let sub_ns: String = sub_key.get_value("NameServer").unwrap_or_default();
-                let sub_dhcp: String = sub_key.get_value(dhcp_key).unwrap_or_default();
-                if !sub_ns.trim().is_empty() || !sub_dhcp.trim().is_empty() {
-                    ifaces.push((format!("{prefix}:{sub_name}"), sub_ns, sub_dhcp));
+            let mut matched_active = false;
+            if let Some(target_guid) = active_iface_guid {
+                for sub_res in ifaces_root.enum_keys() {
+                    let Ok(sub_name) = sub_res else { continue };
+                    if !sub_name.eq_ignore_ascii_case(target_guid) {
+                        continue;
+                    }
+                    if let Ok(sub_key) = ifaces_root.open_subkey(&sub_name) {
+                        let sub_ns: String = sub_key.get_value("NameServer").unwrap_or_default();
+                        let sub_dhcp: String =
+                            sub_key.get_value("DhcpNameServer").unwrap_or_default();
+                        if !sub_ns.trim().is_empty() || !sub_dhcp.trim().is_empty() {
+                            ifaces.push((format!("v4:{sub_name}"), sub_ns, sub_dhcp));
+                        }
+                        matched_active = true;
+                        break;
+                    }
+                }
+            }
+            if !matched_active {
+                for sub_res in ifaces_root.enum_keys() {
+                    let Ok(sub_name) = sub_res else { continue };
+                    let Ok(sub_key) = ifaces_root.open_subkey(&sub_name) else {
+                        continue;
+                    };
+                    let sub_ns: String = sub_key.get_value("NameServer").unwrap_or_default();
+                    let sub_dhcp: String = sub_key.get_value("DhcpNameServer").unwrap_or_default();
+                    if !sub_ns.trim().is_empty() || !sub_dhcp.trim().is_empty() {
+                        ifaces.push((format!("v4:{sub_name}"), sub_ns, sub_dhcp));
+                    }
                 }
             }
         }
@@ -650,6 +772,7 @@ pub fn detect_net_env() -> NetEnv {
     use winreg::RegKey;
 
     let local_ip = probe_default_route_ipv4();
+    let route_info = probe_windows_default_route_info();
     let mut sys_proxy = false;
     let mut http_proxy = None;
     let mut upstream_proxy = None;
@@ -683,8 +806,8 @@ pub fn detect_net_env() -> NetEnv {
             }
         }
     }
-    let tun_active = is_fake_or_tun_ip(&local_ip);
-    let dns_configuration = read_windows_dns_configuration();
+    let tun_active = is_fake_or_tun_ip(&local_ip) || route_info.is_tun;
+    let dns_configuration = read_windows_dns_configuration(route_info.guid_braced.as_deref());
     NetEnv {
         ipv4_unavailable: local_ip.is_empty(),
         local_ip,
@@ -696,7 +819,11 @@ pub fn detect_net_env() -> NetEnv {
         raw_proxy_server,
         tun_active,
         route_iface: if tun_active {
-            "tun".to_string()
+            if route_info.iface_label.is_empty() {
+                "tun".to_string()
+            } else {
+                route_info.iface_label
+            }
         } else {
             String::new()
         },
@@ -859,13 +986,6 @@ pub fn decide_should_use_ech_with_fallback(
                 (false, false)
             }
         }
-        EchRoutingMode::EchPriority => {
-            if env.tun_active {
-                (false, true)
-            } else {
-                (true, false)
-            }
-        }
     }
 }
 
@@ -879,7 +999,6 @@ pub fn format_status_subtitle(
     mode: EchRoutingMode,
     active: bool,
     env: &NetEnv,
-    vpn_yielded: bool,
     sticky_ip: &str,
 ) -> String {
     if !supported {
@@ -900,9 +1019,6 @@ pub fn format_status_subtitle(
     }
     if env.ipv4_unavailable && !active {
         return "当前没有 IPv4 出站路由 · 跟随系统网络".into();
-    }
-    if mode == EchRoutingMode::EchPriority && vpn_yielded && !active {
-        return "当前 TUN/VPN 全局接管 · 已自动回退至 VPN 通道".to_string();
     }
     if !active {
         return "正在初始化 ECH 通道…".to_string();
@@ -1043,9 +1159,6 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
             if had_running_gateway
                 && (mode_changed || env_changed || prev_gw_route.as_ref() != Some(&effective_route))
             {
-                if should_ech {
-                    lindo_ech::rotate_sticky_ip();
-                }
                 lindo_ech::notify_network_changed();
             }
             #[cfg(target_os = "linux")]
@@ -1072,7 +1185,6 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
                 if had_running_gateway
                     && (mode_changed || prev_gw_route != Some(GatewayRouteMode::EchDirect))
                 {
-                    lindo_ech::rotate_sticky_ip();
                     lindo_ech::notify_network_changed();
                 }
                 #[cfg(target_os = "macos")]
@@ -1083,7 +1195,6 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
         } else if supported {
             if lindo_ech::current_gateway_port() > 0 {
                 lindo_ech::set_gateway_route_mode(build_system_route_for_env(&env));
-                lindo_ech::rotate_sticky_ip();
                 lindo_ech::notify_network_changed();
             }
             #[cfg(target_os = "macos")]
@@ -1130,9 +1241,6 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
             if had_running_gateway
                 && (mode_changed || env_changed || prev_gw_route.as_ref() != Some(&effective_route))
             {
-                if should_ech {
-                    lindo_ech::rotate_sticky_ip();
-                }
                 lindo_ech::notify_network_changed();
             }
         }
@@ -1172,7 +1280,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
     let subtitle = if !last_err.is_empty() && !is_ech_active && should_ech {
         format!("网关异常：{last_err}")
     } else {
-        format_status_subtitle(supported, mode, is_ech_active, &env, vpn_yielded, &sticky_ip)
+        format_status_subtitle(supported, mode, is_ech_active, &env, &sticky_ip)
     };
     let http_proxy_str = env.display_proxy();
     let diag_line = format_diag_line(
@@ -1246,6 +1354,13 @@ fn format_diag_line(
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_route_change_pending() -> bool {
+    let current = detect_net_env().signature();
+    let previous = last_env_sig_lock().lock().unwrap();
+    !previous.is_empty() && *previous != current
+}
+
 pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
     let mode = EchRoutingMode::from_pref(mode_pref);
     let prev = last_snapshot_lock().lock().unwrap().clone();
@@ -1291,7 +1406,7 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
                 Some(GatewayRouteMode::EchDirect)
             );
         let subtitle =
-            format_status_subtitle(prev.supported, mode, is_ech_active, &env, prev.vpn_yielded, &sticky_ip);
+            format_status_subtitle(prev.supported, mode, is_ech_active, &env, &sticky_ip);
         let http_proxy_str = env.display_proxy();
         let diag_line = format_diag_line(
             mode,
@@ -1327,6 +1442,18 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
     } else {
         reconcile_with_mode(mode)
     }
+}
+
+/// Coarse, point-in-time signals only. No IP, proxy credentials, or host names.
+pub(crate) fn diagnostic_route() -> Option<String> {
+    let snap = last_snapshot_lock().lock().unwrap();
+    if !snap.supported {
+        return None;
+    }
+    Some(format!(
+        "mode={},gateway={},proxyOrVpn={},tun={},fakeIp={}",
+        snap.mode, snap.active, snap.proxy_or_vpn_active, snap.tun_active, snap.upstream_fake_ip
+    ))
 }
 
 pub fn current_snapshot() -> EchDesktopSnapshot {
@@ -1434,18 +1561,13 @@ mod tests {
             (false, false)
         );
 
-        assert_eq!(
-            decide_should_use_ech(EchRoutingMode::EchPriority, &direct_env),
-            (true, false)
-        );
-        assert_eq!(
-            decide_should_use_ech(EchRoutingMode::EchPriority, &sys_proxy_env),
-            (true, false)
-        );
-        assert_eq!(
-            decide_should_use_ech(EchRoutingMode::EchPriority, &tun_env),
-            (false, true)
-        );
+        for pref in ["ech_priority", "direct_only", " ECH_PRIORITY "] {
+            let mode = EchRoutingMode::from_pref(pref);
+            assert_eq!(mode.as_str(), "smart_auto");
+            assert_eq!(decide_should_use_ech(mode, &direct_env), (true, false));
+            assert_eq!(decide_should_use_ech(mode, &sys_proxy_env), (false, false));
+            assert_eq!(decide_should_use_ech(mode, &tun_env), (false, false));
+        }
 
         assert_eq!(
             decide_should_use_ech(EchRoutingMode::SystemDefault, &direct_env),
@@ -1482,11 +1604,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_status_subtitle(true, EchRoutingMode::SmartAuto, false, &env, false, ""),
+            format_status_subtitle(true, EchRoutingMode::SmartAuto, false, &env, ""),
             "检测到代理/VPN · 已自动使用代理通道（关闭代理后自动启用直连）"
         );
         assert_eq!(
-            format_status_subtitle(true, EchRoutingMode::EchPriority, true, &env, false, "104.16.132.229"),
+            format_status_subtitle(true, EchRoutingMode::SmartAuto, true, &NetEnv { sys_proxy: false, ..env }, "104.16.132.229"),
             "已开启直连 (en0 · 固定边缘 104.16.132.229)"
         );
     }
@@ -1680,6 +1802,32 @@ mod tests {
             ..Default::default()
         };
         assert_ne!(env1.signature(), env2.signature());
+        assert_ne!(env1.route_watch_signature(), env2.route_watch_signature());
+
+        // Volatile ARP gateway_identity changes must NOT perturb route_watch_signature (prevents
+        // phantom Windows NET/NetworkChanged storms every 5-15 minutes when ARP ages out).
+        let env_arp_a = NetEnv {
+            local_ip: "192.168.1.15".to_string(),
+            network_identity: "7:[aa, bb, cc, dd, ee, ff]".to_string(),
+            ..Default::default()
+        };
+        let env_arp_b = NetEnv {
+            local_ip: "192.168.1.15".to_string(),
+            network_identity: String::new(),
+            ..Default::default()
+        };
+        assert_ne!(env_arp_a.signature(), env_arp_b.signature());
+        assert_eq!(env_arp_a.route_watch_signature(), env_arp_b.route_watch_signature());
+
+        // Windows TUN adapter detection covers Wintun/WireGuard/Tailscale/Sing-box/Clash/OpenVPN
+        // without flagging standard Ethernet/Wi-Fi adapters.
+        assert!(is_windows_tun_adapter_metadata(131, "Ethernet", "Tunnel"));
+        assert!(is_windows_tun_adapter_metadata(53, "Meta", "Wintun Userspace Tunnel"));
+        assert!(is_windows_tun_adapter_metadata(6, "WireGuard", "WireGuard Tunnel"));
+        assert!(is_windows_tun_adapter_metadata(6, "Tailscale", "Tailscale Tunnel"));
+        assert!(is_windows_tun_adapter_metadata(6, "sing-box", "singtun"));
+        assert!(!is_windows_tun_adapter_metadata(6, "Ethernet", "Intel(R) Ethernet Controller I225-V"));
+        assert!(!is_windows_tun_adapter_metadata(71, "WLAN", "Intel(R) Wi-Fi 6E AX211"));
     }
 
     #[cfg(target_os = "macos")]
@@ -1690,4 +1838,32 @@ mod tests {
         }
         assert_eq!(unsafe { lindo_macos_test_dns_digest_safety() }, 0);
     }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+#[ignore = "Run on an isolated Windows runner with scripts/windows-proxy-lab"]
+fn windows_loopback_webview() {
+    use std::process::Command;
+    let lab = std::path::PathBuf::from(std::env::var_os("LINDO_WIN_LAB").unwrap());
+    let env = NetEnv {
+        sys_proxy: true,
+        upstream_proxy: parse_upstream_proxy("127.0.0.1:10808"),
+        proxy_bypass: "localhost;127.*;10.*;192.168.*;<local>".to_string(),
+        ..Default::default()
+    };
+    let (cert, key) = lindo_ech::ca::generate_root_ca_pem().unwrap();
+    let port = lindo_ech::start_gateway_with_mode(
+        &cert, &key, 0, false, build_system_route_for_env(&env),
+    ).unwrap();
+    let mut failures = Vec::new();
+    for mode in [EchRoutingMode::SmartAuto, EchRoutingMode::SystemDefault] {
+        assert_eq!(decide_should_use_ech(mode, &env), (false, false));
+        lindo_ech::set_gateway_route_mode(build_system_route_for_env(&env));
+        let status = Command::new(lab.join("out/Lab.exe")).current_dir(&lab)
+            .arg(port.to_string()).arg(mode.as_str()).status().unwrap();
+        if !status.success() { failures.push(mode.as_str()); }
+    }
+    lindo_ech::stop_gateway();
+    assert!(failures.is_empty(), "failed modes: {failures:?}");
 }

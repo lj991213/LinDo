@@ -74,6 +74,7 @@ import {
   ProfileSettingsView,
   isValidSearchQuery,
 } from "../components/SecondaryScreens";
+import { SideRail } from "../components/SideRail";
 import { HomeFeedPane } from "../components/HomeFeedPane";
 import { TopicReaderPane, middleGapsByNextPost } from "../components/TopicReaderPane";
 
@@ -374,6 +375,38 @@ describe("forum writing and reading", () => {
 });
 
 describe("P1-2: Real dwell-time ScreenTrack engine & official Discourse headers", () => {
+  it("batches consecutive unread floors without delaying exit, confirmation or the next topic", async () => {
+    let now = 100_000;
+    const sent: TimingBatchPayload[] = [];
+    const confirmed: number[] = [];
+    const tracker = new ScreenTrackController({
+      now: () => now,
+      sendBatch: async batch => { sent.push(batch); return "ok"; },
+      onConfirmed: (_, floor) => confirmed.push(floor),
+    });
+    tracker.onTopicEntered(42);
+    for (let floor = 1; floor <= 6; floor++) {
+      tracker.updateVisiblePosts([floor]);
+      tracker.tick(now += 1_000);
+      await flushPromises(2);
+    }
+    expect(confirmed).toEqual([1]);
+    tracker.updateVisiblePosts([1]); // An already read floor must not hide the pending floors.
+    tracker.tick(now += 1_000);
+    await flushPromises(2);
+    expect(confirmed).toEqual([1, 6]);
+    expect(sent[1].timings).toEqual({ 1: 1000, 2: 1000, 3: 1000, 4: 1000, 5: 1000, 6: 1000 });
+    tracker.updateVisiblePosts([7]);
+    tracker.tick(now += 1_000);
+    await tracker.onTopicExited(42);
+    expect(sent.map(batch => batch.topicTimeMs)).toEqual([1_000, 6_000, 1_000]);
+    tracker.onTopicEntered(43);
+    tracker.tick(now += 1_000);
+    await flushPromises(2);
+    expect(sent[3].topicId).toBe(43);
+    expect(confirmed).toEqual([1, 6, 7, 1]);
+  });
+
   it("tracks real dwell ms, rushes unread posts >=1s, pauses on 3m idle & document hidden, caps at 6m, and retries failed batches with backoff", async () => {
     let now = 1_000_000;
     const sent: TimingBatchPayload[] = [];
@@ -485,6 +518,59 @@ describe("P1-2: Real dwell-time ScreenTrack engine & official Discourse headers"
       "Discourse-Logged-In": "true",
       "Discourse-Background": "true",
     });
+  });
+
+  it("enforces 15s minSendIntervalMs and 20s postVerifyQuietMs across rapid topic skimming without losing dwell time", async () => {
+    let now = 200_000;
+    const sent: TimingBatchPayload[] = [];
+    const tracker = new ScreenTrackController({
+      now: () => now,
+      minSendIntervalMs: 15_000,
+      postVerifyQuietMs: 20_000,
+      sendBatch: async (batch) => {
+        sent.push(batch);
+        return "ok";
+      },
+    });
+
+    // Topic 1 sends immediately (first batch)
+    tracker.onTopicEntered(901, [1], 0, now);
+    tracker.tick((now += 2_000));
+    await flushPromises(2);
+    await tracker.onTopicExited(901, now);
+    expect(sent.map((b) => b.topicId)).toEqual([901]);
+
+    // Rapidly skim topics 902 and 903 within 6 seconds -> queued & preserved, NOT sent before 15s
+    tracker.onTopicEntered(902, [1], 0, (now += 1_000));
+    tracker.tick((now += 2_000));
+    await tracker.onTopicExited(902, now);
+    tracker.onTopicEntered(903, [1, 2], 0, (now += 1_000));
+    tracker.tick((now += 2_000));
+    await tracker.onTopicExited(903, now);
+    expect(sent.length).toBe(1);
+    expect(tracker.getPendingQueueLength()).toBe(2);
+
+    // At +15s after first send, topic 902 drains; +15s after that, topic 903 drains
+    now = 202_000 + 15_000;
+    tracker.tick(now);
+    await flushPromises(2);
+    expect(sent.map((b) => b.topicId)).toEqual([901, 902]);
+    now += 15_000;
+    tracker.tick(now);
+    await flushPromises(2);
+    expect(sent.map((b) => b.topicId)).toEqual([901, 902, 903]);
+
+    // Post-verify quiet window holds timings for 20s after verification completes
+    tracker.pauseAndDropPending();
+    tracker.resumeAfterVerify(now);
+    tracker.onTopicEntered(904, [1], 0, (now += 1_000));
+    tracker.tick((now += 2_000));
+    await tracker.onTopicExited(904, now);
+    expect(sent.length).toBe(3);
+    now += 18_000;
+    tracker.tick(now);
+    await flushPromises(2);
+    expect(sent.map((b) => b.topicId)).toEqual([901, 902, 903, 904]);
   });
 });
 
@@ -693,8 +779,9 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
     act(() => {
       discardTrigger.click();
     });
-    expect(el.textContent).toContain("放弃当前草稿？");
-    const confirmBtns = Array.from(el.querySelectorAll("button")).filter((b) =>
+    const discardDialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="放弃当前草稿？"]')!;
+    expect(discardDialog.textContent).toContain("放弃当前草稿？");
+    const confirmBtns = Array.from(discardDialog.querySelectorAll("button")).filter((b) =>
       (b.textContent || "").trim() === "放弃草稿"
     );
     await act(async () => {
@@ -740,6 +827,76 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
 });
 
 describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmarks, Activity & Drafts dedup", () => {
+  it("jumps within the current messages list without opening rows, reloading or touching a draft", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const openTopic = vi.fn();
+    const reads: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd !== "site_request") return {};
+      const path = new URL(args.url).pathname;
+      reads.push(path);
+      if (path === "/notifications.json") {
+        await pending;
+        return jsonResponse({ notifications: [1, 2, 3].map((id) => ({
+          id, read: id === 1, notification_type: 2, topic_id: 200 + id, post_number: 1,
+          data: { display_username: "alice", topic_title: "通知" + id },
+        })) });
+      }
+      return jsonResponse({ topic_list: { topics: [{ id: 99, title: "已读私信", posts_count: 1 }] } });
+    });
+    function MessagesPane() {
+      const [jumpNonce, jump] = React.useReducer((n: number) => n + 1, 0);
+      return React.createElement(React.Fragment, null,
+        React.createElement(SideRail, {
+          isMacos: true, isDark: false, currentTab: "MESSAGES", unreadCount: 2,
+          onSelectTab: vi.fn(), onPublishClick: vi.fn(), onToggleTheme: vi.fn(), onJumpToLatestMessage: jump,
+        }),
+        React.createElement(MessagesView, {
+          jumpNonce, isAuthorized: true, currentUser: CURRENT_USER, selectedTopicId: null,
+          onOpenNotificationTopic: openTopic, onUnreadCleared: vi.fn(), onOpenAuth: vi.fn(), onOpenChat: vi.fn(),
+        })
+      );
+    }
+    const el = mountElement(React.createElement(MessagesPane));
+    const tab = el.querySelector<HTMLButtonElement>('button[title^="消息"]')!;
+    const doubleClick = () => act(() => { tab.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    const root = el.querySelector<HTMLElement>(".lindo-scroll.flex-1")!;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: this === root ? 80 : Number(this.dataset.msgTopicId) === 202 ? 150 - root.scrollTop : 0 } as DOMRect;
+    });
+    try {
+      // A double click during initial loading waits for rows, then runs just once.
+      doubleClick();
+      finish();
+      await flushPromises();
+      expect(root.scrollTop).toBe(70);
+      root.scrollTop = 540;
+      act(() => tab.click());
+      expect(root.scrollTop).toBe(540);
+      doubleClick();
+      expect(root.scrollTop).toBe(70);
+      root.scrollTop = 395;
+      act(() => findButtonByText(el, "最新未读")!.click());
+      expect(root.scrollTop).toBe(70);
+      expect(reads).toEqual(["/notifications.json"]);
+      act(() => findButtonByText(el, "私信")!.click());
+      await flushPromises();
+      root.scrollTop = 180;
+      doubleClick();
+      expect(root.scrollTop).toBe(0);
+      expect(reads).toHaveLength(2);
+      act(() => el.querySelector<HTMLButtonElement>('button[aria-label="写私信"]')!.click());
+      root.scrollTop = 120;
+      doubleClick();
+      expect(root.scrollTop).toBe(120);
+      expect(el.querySelector("textarea")).not.toBeNull();
+      expect(openTopic).not.toHaveBeenCalled();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
   it("preserves the mailbox on composer cancel and ignores a late failed archive after switching folders", async () => {
     const reads: string[] = [];
     let writes = 0;
@@ -823,6 +980,9 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     const notifUrls: string[] = [];
     const mailboxReads: string[] = [];
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "site_upload") {
+        return jsonResponse({ original_filename: args.filename, short_url: "upload://logfile", url: "https://linux.do/uploads/logs.zip" });
+      }
       if (cmd !== "site_request") return {};
       const url = String(args?.url || "");
       if (url.includes("/notifications.json")) {
@@ -947,6 +1107,28 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
       el.querySelector<HTMLButtonElement>('button[aria-label="写私信"]')!.click();
     });
     expect(el.querySelector('button[title="粗体"]')).toBeTruthy();
+    const insert = el.querySelector('[role="group"][aria-label="插入内容"]')!;
+    const format = el.querySelector('[role="group"][aria-label="设置格式"]')!;
+    expect(format.querySelector('button[title="粗体"]')).toBeTruthy();
+    for (const kind of ["图片", "附件"]) {
+      const input = el.querySelector<HTMLInputElement>(`input[aria-label="选择${kind}文件"]`)!;
+      expect(input.multiple).toBe(true);
+      expect(input.getAttribute("accept")).toBe(kind === "附件" ? null : "image/*,.heic,.heif");
+      const pick = vi.spyOn(input, "click").mockImplementation(() => {});
+      act(() => { insert.querySelector<HTMLButtonElement>(`button[aria-label="上传${kind}"]`)!.click(); });
+      expect(pick).toHaveBeenCalledTimes(1);
+      pick.mockRestore();
+    }
+    const zip = new File(["diagnostic"], "logs.zip", { type: "application/zip" });
+    for (const kind of ["图片", "附件"]) {
+      const input = el.querySelector<HTMLInputElement>(`input[aria-label="选择${kind}文件"]`)!;
+      Object.defineProperty(input, "files", { value: [zip], configurable: true });
+      act(() => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+      await flushPromises(8);
+      const uploads = invokeMock.mock.calls.filter(([cmd]) => cmd === "site_upload");
+      expect(uploads).toHaveLength(kind === "附件" ? 1 : 0);
+    }
+    expect(el.querySelector("textarea")!.value).toContain("[logs.zip|attachment](upload://logfile)");
     act(() => {
       el.querySelector<HTMLButtonElement>('button[title="粗体"]')!.click();
     });
@@ -957,7 +1139,8 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     act(() => {
       el.querySelector<HTMLButtonElement>('button[aria-label="返回私信箱"]')!.click();
     });
-    expect(el.textContent).toContain("放弃未发送的私信？");
+    const discardPM = document.querySelector<HTMLDialogElement>('dialog[aria-label="放弃未发送的私信？"]')!;
+    expect(discardPM.textContent).toContain("放弃未发送的私信？");
   });
 
   it("renders rich bookmark note/reminder + pagination, deduplicated drafts + clear-all, and badge tier filters in ProfileSettingsView", async () => {
@@ -1105,7 +1288,8 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
       findButtonByText(el, "清空全部草稿")!.click();
     });
     await act(async () => {
-      findButtonByText(el, "全部清空")!.click();
+      const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="清空全部草稿？"]')!;
+      findButtonByText(dialog, "全部清空")!.click();
       await Promise.resolve();
     });
     await flushPromises();
@@ -1632,6 +1816,19 @@ describe("Composer Link Picker default tab (引用社区帖子 default + recents
     const ta = el.querySelector("textarea") as HTMLTextAreaElement;
     expect(ta.value).toContain("[官方文档](<https://example.org/docs>)");
 
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(ta, "去这里。");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    ta.setSelectionRange(1, 3);
+    const paste = new Event("paste", {bubbles:true, cancelable:true});
+    Object.defineProperty(paste, "clipboardData", { value: {
+      files: [], items: [], getData: (kind: string) => kind === "text/plain" ? "lindo://go/diagnostics" : ""
+    }});
+    act(() => { ta.dispatchEvent(paste); });
+    expect(ta.value).toBe("去[这里](#lindo-go-diagnostics)。");
+    expect(paste.defaultPrevented).toBe(true);
+
     // 4) Re-opening via toolbar or Cmd+K ALWAYS defaults back to 引用社区帖子
     act(() => {
       ta.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
@@ -1688,6 +1885,14 @@ describe("Composer Link Picker default tab (引用社区帖子 default + recents
       })
     );
     await flushPromises();
+
+    const share = el.querySelector<HTMLButtonElement>('button[title="插入功能链接"]')!;
+    expect(share).toBeTruthy();
+    act(() => share.click());
+    expect(el.querySelector('input[aria-label="搜索功能"]')).toBeTruthy();
+    act(() => findButtonByText(el, "Beta 版本")!.click());
+    expect(el.querySelector("textarea")!.value).toBe("[LinDo · 我的 → Beta 版本](#lindo-go-beta)");
+    expect(el.querySelector('input[aria-label="搜索功能"]')).toBeNull();
 
     const pmLinkBtn = el.querySelector<HTMLButtonElement>('button[title="引用社区帖子或插入链接"]')!;
     expect(pmLinkBtn).toBeTruthy();

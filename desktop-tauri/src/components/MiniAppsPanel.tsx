@@ -1,3 +1,4 @@
+import { CopyFeature } from "./FeatureControls";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { appServices, loadApps, savedApp, saveApps, wikiEntries, type SavedApp } from "../lib/communityTools";
@@ -181,7 +182,7 @@ export function MiniAppsPanel(props: Props & { onClose: () => void }) {
   const searchHint = tab === "广场" ? "可在官方广场查找更多微应用" : "换个关键词，或在广场中查找";
   return <AppDialog title="应用广场" close={props.onClose}>
     <header className="chat-top">
-      <h2>应用广场</h2>
+      <h2>应用广场</h2><CopyFeature id="apps"/>
       <button className="icon" title="通过链接添加" aria-label="通过链接添加" onClick={add}><I.Plus size={20}/></button>
       <button className="icon" title="关闭" aria-label="关闭应用广场" onClick={props.onClose}><I.Close size={18}/></button>
     </header>

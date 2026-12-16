@@ -883,7 +883,7 @@ pub const BG_READ_WAVE_ESCALATE_THRESHOLD: u32 = 3;
 
 /// Tracks background Cloudflare challenge hits separately for reads vs writes (aligned with Android `BackgroundChallengeTracker`):
 /// - Concurrent background GETs within a 5s window count as a single `read_wave` (`>= 3` waves escalate).
-/// - Background mutations (`POST /topics/timings`, `PUT /notifications/mark-read.json`, `POST /drafts.json`)
+/// - Background mutations (`PUT /notifications/mark-read.json`, `POST /drafts.json`)
 ///   increment `consecutive_write_hits` (`>= 2` hits escalate).
 /// - Critically, a foreground `GET 2xx` ONLY resets `read_waves`; it MUST NOT reset `consecutive_write_hits`,
 ///   preventing an infinite oscillation loop when Cloudflare allows GETs while rejecting stale IP-bound `cf_clearance` on writes!
@@ -901,7 +901,7 @@ impl BackgroundChallengeTracker {
     }
 
     /// Context-aware variant: when no healthy `cf_clearance` incumbent exists (`has_healthy_incumbent == false`),
-    /// the very 1st background write challenge (`POST /topics/timings`, `POST /drafts.json`) escalates immediately
+    /// the very 1st background write challenge (`POST /drafts.json`) escalates immediately
     /// instead of waiting for a 2nd hit.
     pub fn note_background_challenge_with_health(
         &mut self,
@@ -1817,14 +1817,13 @@ impl AdaptiveTokenBucket {
     }
 }
 
-/// Exact sliding-window pacer (`maxPerWindow = 6`, `window = 3s`):
-/// - First 6 requests in any 3s sliding window pass with 0ms wait;
-/// - 7th+ requests reserve staggered departure slots so concurrent callers glide smoothly without triggering
-///   `linux.do` Cloudflare `HTTP 429 [cf-mitigated: challenge]`.
+/// Keep the initial burst responsive. Separate delayed reservations even when
+/// several old slots expire at the exact same instant.
 pub struct SlidingWindowPacer {
     max_per_window: usize,
     window: Duration,
     scheduled: std::collections::VecDeque<Instant>,
+    next_queued_slot: Option<Instant>,
 }
 
 impl SlidingWindowPacer {
@@ -1833,6 +1832,7 @@ impl SlidingWindowPacer {
             max_per_window: max_per_window.max(1),
             window,
             scheduled: std::collections::VecDeque::with_capacity(max_per_window.max(1) + 2),
+            next_queued_slot: None,
         }
     }
 
@@ -1844,12 +1844,80 @@ impl SlidingWindowPacer {
                 break;
             }
         }
-        if self.scheduled.len() < self.max_per_window {
+        let available = if self.scheduled.len() >= self.max_per_window {
+            self.scheduled.pop_front().unwrap_or(now) + self.window
+        } else {
+            now
+        };
+        let departure = now.max(available).max(self.next_queued_slot.unwrap_or(now));
+        self.next_queued_slot = (departure > now).then(|| departure + Duration::from_millis(100));
+        self.scheduled.push_back(departure);
+        departure.saturating_duration_since(now)
+    }
+
+    pub fn reset(&mut self) {
+        self.scheduled.clear();
+        self.next_queued_slot = None;
+    }
+}
+
+/// Gentle micro-pacer active strictly under unproxied `Native ECH` direct routing (`ech_active == true`):
+/// - Lets the first 3 requests in any 6s sliding window pass at `0ms` so startup & normal browsing stay instant;
+/// - Gently spaces the 4th+ rapid request within 6s by `280ms` (capped at `1400ms`), smoothing burst spikes
+///   against the single pinned Cloudflare Anycast edge IP;
+/// - Zero-cost no-op (`0ms`) whenever a local proxy, TUN/VPN, Fake-IP gateway, or `system_default` is active.
+pub struct EchDirectMicroPacer {
+    free_burst: usize,
+    window: Duration,
+    step_spacing: Duration,
+    max_wait: Duration,
+    scheduled: std::collections::VecDeque<Instant>,
+}
+
+impl Default for EchDirectMicroPacer {
+    fn default() -> Self {
+        Self::new(
+            3,
+            Duration::from_secs(6),
+            Duration::from_millis(280),
+            Duration::from_millis(1_400),
+        )
+    }
+}
+
+impl EchDirectMicroPacer {
+    pub fn new(
+        free_burst: usize,
+        window: Duration,
+        step_spacing: Duration,
+        max_wait: Duration,
+    ) -> Self {
+        Self {
+            free_burst: free_burst.max(1),
+            window,
+            step_spacing,
+            max_wait,
+            scheduled: std::collections::VecDeque::with_capacity(free_burst.max(1) + 4),
+        }
+    }
+
+    pub fn reserve(&mut self, ech_active: bool, now: Instant) -> Duration {
+        if !ech_active {
+            return Duration::ZERO;
+        }
+        while let Some(&front) = self.scheduled.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.scheduled.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.scheduled.len() < self.free_burst {
             self.scheduled.push_back(now);
             return Duration::ZERO;
         }
-        let oldest = self.scheduled.pop_front().unwrap_or(now);
-        let departure = (oldest + self.window).max(now);
+        let last = self.scheduled.back().copied().unwrap_or(now);
+        let departure = now.max(last + self.step_spacing).min(now + self.max_wait);
         self.scheduled.push_back(departure);
         departure.saturating_duration_since(now)
     }
@@ -2066,7 +2134,7 @@ pub fn transient_backoff_ms(attempt_idx: u8, jitter_unit: f64) -> u64 {
 /// Detects Cloudflare `HTTP 429 [cf-mitigated: challenge]` verification loops:
 /// - Tracks interactive verification passes within a 15-minute sliding window.
 /// - Tracks challenge-429 hits within a 10-minute sliding window (for `chl429` diagnostics).
-/// - Triggers loop guidance when >= 2 passes occurred in 15 minutes AND a challenge-429 occurs
+/// - Triggers loop guidance when >= 2 passes occurred in 15 minutes AND a foreground challenge-429 occurs
 ///   within 10 minutes of the latest pass.
 /// - Supports per-network-signature 24-hour user dismissal.
 #[derive(Debug, Default)]
@@ -2074,7 +2142,8 @@ pub struct ChallengeLoopDetector {
     verify_passes_ms: VecDeque<u64>,
     challenge_429_hits_ms: VecDeque<u64>,
     last_pass_at_ms: Option<u64>,
-    loop_active: bool,
+    last_loop_hit_ms: Option<u64>,
+    last_sticky_rotate_at_ms: Option<u64>,
     dismissed_until_by_net: HashMap<String, u64>,
 }
 
@@ -2083,6 +2152,8 @@ impl ChallengeLoopDetector {
     pub const POST_PASS_CHALLENGE_WINDOW_MS: u64 = 10 * 60 * 1_000;
     pub const RECENT_429_WINDOW_MS: u64 = 10 * 60 * 1_000;
     pub const DISMISS_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+    pub const SHORT_POST_PASS_ROTATE_WINDOW_MS: u64 = 90_000;
+    pub const STICKY_ROTATE_COOLDOWN_MS: u64 = 60_000;
 
     fn prune(&mut self, now_ms: u64) {
         while let Some(&front) = self.verify_passes_ms.front() {
@@ -2100,8 +2171,10 @@ impl ChallengeLoopDetector {
             }
         }
         self.dismissed_until_by_net.retain(|_, &mut until| until > now_ms);
-        if self.verify_passes_ms.len() < 2 || self.challenge_429_hits_ms.is_empty() {
-            self.loop_active = false;
+        if self.verify_passes_ms.len() < 2
+            || self.last_loop_hit_ms.is_some_and(|t| now_ms.saturating_sub(t) > Self::RECENT_429_WINDOW_MS)
+        {
+            self.last_loop_hit_ms = None;
         }
     }
 
@@ -2111,26 +2184,32 @@ impl ChallengeLoopDetector {
         self.last_pass_at_ms = Some(now_ms);
     }
 
+    pub fn note_background_challenge_429(&mut self, now_ms: u64) {
+        // Background reads count for diagnostics only, including after a successful verification.
+        self.prune(now_ms);
+        self.challenge_429_hits_ms.push_back(now_ms);
+    }
+
     pub fn note_challenge_429(&mut self, now_ms: u64) -> bool {
         self.prune(now_ms);
         self.challenge_429_hits_ms.push_back(now_ms);
         let recently_passed = self
             .last_pass_at_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) <= Self::POST_PASS_CHALLENGE_WINDOW_MS);
+            .is_some_and(|t| now_ms >= t && now_ms - t <= Self::POST_PASS_CHALLENGE_WINDOW_MS);
         if self.verify_passes_ms.len() >= 2 && recently_passed {
-            self.loop_active = true;
+            self.last_loop_hit_ms = Some(now_ms);
         }
-        self.loop_active
+        self.last_loop_hit_ms.is_some()
     }
 
     pub fn is_loop_detected(&mut self, now_ms: u64) -> bool {
         self.prune(now_ms);
-        self.loop_active
+        self.last_loop_hit_ms.is_some()
     }
 
     pub fn should_show_hint(&mut self, net_sig: &str, now_ms: u64) -> bool {
         self.prune(now_ms);
-        if !self.loop_active {
+        if self.last_loop_hit_ms.is_none() {
             return false;
         }
         let key = if net_sig.trim().is_empty() {
@@ -2165,11 +2244,38 @@ impl ChallengeLoopDetector {
             .map(|t| now_ms.saturating_sub(t) / 1_000)
     }
 
+    pub fn should_rotate_ech_sticky_ip_on_challenge_429(
+        &mut self,
+        ech_active: bool,
+        verifying: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !ech_active || verifying {
+            return false;
+        }
+        self.prune(now_ms);
+        if self
+            .last_sticky_rotate_at_ms
+            .is_some_and(|t| now_ms >= t && now_ms - t < Self::STICKY_ROTATE_COOLDOWN_MS)
+        {
+            return false;
+        }
+        let short_post_pass_repeat = self
+            .last_pass_at_ms
+            .is_some_and(|t| now_ms >= t && now_ms - t <= Self::SHORT_POST_PASS_ROTATE_WINDOW_MS);
+        if !short_post_pass_repeat && self.last_loop_hit_ms.is_none() {
+            return false;
+        }
+        self.last_sticky_rotate_at_ms = Some(now_ms);
+        true
+    }
+
     pub fn reset_on_network_change(&mut self) {
         self.verify_passes_ms.clear();
         self.challenge_429_hits_ms.clear();
         self.last_pass_at_ms = None;
-        self.loop_active = false;
+        self.last_loop_hit_ms = None;
+        self.last_sticky_rotate_at_ms = None;
     }
 
     pub fn reset_all(&mut self) {
@@ -2736,7 +2842,7 @@ mod tests {
         tr.note_healthy_response(false);
         assert_eq!(tr.read_waves(), 0);
 
-        // 2. Background write challenges (`POST /topics/timings`, `PUT /notifications/mark-read.json`):
+        // 2. Background write challenges (`POST /drafts.json`, `PUT /notifications/mark-read.json`):
         //    1st hit stays quiet; 2nd hit escalates; interleaved `GET 200` MUST NOT clear `consecutive_write_hits`!
         assert!(!tr.note_background_challenge(true, t0 + Duration::from_secs(15)));
         assert_eq!(tr.consecutive_write_hits(), 1);
@@ -3199,6 +3305,27 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_reservations_stagger_only_the_queued_tail() {
+        let now = Instant::now();
+        let mut pacer = SlidingWindowPacer::new(6, Duration::from_secs(3));
+        let delays: Vec<_> = (0..15).map(|_| pacer.reserve(now).as_millis()).collect();
+        assert_eq!(&delays[..6], &[0; 6]);
+        assert_eq!(&delays[6..9], &[3000, 3100, 3200]);
+        assert!(delays[6..].windows(2).all(|w| w[1] - w[0] >= 100));
+        assert!(delays.windows(7).all(|w| w[6] - w[0] >= 3000));
+        pacer.reset();
+        for _ in 0..6 {
+            assert_eq!(pacer.reserve(now), Duration::ZERO);
+        }
+        assert_eq!(pacer.reserve(now), Duration::from_secs(3));
+        assert_eq!(
+            pacer.reserve(now + Duration::from_secs(3)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(pacer.reserve(now + Duration::from_secs(7)), Duration::ZERO);
+    }
+
+    #[test]
     fn sliding_window_pacer_enforces_6_per_3s_ceiling_with_zero_initial_lag() {
         let t0 = Instant::now();
         let mut pacer = SlidingWindowPacer::new(6, Duration::from_secs(3));
@@ -3423,6 +3550,20 @@ mod tests {
     }
 
     #[test]
+    fn challenge_loop_background_hits_are_counted_without_starting_or_extending_guidance() {
+        let mut det = ChallengeLoopDetector::default();
+        det.note_verify_passed(1_000);
+        det.note_verify_passed(2_000);
+        det.note_background_challenge_429(3_000);
+        assert_eq!(det.recent_challenge_429_count(3_000), 1);
+        assert!(!det.should_show_hint("wifi", 3_000));
+        assert!(det.note_challenge_429(4_000));
+        det.note_background_challenge_429(600_000);
+        assert!(!det.should_show_hint("wifi", 605_000));
+        assert_eq!(det.recent_challenge_429_count(605_000), 1);
+    }
+
+    #[test]
     fn challenge_loop_detector_replays_proxy_timeline_and_per_network_dismiss() {
         let mut det = ChallengeLoopDetector::default();
         let t0 = 1_765_300_000_000u64;
@@ -3448,5 +3589,43 @@ mod tests {
         det.note_verify_passed(t0 + ChallengeLoopDetector::DISMISS_TTL_MS + 1_010_000);
         assert!(det.note_challenge_429(t0 + ChallengeLoopDetector::DISMISS_TTL_MS + 1_020_000));
         assert!(det.should_show_hint("netA", t0 + ChallengeLoopDetector::DISMISS_TTL_MS + 1_021_000));
+    }
+
+    #[test]
+    fn ech_sticky_ip_rotates_with_60s_debounce_on_short_post_verify_challenge_429() {
+        let mut det = ChallengeLoopDetector::default();
+        let t0 = 1_765_400_000_000u64;
+        // Without a recent verify pass or loop, single cold challenge-429 does not rotate
+        det.note_challenge_429(t0);
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0));
+
+        // Pass verify, then hit challenge-429 13s later -> rotate once!
+        det.note_verify_passed(t0 + 10_000);
+        det.note_challenge_429(t0 + 23_000);
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(false, false, t0 + 23_000));
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(true, true, t0 + 23_000));
+        assert!(det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0 + 23_000));
+        // Debounced within 60s
+        assert!(!det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0 + 25_000));
+        // After 60s cooldown, still within 90s post-pass window -> can rotate again
+        assert!(det.should_rotate_ech_sticky_ip_on_challenge_429(true, false, t0 + 85_000));
+    }
+
+    #[test]
+    fn ech_direct_micro_pacer_preserves_3_free_burst_and_bypasses_when_ech_inactive() {
+        let mut pacer = EchDirectMicroPacer::default();
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            assert_eq!(pacer.reserve(false, t0), Duration::ZERO);
+        }
+        for _ in 0..3 {
+            assert_eq!(pacer.reserve(true, t0), Duration::ZERO);
+        }
+        assert_eq!(pacer.reserve(true, t0), Duration::from_millis(280));
+        assert_eq!(pacer.reserve(true, t0), Duration::from_millis(560));
+        assert_eq!(
+            pacer.reserve(true, t0 + Duration::from_millis(6_600)),
+            Duration::ZERO
+        );
     }
 }

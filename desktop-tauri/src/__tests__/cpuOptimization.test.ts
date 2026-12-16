@@ -39,8 +39,10 @@ import {
   rememberUploadShortUrl,
 } from "../lib/forumMedia";
 import {
+  isBackgroundMotionAllowed,
   isWindowActive,
   observeScrollActivity,
+  setModalMotionPaused,
   setWindowFocusedState,
 } from "../lib/scrollActivity";
 import { resolveUiVisualMode, UiVisualModeProvider } from "../lib/uiVisualMode";
@@ -658,7 +660,18 @@ describe("Desktop CPU optimization regressions", () => {
         );
       });
 
-      // Offscreen initially: 0 animated fetches, 0 .lindo-avatar-anim, 0 .lindo-avatar-halo
+      // Idle and brief pointer crossings never start a decoder, observer or IPC.
+      const avatar = activeContainer.querySelector(".lindo-avatar-wrap")!;
+      expect(observedTargets.size).toBe(0);
+      vi.useFakeTimers();
+      const hover = () => avatar.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      act(() => {
+        hover();
+        avatar.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+        vi.advanceTimersByTime(200);
+      });
+      expect(observedTargets.size).toBe(0);
+      act(() => { hover(); vi.advanceTimersByTime(200); });
       expect(observedTargets.size).toBe(1);
       expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(0);
       expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(0);
@@ -717,17 +730,56 @@ describe("Desktop CPU optimization regressions", () => {
       expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(1);
       expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(1);
 
+      // Opening any modal / composer pauses background motion -> physically unmounts .lindo-avatar-anim & .lindo-avatar-halo
+      act(() => {
+        setModalMotionPaused(true, "composer");
+      });
+      expect(isWindowActive()).toBe(true);
+      expect(isBackgroundMotionAllowed()).toBe(false);
+      expect(document.documentElement.classList.contains("lindo-modal-motion-paused")).toBe(true);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(0);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(0);
+
+      // Closing modal restores animated avatar & halo cleanly from RAM blob cache without extra IPC
+      act(() => {
+        setModalMotionPaused(false, "composer");
+      });
+      expect(isBackgroundMotionAllowed()).toBe(true);
+      expect(document.documentElement.classList.contains("lindo-modal-motion-paused")).toBe(false);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(1);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(1);
+      expect(
+        invokeMock.mock.calls.filter(([cmd]) => cmd === "site_fetch_media")
+      ).toHaveLength(1);
+
       // Scrolls out of viewport -> unmounts animated avatar & halo cleanly
       triggerIntersection(false);
       expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(0);
       expect(activeContainer.querySelectorAll(".lindo-avatar-halo")).toHaveLength(0);
+      triggerIntersection(true);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-anim")).toHaveLength(1);
+      act(() => { vi.advanceTimersByTime(5000); });
+      expect(observedTargets.size).toBe(0);
+      expect(activeContainer.querySelectorAll(".lindo-avatar-anim, .lindo-avatar-halo")).toHaveLength(0);
     } finally {
+      vi.useRealTimers();
       stopScrollActivity();
+      setModalMotionPaused(false, "composer");
       setWindowFocusedState(true);
       (globalThis as any).IntersectionObserver = origIO;
       globalThis.fetch = origFetch;
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
     }
+  });
+
+  it("caps infinite decorative animations to stepped ~24-30fps and disables animated avatars with display:none under composer/modal overlays", () => {
+    const css = fs.readFileSync(path.resolve(__dirname, "../styles/app.css"), "utf8").replace(/\r\n/g, "\n");
+    expect(css).toContain("animation: lindo-avatar-glow-pulse 3s steps(72, end) infinite;");
+    expect(css).toContain("animation: lindo-avatar-glow-pulse 5s steps(120, end) infinite;");
+    expect(css).toContain("animation: lindo-shimmer-sweep 1.65s steps(48, end) infinite;");
+    expect(css).toContain("animation: lindo-img-skeleton-shimmer 1.8s steps(48, end) infinite;");
+    expect(css).toContain("animation: lindo-mascot-sway 0.52s steps(16, end) infinite alternate;");
+    expect(css).toContain("html.lindo-composer-open .lindo-avatar-anim,\nhtml.lindo-modal-motion-paused .lindo-avatar-anim");
   });
 });

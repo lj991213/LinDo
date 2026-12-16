@@ -47,12 +47,12 @@ class CommunityCustomizationTest {
                 edt {
                     onNodeWithText("自动打开首页第一帖").assertIsOff().performClick()
                     onNodeWithText("显示首页标语").assertIsOff().performClick()
-                    onNodeWithText("保留多个打开的帖子").assertIsOff().performClick()
+                    onNodeWithText("保留多个打开的帖子").assertDoesNotExist()
                 }
                 waitForIdle()
                 assertTrue(CommunityCustomization.preferences.showHomeMotto)
                 assertTrue(CommunityCustomization.preferences.autoOpenFirstTopic)
-                assertTrue(CommunityCustomization.preferences.keepOpenTopics)
+                assertFalse(CommunityCustomization.preferences.keepOpenTopics)
                 onAllNodesWithContentDescription("拖动排序：发布", useUnmergedTree = true).assertCountEquals(0)
                 edt { onNodeWithText("导航顺序").performClick() }
                 waitForIdle()
@@ -66,7 +66,7 @@ class CommunityCustomizationTest {
                     }
                 }
                 waitForIdle()
-                assertEquals(3, writes.size)
+                assertEquals(2, writes.size)
                 assertTrue(handle.fetchSemanticsNode().boundsInRoot.top < originalTop)
                 assertEquals(originalTop, neighbour.fetchSemanticsNode().boundsInRoot.top, 1f)
                 edt { handle.performTouchInput { up() } }
@@ -146,14 +146,17 @@ class CommunityCustomizationTest {
             val saved = requireNotNull(tabs.view(1))
             assertTrue(saved.firstIndex > 2 && saved.offset > 0)
             val savedFloor = tabs.floor(1)
+            savePreview("reader-before")
             edt { active.value = 1 }
             waitForIdle()
             assertEquals(0, tabs.view(2)?.firstIndex)
+            savePreview("reader-detail")
             edt {
                 resume.value = saved
                 active.value = 0
             }
             waitForIdle()
+            savePreview("reader-after")
             assertEquals(saved.firstIndex, tabs.view(1)?.firstIndex)
             assertEquals(saved.offset, tabs.view(1)?.offset)
             assertEquals(savedFloor, tabs.floor(1))

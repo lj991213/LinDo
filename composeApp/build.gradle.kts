@@ -131,8 +131,8 @@ android {
         manifestPlaceholders["appLabel"] = previewLabel
         minSdk = 24
         targetSdk = 36
-        versionCode = 164
-        versionName = "1.1.61"
+        versionCode = 198
+        versionName = "1.1.64"
         overrideCode?.let { versionCode = it }
         overrideName?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -151,6 +151,12 @@ android {
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
             }
+            // Explicitly emit V1 (JAR META-INF/*.SF+.RSA) + V2 + V3 signatures so ColorOS / realme UI
+            // installers that reject V2-only APKs install cleanly while preserving in-place upgrade
+            // compatibility with existing installations using the same signing certificate.
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
@@ -211,12 +217,12 @@ compose.desktop {
             modules("java.net.http", "jdk.crypto.ec")
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "Lindo"
-            packageVersion = "1.1.61"
+            packageVersion = "1.1.63"
             description = "Lindo — High-Performance Native Linux.do Client for Android, macOS, and Windows"
             vendor = "Lindo Community"
 
             macOS {
-                packageBuildVersion = "1.1.61"
+                packageBuildVersion = "1.1.63"
                 bundleID = "do.linux.lindo"
                 iconFile.set(project.file("src/desktopMain/resources/icon.icns"))
                 infoPlist {

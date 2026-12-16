@@ -205,8 +205,9 @@ it("shows a retry only when the known cloud draft cannot be cleared", async () =
   await open(); expect(body().value).toBe(remote.raw);
   await typeField(body(), ""); await close();
   expect(onClose).not.toHaveBeenCalled();
-  expect(host.textContent).toContain("云端草稿未清除");
-  await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "重试")!.click());
+  const failure = document.querySelector<HTMLDialogElement>('dialog[aria-label="云端草稿未清除"]')!;
+  expect(failure.textContent).toContain("云端草稿未清除");
+  await act(async () => [...failure.querySelectorAll("button")].find(b => b.textContent === "重试")!.click());
   expect(onClose).toHaveBeenCalledTimes(1); expect(remote).toBeNull();
 });
 
@@ -225,13 +226,15 @@ it("does not autosave discarded text while a failed cloud deletion awaits a choi
   vi.mocked(deleteCloudDraft).mockRejectedValueOnce(new Error("offline"));
   await open(); await typeField(body(), "已经放弃的修改"); await tick(500);
   await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="放弃草稿"]')!.click());
-  expect(host.textContent).toContain("放弃当前草稿？");
-  const confirmDiscard = [...host.querySelectorAll("button")].filter(b => b.textContent?.trim() === "放弃草稿").pop()!;
+  const discard = document.querySelector<HTMLDialogElement>('dialog[aria-label="放弃当前草稿？"]')!;
+  expect(discard.textContent).toContain("放弃当前草稿？");
+  const confirmDiscard = [...discard.querySelectorAll("button")].filter(b => b.textContent?.trim() === "放弃草稿").pop()!;
   await act(async () => confirmDiscard.click());
-  expect(host.textContent).toContain("云端草稿未清除");
+  const failure = document.querySelector<HTMLDialogElement>('dialog[aria-label="云端草稿未清除"]')!;
+  expect(failure.textContent).toContain("云端草稿未清除");
   await tick(3000);
   expect(local).toBeUndefined(); expect(saveCloudDraft).not.toHaveBeenCalled();
-  await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "直接退出")!.click());
+  await act(async () => [...failure.querySelectorAll("button")].find(b => b.textContent === "直接退出")!.click());
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 

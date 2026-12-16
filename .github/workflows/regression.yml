@@ -37,6 +37,10 @@ jobs:
           pnpm build
           pnpm exec vitest run --maxWorkers 2 --testTimeout 15000
 
+      - name: Run cross-platform WebView bridge & verification probe contract tests
+        shell: bash
+        run: node --test scripts/test-android-webview-bridge.mjs scripts/test-desktop-webview-bridge.mjs scripts/test-passive-session-expiry.mjs scripts/test-web-verification-probe.mjs scripts/test-web-login-session-probe.mjs
+
       - name: Install Linux WebKitGTK & BoringSSL dependencies for Rust tests
         if: runner.os == 'Linux'
         run: |
@@ -127,6 +131,13 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: ./.github/actions/gradle-dependencies
+      - name: Install Chinese fonts for Compose screenshots
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends fontconfig fonts-noto-cjk
+          fc-cache -f
+          fc-match 'sans-serif:lang=zh-cn'
+          test -n "$(fc-list :lang=zh-cn family)"
       - name: Run Android unit tests and shared UI regressions on a virtual display
         env:
           LINDO_UI_SCREENSHOT_DIR: ${{ github.workspace }}/build/ui-verify/compose

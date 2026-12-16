@@ -104,7 +104,7 @@ internal fun PrivateMessageRow(
     } else emptyList()
     val contact = recipients.firstOrNull() ?: message.originalPoster
     val contactName = contact.name?.takeIf { it.isNotBlank() } ?: "@${contact.username}"
-    val unread = message.unseen || message.unreadPosts > 0
+    val unread = rememberTopicUnreadInFeed(message)
     Row(
         modifier = Modifier.fillMaxWidth().padding(end = if (onMove != null) 4.dp else 16.dp),
         verticalAlignment = Alignment.CenterVertically

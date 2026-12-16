@@ -12,6 +12,17 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
     <application
         android:name=".LinDoApplication"
         android:allowBackup="false"
@@ -52,6 +63,31 @@
                 <data android:scheme="lindo" android:host="auth_redirect" />
                 <data android:scheme="lindo" android:host="qr-login" />
                 <data android:scheme="discourse" android:host="auth_redirect" />
+            </intent-filter>
+
+            <!-- LD-027: lindo://go 站内特性直达 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lindo" android:host="go" />
+            </intent-filter>
+
+            <!-- LD-027: 站内内容白名单 Deep Link（不设置 autoVerify，显式排除 /user-api-key、/login、/session、/challenge 杜绝授权自环） -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="linux.do" />
+                <data android:host="www.linux.do" />
+                <data android:pathPrefix="/t/" />
+                <data android:pathPrefix="/p/" />
+                <data android:pathPrefix="/c/" />
+                <data android:pathPrefix="/tag/" />
+                <data android:pathPrefix="/tags/" />
+                <data android:pathPrefix="/u/" />
+                <data android:pathPrefix="/badges" />
             </intent-filter>
         </activity>
 

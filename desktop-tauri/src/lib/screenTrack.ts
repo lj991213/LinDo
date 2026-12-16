@@ -1,10 +1,9 @@
 /**
- * Real dwell-time Discourse ScreenTrack engine for Desktop (aligned 1:1 with Android `ScreenTrackEngine`
- * and official Discourse `screen-track.js`):
+ * Real dwell-time Discourse ScreenTrack engine for Desktop.
  * - Accumulates real millisecond viewport dwell time per visible floor (1s tick)
  * - Pauses automatically on 3 min inactivity or hidden document/window (`document.hidden`)
  * - Caps per-post tracking at 6 min (`360_000ms`)
- * - Rushes newly viewed unread posts after >= 1s dwell, otherwise batches every ~60s & on topic leave
+ * - Reports the first unread floor after 1s, combines subsequent floors for up to 6s and flushes on exit
  * - Maintains a bounded retry queue with exponential backoff (`5s -> 10s -> 20s -> 40s`) on transient failures
  * - Preserves official Discourse telemetry headers (`X-SILENCE-LOGGER`, `Discourse-Present`, `Discourse-Logged-In`)
  */
@@ -13,6 +12,7 @@ export const PAUSE_UNLESS_SCROLLED_MS = 3 * 60 * 1000;
 export const MAX_TRACKING_TIME_PER_POST_MS = 6 * 60 * 1000;
 export const FLUSH_INTERVAL_MS = 60_000;
 export const UNREAD_RUSH_MIN_MS = 1_000;
+const MIN_RUSH_FLUSH_GAP_MS = 6_000; // Same per-topic interval as Android ScreenTrackEngine.
 export const MAX_TOPIC_RETRIES = 3;
 export const MAX_RETRY_QUEUE_SIZE = 24;
 export const MAX_POSTS_PER_BATCH = 25;
@@ -31,6 +31,9 @@ export interface ScreenTrackDeps {
   now?: () => number;
   sendBatch: (payload: TimingBatchPayload) => Promise<TimingSendOutcome>;
   onConfirmed?: (topicId: number, maxPostNumber: number) => void;
+  minSendIntervalMs?: number;
+  postVerifyQuietMs?: number;
+  startupQuietMs?: number;
 }
 
 interface QueuedTimingBatch {
@@ -44,11 +47,16 @@ export class ScreenTrackController {
   private readonly nowFn: () => number;
   private readonly sendBatch: (payload: TimingBatchPayload) => Promise<TimingSendOutcome>;
   private readonly onConfirmed?: (topicId: number, maxPostNumber: number) => void;
+  private readonly minSendIntervalMs: number;
+  private readonly postVerifyQuietMs: number;
+  private readonly startupQuietUntilMs: number;
 
   private currentTopicId: number | null = null;
   private lastTickMs = 0;
   private lastActivityMs = 0;
   private accumulatedSinceFlushMs = 0;
+  private lastFlushMs: number | null = null;
+  private lastSentAtMs = 0;
   private currentTopicTimeMs = 0;
   private documentVisible = true;
   private pausedForVerify = false;
@@ -67,6 +75,10 @@ export class ScreenTrackController {
     this.nowFn = deps.now ?? (() => Date.now());
     this.sendBatch = deps.sendBatch;
     this.onConfirmed = deps.onConfirmed;
+    this.minSendIntervalMs = Math.max(0, deps.minSendIntervalMs ?? 0);
+    this.postVerifyQuietMs = Math.max(0, deps.postVerifyQuietMs ?? 0);
+    const startupQuiet = Math.max(0, deps.startupQuietMs ?? 0);
+    this.startupQuietUntilMs = startupQuiet > 0 ? this.nowFn() + startupQuiet : 0;
   }
 
   getCurrentTopicId(): number | null {
@@ -105,8 +117,9 @@ export class ScreenTrackController {
   ): void {
     if (topicId <= 0) return;
     if (this.currentTopicId !== null && this.currentTopicId !== topicId) {
-      this.consolidateCurrentTopicLocked();
+      this.consolidateCurrentTopicLocked(nowMs);
     }
+    this.lastFlushMs = null;
     this.currentTopicId = topicId;
     this.lastTickMs = nowMs;
     this.lastActivityMs = nowMs;
@@ -157,8 +170,8 @@ export class ScreenTrackController {
       }
     } else {
       // Flush accumulated real dwell time immediately before backgrounding/hiding
-      this.consolidateCurrentTopicLocked();
-      void this.drainQueue(nowMs);
+      this.consolidateCurrentTopicLocked(nowMs);
+      void this.drainQueue(nowMs, true);
     }
   }
 
@@ -211,7 +224,6 @@ export class ScreenTrackController {
     }
 
     let accumulatedAny = false;
-    let hasUnreadRush = false;
 
     for (const postNum of this.onscreenPosts) {
       const prevTotal = this.totalTimingsMs.get(postNum) ?? 0;
@@ -223,11 +235,6 @@ export class ScreenTrackController {
       this.currentTimingsMs.set(postNum, nextCur);
       this.totalTimingsMs.set(postNum, prevTotal + allowed);
       accumulatedAny = true;
-
-      const readKey = `${this.currentTopicId}:${postNum}`;
-      if (!this.reportedReadPosts.has(readKey) && nextCur >= UNREAD_RUSH_MIN_MS) {
-        hasUnreadRush = true;
-      }
     }
 
     if (accumulatedAny) {
@@ -238,12 +245,22 @@ export class ScreenTrackController {
       this.accumulatedSinceFlushMs += diffMs;
     }
 
-    const shouldFlush =
-      (hasUnreadRush && this.currentTimingsMs.size > 0) ||
-      (this.accumulatedSinceFlushMs >= FLUSH_INTERVAL_MS && this.currentTimingsMs.size > 0);
+    // Include floors that left the viewport during the gap. Only a successful
+    // response below confirms a read, even if more floors have since appeared.
+    const canRush = this.lastFlushMs === null || nowMs < this.lastFlushMs ||
+      nowMs - this.lastFlushMs >= MIN_RUSH_FLUSH_GAP_MS;
+    let shouldFlush = this.accumulatedSinceFlushMs >= FLUSH_INTERVAL_MS;
+    if (canRush && !shouldFlush) {
+      for (const [floor, ms] of this.currentTimingsMs) {
+        if (ms >= UNREAD_RUSH_MIN_MS && !this.reportedReadPosts.has(`${this.currentTopicId}:${floor}`)) {
+          shouldFlush = true;
+          break;
+        }
+      }
+    }
 
     if (shouldFlush) {
-      this.consolidateCurrentTopicLocked();
+      this.consolidateCurrentTopicLocked(nowMs);
       void this.drainQueue(nowMs);
     } else if (this.queue.length > 0 && nowMs >= this.blockSendingUntilMs) {
       void this.drainQueue(nowMs);
@@ -254,7 +271,7 @@ export class ScreenTrackController {
     if (topicId != null && this.currentTopicId !== null && this.currentTopicId !== topicId) {
       return Promise.resolve();
     }
-    this.consolidateCurrentTopicLocked();
+    this.consolidateCurrentTopicLocked(nowMs);
     this.currentTopicId = null;
     this.onscreenPosts.clear();
     this.accumulatedSinceFlushMs = 0;
@@ -263,8 +280,8 @@ export class ScreenTrackController {
   }
 
   flushNow(nowMs = this.nowFn()): Promise<void> {
-    this.consolidateCurrentTopicLocked();
-    return this.drainQueue(nowMs);
+    this.consolidateCurrentTopicLocked(nowMs);
+    return this.drainQueue(nowMs, true);
   }
 
   pauseAndDropPending(): void {
@@ -280,9 +297,14 @@ export class ScreenTrackController {
     this.pausedForVerify = false;
     this.lastTickMs = nowMs;
     this.lastActivityMs = nowMs;
+    if (this.postVerifyQuietMs > 0) {
+      this.blockSendingUntilMs = Math.max(this.blockSendingUntilMs, nowMs + this.postVerifyQuietMs);
+    }
   }
 
   resetAll(): void {
+    this.lastFlushMs = null;
+    this.lastSentAtMs = 0;
     this.currentTopicId = null;
     this.lastTickMs = 0;
     this.lastActivityMs = 0;
@@ -298,7 +320,7 @@ export class ScreenTrackController {
     this.pausedForVerify = false;
   }
 
-  private consolidateCurrentTopicLocked(): void {
+  private consolidateCurrentTopicLocked(nowMs: number): void {
     if (this.currentTopicId === null || this.currentTimingsMs.size === 0) {
       this.accumulatedSinceFlushMs = 0;
       this.currentTopicTimeMs = 0;
@@ -319,6 +341,7 @@ export class ScreenTrackController {
     this.currentTimingsMs.clear();
     this.currentTopicTimeMs = 0;
     this.accumulatedSinceFlushMs = 0;
+    this.lastFlushMs = nowMs;
     this.enqueueBatch(topicId, topicTimeMs, copied);
   }
 
@@ -348,15 +371,35 @@ export class ScreenTrackController {
     });
   }
 
-  private async drainQueue(nowMs = this.nowFn()): Promise<void> {
+  private async drainQueue(nowMs = this.nowFn(), forceImmediate = false): Promise<void> {
     if (this.pausedForVerify || this.inFlight || this.queue.length === 0) return;
     if (nowMs < this.blockSendingUntilMs) return;
+    if (!forceImmediate && this.startupQuietUntilMs > 0 && nowMs < this.startupQuietUntilMs) return;
+    if (
+      !forceImmediate &&
+      this.minSendIntervalMs > 0 &&
+      this.lastSentAtMs > 0 &&
+      nowMs >= this.lastSentAtMs &&
+      nowMs - this.lastSentAtMs < this.minSendIntervalMs
+    ) {
+      return;
+    }
 
     this.inFlight = true;
     try {
       while (this.queue.length > 0 && !this.pausedForVerify) {
         const curNow = this.nowFn();
         if (curNow < this.blockSendingUntilMs) break;
+        if (!forceImmediate && this.startupQuietUntilMs > 0 && curNow < this.startupQuietUntilMs) break;
+        if (
+          !forceImmediate &&
+          this.minSendIntervalMs > 0 &&
+          this.lastSentAtMs > 0 &&
+          curNow >= this.lastSentAtMs &&
+          curNow - this.lastSentAtMs < this.minSendIntervalMs
+        ) {
+          break;
+        }
 
         const batch = this.queue.shift()!;
         const entries = Array.from(batch.timings.entries()).sort((a, b) => a[0] - b[0]);
@@ -399,6 +442,7 @@ export class ScreenTrackController {
         if (outcome === "ok") {
           this.consecutiveFailures = 0;
           this.blockSendingUntilMs = 0;
+          this.lastSentAtMs = this.nowFn();
           for (const [postNum] of headEntries) {
             this.reportedReadPosts.add(`${batch.topicId}:${postNum}`);
           }

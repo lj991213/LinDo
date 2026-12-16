@@ -105,14 +105,15 @@ test('a rendered desktop forum returns to the composer even after bootstrap node
   const hidden = {closest: selector => selector === '[hidden]' ? {} : null};
   const empty = {
     closest: () => null, matches: selector => selector === '.cf-turnstile',
-    children: [], getBoundingClientRect: () => ({height:0}),
+    children: [], getBoundingClientRect: () => ({width:0, height:0}),
   };
-  const active = {...empty, getBoundingClientRect: () => ({height:65})};
+  const visibleChild = {matches: () => false, closest: () => null};
+  const active = {...empty, children: [visibleChild], getBoundingClientRect: () => ({width:300, height:65})};
   assert.equal(inspect(doc(), null).forum, true);
   assert.equal(inspect(doc({widgets:[hidden]}), null).forum, true);
   assert.equal(inspect(doc({widgets:[empty]}), null).forum, true);
-  for (const node of [active, {...empty, matches: () => false}, {...empty, shadowRoot:{}},
-    {...empty, children:[{matches:() => false, closest:() => null}]}]) {
+  for (const node of [active, {...active, children: [], matches: () => false}, {...active, children: [], shadowRoot:{}},
+    {...active, children:[visibleChild]}]) {
     assert.equal(inspect(doc({widgets:[empty, node]}), null).challenge, true);
   }
   assert.equal(inspect(doc({widgets:[hidden, active]}), null).challenge, true);
@@ -140,6 +141,11 @@ test('desktop verification distinguishes rendered categories and hidden frames f
     const dom = new JSDOM('<header class="d-header"></header><main id="main-outlet"><div class="' + content +
       '"></div></main>' + widget, {url:'https://linux.do/categories', runScripts:'outside-only'});
     try {
+      // JSDOM has no layout engine (defaults all elements to 0x0); give Turnstile iframes realistic
+      // intrinsic browser dimensions while leaving CSS display/visibility checks to getComputedStyle.
+      dom.window.HTMLIFrameElement.prototype.getBoundingClientRect = () => ({
+        width: 300, height: 65, top: 0, left: 0, right: 300, bottom: 65, x: 0, y: 0, toJSON() {}
+      });
       const status = dom.window.eval('(' + probe + ')')(dom.window.document, null);
       assert.equal(status.forum === true, passed, content + ' ' + widget);
       assert.equal(status.challenge === true, !passed);
@@ -169,4 +175,22 @@ test('an account appearing while the session request is pending wins over its gu
     return '';
   }};
   assert.equal((await check(me, doc, undefined, true)).expired, false);
+});
+
+test('retain both the guest session status and the blocked homepage without logging content', async () => {
+  for (const stage of ['home', 'session']) {
+    const blocked = new Response('<html>private diagnostic fixture</html>', {status:429, headers:{
+      'cf-mitigated':'challenge', 'Retry-After':'0', 'X-RateLimit-Reset':'8', 'Content-Type':'text/html'
+    }});
+    const ctx = {location:{origin:'https://linux.do'}, AbortSignal,
+      fetch:async path => stage === 'home' && path !== '/' ? empty404 : blocked};
+    const evidence = await vm.runInNewContext('('+probe+')('+inspector+',false)',ctx);
+    assert.equal(evidence.status, stage === 'home' ? 404 : 429);
+    assert.equal(evidence.fault.stage, stage);
+    assert.equal(evidence.fault.status, 429);
+    assert.equal(evidence.fault.challenge,'challenge');
+    assert.equal(evidence.fault.rateLimitReset,'8');
+    assert.equal(evidence.pageGuest,null);
+    assert(!JSON.stringify(evidence).includes('private diagnostic fixture'));
+  }
 });

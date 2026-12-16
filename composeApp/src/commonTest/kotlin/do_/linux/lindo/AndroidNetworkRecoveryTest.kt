@@ -626,7 +626,7 @@ class AndroidNetworkRecoveryTest {
         assertFalse("fallback_cf_val" in fallback.diagnosticSummary)
     }
 
-    @Test fun clearanceRejectionTrackerTriggersSingleAutoResetThenCircuitBreaks() {
+    @Test fun clearanceRejectionTrackerCircuitBreaksDirectlyWithoutDestructiveAutoReset() {
         val tracker = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
         tracker.seedInitialClearance("cf#pre_existing")
 
@@ -653,28 +653,15 @@ class AndroidNetworkRecoveryTest {
         assertEquals(1, r1Dup.freshRejectionsInPhase)
         assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, r1Dup.action)
 
-        // 3. Second newly minted cf_clearance rejected -> AUTO_RESET_IN_PLACE (once) & phase counter resets.
+        // 3. Second newly minted cf_clearance rejected -> CIRCUIT_BREAK directly without wiping cookies/WebStorage.
         val r2 = tracker.onChallengedMainFrame("cf#fresh_2", inAutoResetCooldown = false)
         assertTrue(r2.rejectedFreshTicket)
-        assertEquals(0, r2.freshRejectionsInPhase)
-        assertTrue(r2.resetAlreadyPerformed)
-        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.AUTO_RESET_IN_PLACE, r2.action)
-        assertFalse(tracker.isCircuitBroken())
-
-        // 4. After reset, 1st fresh rejection -> NONE; 2nd fresh rejection -> CIRCUIT_BREAK.
-        val post1 = tracker.onChallengedMainFrame("cf#post_1", inAutoResetCooldown = true)
-        assertTrue(post1.rejectedFreshTicket)
-        assertEquals(1, post1.freshRejectionsInPhase)
-        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, post1.action)
-
-        val post2 = tracker.onChallengedMainFrame("cf#post_2", inAutoResetCooldown = true)
-        assertTrue(post2.rejectedFreshTicket)
-        assertEquals(2, post2.freshRejectionsInPhase)
-        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, post2.action)
+        assertEquals(2, r2.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, r2.action)
         assertTrue(tracker.isCircuitBroken())
 
         // Sticky while circuit-broken.
-        val sticky = tracker.onChallengedMainFrame("cf#post_3", inAutoResetCooldown = true)
+        val sticky = tracker.onChallengedMainFrame("cf#post_3", inAutoResetCooldown = false)
         assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, sticky.action)
 
         // Reaching forum resets circuit break & phase counter.
@@ -685,33 +672,42 @@ class AndroidNetworkRecoveryTest {
         assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, afterForum.action)
     }
 
-    @Test fun clearanceRejectionTrackerHonorsCrossModalCooldownAndManualReload() {
-        AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
-        try {
-            val t0 = 1_000_000L
-            assertFalse(AndroidVerificationEnginePolicy.isInAutoResetCooldown(t0))
-            AndroidVerificationEnginePolicy.recordAutoReset(t0)
-            assertTrue(AndroidVerificationEnginePolicy.isInAutoResetCooldown(t0 + 60_000L))
-            assertFalse(
-                AndroidVerificationEnginePolicy.isInAutoResetCooldown(
-                    t0 + AndroidVerificationEnginePolicy.AUTO_RESET_COOLDOWN_MS
-                )
-            )
+    @Test fun circuitBreakerRecoveryGuidanceAndManualReloadReset() {
+        val echCopy = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(echActive = true, vpnActive = false)
+        assertTrue("跟随系统网络" in echCopy)
+        val vpnCopy = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(echActive = false, vpnActive = true)
+        assertTrue("challenges.cloudflare.com" in vpnCopy)
+        val plainCopy = AndroidVerificationEnginePolicy.describeCircuitBreakerRecovery(echActive = false, vpnActive = false)
+        assertTrue("重新加载" in plainCopy)
 
-            // Reopened modal within 10-minute cooldown skips auto-reset and circuit-breaks after 2 fresh rejections.
-            val reopened = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
-            val c1 = reopened.onChallengedMainFrame("cf#reopen_1", inAutoResetCooldown = true)
-            assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, c1.action)
-            val c2 = reopened.onChallengedMainFrame("cf#reopen_2", inAutoResetCooldown = true)
-            assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, c2.action)
-            assertTrue(reopened.isCircuitBroken())
+        val tracker = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, tracker.onChallengedMainFrame("cf#reopen_1").action)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, tracker.onChallengedMainFrame("cf#reopen_2").action)
+        assertTrue(tracker.isCircuitBroken())
 
-            // Manual reload clears circuit break for user retry.
-            reopened.onManualReload()
-            assertFalse(reopened.isCircuitBroken())
-        } finally {
-            AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
-        }
+        // Manual reload clears circuit break for user retry.
+        tracker.onManualReload()
+        assertFalse(tracker.isCircuitBroken())
+    }
+
+    @Test fun singleProvenChallengedClearancePurgedOnlyWhenRequestedBeforeChallengeEscalation() {
+        val reportDefault = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+            rawCookieHeader = "cf_clearance=dead_tok_1; __cf_bm=keep_bm; _t=keep_t",
+            rawCookieInfos = emptyList(),
+            isChallenged = { it == "dead_tok_1" },
+            purgeIfOnlyChallenged = false
+        )
+        assertFalse(reportDefault.shouldPurgeStale)
+
+        val reportEscalate = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+            rawCookieHeader = "cf_clearance=dead_tok_1; __cf_bm=keep_bm; _t=keep_t",
+            rawCookieInfos = emptyList(),
+            isChallenged = { it == "dead_tok_1" },
+            purgeIfOnlyChallenged = true
+        )
+        assertTrue(reportEscalate.shouldPurgeStale)
+        assertTrue(reportEscalate.expirySpecs.isNotEmpty())
+        assertTrue(reportEscalate.expirySpecs.all { (_, spec) -> spec.startsWith("cf_clearance=;") })
     }
 
     @Test fun challengeFallbackUrlMatchingAndSubpathFallbackExclusionPreventLoops() {
@@ -845,18 +841,110 @@ class AndroidNetworkRecoveryTest {
             )
         )
 
-        // User passes Turnstile -> Cloudflare forwards /challenge?__cf_chl_tk=... to Discourse origin (non-challenge 404)
-        // with fresh cf_clearance -> completes immediately without redirecting back to /!
+        // Build 185: the 404 and healthy cookie were observed while page 2 was still current.
+        // onPageStarted(page 3) followed 11 ms after the decision. Only page 3 can finish.
+        gate.onMainFrameFinished(e2)
+        val target = "https://linux.do/challenge?__cf_chl_tk=passed_tok"
+        gate.onMainFrameHttpError(target, statusCode = 404, challenged = false)
+        assertNull(gate.claimChallengeRoute404())
+        val e3 = gate.onPageStarted(target)
+        assertEquals(e3, gate.claimChallengeRoute404())
+        gate.onMainFrameFinished(e3)
+        assertTrue(gate.isChallengeRoute404(e3))
+        assertFalse(gate.shouldEvaluateCommittedForum(e3))
+        assertNull(gate.claimChallengeRoute404())
         assertEquals(
             AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE,
             AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
-                url = "https://linux.do/challenge?__cf_chl_tk=passed_tok",
+                url = target,
                 statusCode = 404,
                 challenged = false,
                 challengeObserved = true,
                 hasHealthyClearance = true
             )
         )
+    }
+
+    @Test fun challenge404BeforeStartBelongsToNextEpochEvenIfPreviousPageFinishesLate() {
+        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        val url = "https://linux.do/challenge"
+        val challenged = gate.onPageStarted(url)
+        gate.onMainFrameHttpError(url, 403, challenged = true)
+        gate.onMainFrameHttpError(url, 404, challenged = false)
+        assertNull(gate.claimChallengeRoute404())
+        gate.onMainFrameFinished(challenged)
+        val origin = gate.onPageStarted(url)
+        assertEquals(origin, gate.claimChallengeRoute404())
+        assertFalse(gate.isEpochChallenged(origin))
+        gate.onMainFrameFinished(origin)
+        assertTrue(gate.isChallengeRoute404(origin))
+        assertNull(gate.claimChallengeRoute404())
+        assertFalse(gate.shouldEvaluateCommittedForum(origin))
+        gate.onPageStarted(url)
+        assertFalse(gate.isChallengeRoute404(origin))
+        assertNull(gate.claimChallengeRoute404())
+    }
+
+    @Test fun challenge404AfterStartIsConsumedOnceAndCancelledOnFailureOrNewNavigation() {
+        val url = "https://linux.do/challenge?redirect=1"
+        for (committed in listOf(false, true)) {
+            val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+            val epoch = gate.onPageStarted(url)
+            if (committed) gate.onMainFrameCommitted(epoch)
+            gate.onMainFrameHttpError(url, 404, challenged = false)
+            assertEquals(epoch, gate.claimChallengeRoute404())
+            assertNull(gate.claimChallengeRoute404())
+            gate.onMainFrameNetworkError(epoch)
+            assertFalse(gate.isChallengeRoute404(epoch))
+            gate.onPageStarted(url)
+            assertNull(gate.claimChallengeRoute404())
+        }
+    }
+
+    @Test fun challenge404DoesNotAcceptAnotherHostTopicOrChallengedResponse() {
+        for (url in listOf("https://linux.do/t/777", "https://other.invalid/challenge", "https://linux.do/challenge")) {
+            val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+            gate.onMainFrameHttpError(url, 404, challenged = url == "https://linux.do/challenge")
+            gate.onPageStarted(url)
+            assertNull(gate.claimChallengeRoute404())
+        }
+    }
+
+    @Test fun challenge404WaitsForSlowCookieAndNeverAcceptsAChangingOrLateValueOnTimeout() {
+        val budget = AndroidVerificationEnginePolicy.POST_CHALLENGE_SETTLE_404_BUDGET_MS
+        fun observation() = AndroidVerificationEnginePolicy.ClearanceSettleTracker(
+            setOf("old"), 0L, maxBudgetMs = budget
+        )
+        val slow = observation()
+        assertFalse(slow.evaluate("old", 2_500L))
+        assertFalse(slow.evaluateAll(listOf("old", "new"), 4_000L))
+        assertFalse(slow.evaluate("new", 5_249L))
+        assertTrue(slow.evaluate("new", 5_250L))
+        assertEquals("new", slow.settledClearance)
+
+        val changing = observation()
+        assertFalse(changing.evaluate("first", budget - 1_000))
+        assertTrue(changing.evaluate("second", budget))
+        assertNull(changing.settledClearance)
+        val stale = observation()
+        assertTrue(stale.evaluate("old", budget))
+        assertNull(stale.settledClearance)
+    }
+
+    @Test fun postChallenge404RequiresFreshUnchallengedEvidenceEvenAfterSettleTimeout() {
+        val policy = AndroidVerificationEnginePolicy
+        val initial = policy.clearanceValues("cf_clearance=old", listOf("cf_clearance=partitioned; Partitioned"))
+        fun accepts(current: String, observed: Boolean = true): Boolean {
+            val usable = policy.hasUsableClearance(listOf(current), initial) { it == "rejected" }
+            return policy.evaluateChallengeRouteOriginResponse(
+                policy.CHALLENGE_FALLBACK_URL, 404, false, observed, usable
+            ) == AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE
+        }
+        val tracker = AndroidVerificationEnginePolicy.ClearanceSettleTracker(initial, 0L)
+        assertTrue(tracker.evaluate("old", policy.POST_CHALLENGE_SETTLE_MAX_BUDGET_MS))
+        for (value in listOf("", "old", "partitioned", "rejected")) assertFalse(accepts(value))
+        assertFalse(accepts("fresh", observed = false))
+        assertTrue(accepts("fresh"))
     }
 
     @Test fun unchallengedForumAndFallbackDoNotReportVerificationPassed() {
@@ -1015,5 +1103,472 @@ class AndroidNetworkRecoveryTest {
                 body = "<html>wait</html>"
             )
         )
+    }
+
+    @Test fun multiVariantChallengedClearanceSetDoesNotOverwriteAndClearsOnRotation() {
+        CfClearanceAuthority.reset()
+        try {
+            CfClearanceAuthority.noteChallenged("stale_host_cf")
+            CfClearanceAuthority.noteChallenged("stale_domain_cf")
+            assertTrue(CfClearanceAuthority.isChallenged("stale_host_cf"))
+            assertTrue(CfClearanceAuthority.isChallenged("stale_domain_cf"))
+            assertNull(CfClearanceAuthority.selectWinner(listOf("stale_host_cf", "stale_domain_cf")))
+
+            val rotated = CfClearanceAuthority.selectWinner(
+                listOf("stale_host_cf", "stale_domain_cf", "fresh_rotated_cf"),
+                verified = true
+            )
+            assertEquals("fresh_rotated_cf", rotated)
+            assertFalse(CfClearanceAuthority.isChallenged("stale_host_cf"))
+            assertFalse(CfClearanceAuthority.isChallenged("stale_domain_cf"))
+            assertNull(CfClearanceAuthority.challenged)
+        } finally {
+            CfClearanceAuthority.reset()
+        }
+    }
+
+    @Test fun headerlessNonChallenge429ArmsShortLocalCooldownWithoutServerCountdownBanner() = runBlocking {
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        try {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            LinuxDoRepository.clearTransientRateLimit()
+            LinuxDoRepository.recordServerRateLimit(null, null)
+            assertTrue(LinuxDoRepository.isRateLimitedNow(), "headerless 429 must arm a short local cooldown")
+            assertFalse(
+                LinuxDoRepository.hasActiveServerRateLimitWait(),
+                "headerless 429 must not fabricate a long server countdown banner"
+            )
+        } finally {
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+        }
+    }
+
+    @Test fun linkPickerSearchDoesNotCascadeToFullSearchAfter429() = runBlocking {
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val requestedUrls = mutableListOf<String>()
+        try {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                requestedUrls += url
+                429 to """{"errors":["slow down"],"error_type":"rate_limit"}"""
+            }
+            val err = assertFailsWith<ApiReadException> {
+                LinuxDoRepository.searchTopicsForLinkPicker("lindo429guard")
+            }
+            assertEquals(ApiFailureKind.RateLimited, err.kind)
+            assertEquals(
+                1,
+                requestedUrls.size,
+                "429 on /search/query.json must not cascade into /search.json: $requestedUrls"
+            )
+        } finally {
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            LinuxDoRepository.clearTransientRateLimit()
+        }
+    }
+
+    @Test fun missingBrowserSessionCredentialNeverCrashesBackgroundOrBooleanMutations() = runBlocking {
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val auth = UserApiKeyAuthManager
+        val repo = LinuxDoRepository
+        try {
+            auth.restorePersistedSession(
+                AuthenticatedUserProfile(42, "wind", "Wind"),
+                null,
+                "_t=saved_cookie_token; cf_clearance=fixture"
+            )
+            var executorCalls = 0
+            auth.webViewHttpExecutor = { _, _, _, _ ->
+                executorCalls++
+                repo.requireBrowserWriteCredential(hasToken = false, hasApiKeyHeader = false)
+                200 to "{}"
+            }
+
+            // 1. Background timings & MessageBus poll must degrade cleanly (no uncaught ApiMutationException on @main)
+            val batch = do_.linux.lindo.core.connect.ConsolidatedTimingBatch(
+                topicId = 3364890,
+                topicTimeMs = 1_500,
+                timingsMs = mutableMapOf(1 to 1_500)
+            )
+            assertNull(repo.sendTopicTimings(batch))
+            assertNull(repo.pollMessageBus("cid-test", mapOf("/latest" to 1L)))
+
+            // 2. Result-object & Boolean UI mutations must return failure cleanly instead of crashing UI coroutines
+            val reaction = repo.togglePostReactionDetailed(100, "heart")
+            assertFalse(reaction.ok)
+            assertTrue(reaction.errorMessage.orEmpty().contains("浏览器登录状态已丢失"))
+
+            val boost = repo.createPostBoost(100, "nice")
+            assertFalse(boost.ok)
+            assertTrue(boost.errorMessage.orEmpty().contains("浏览器登录状态已丢失"))
+
+            val delBoost = repo.deletePostBoost(100, 1L)
+            assertFalse(delBoost.ok)
+            assertTrue(delBoost.errorMessage.orEmpty().contains("浏览器登录状态已丢失"))
+
+            assertFalse(repo.setTopicNotificationLevel(3364890, 2))
+            assertTrue(repo.lastMutationErrorOr("").contains("浏览器登录状态已丢失"))
+
+            assertFalse(repo.toggleFollowUser("jedilus", follow = true))
+            assertTrue(repo.lastMutationErrorOr("").contains("浏览器登录状态已丢失"))
+
+            assertFalse(repo.markNotificationsRead())
+            assertFalse(repo.markSingleNotificationRead(501))
+            assertFalse(repo.deletePost(100))
+            assertFalse(repo.deleteBookmark(10))
+            assertFalse(repo.deleteBookmarkById(10))
+            assertNull(repo.saveBookmarkWithReminder(100, "memo"))
+            assertFalse(repo.acceptPostSolution(100))
+            assertFalse(repo.unacceptPostSolution(100))
+            assertFalse(repo.flagPost(100, 4, "spam"))
+            assertFalse(repo.inviteUserToPm(10, "jedilus"))
+            assertFalse(repo.removeUserFromPm(10, "jedilus"))
+            assertFalse(repo.revokeUserApiKeySilently("temp-key"))
+
+            // 3. Diagnostic report send surfaces an actionable login-state notice instead of opaque failure
+            val diagErr = assertFailsWith<DiagnosticSendException> {
+                repo.sendDiagnosticReport("wind", auth.sessionGeneration, "diag.log", "log body")
+            }
+            assertEquals("已导出，登录状态异常，请重新登录后再发送", diagErr.notice)
+            assertTrue(executorCalls >= 15)
+
+            // 4. Once SessionReseedGuard pauses a suspect token, sendTopicTimings skips before touching WebView
+            val callsBeforeGuard = executorCalls
+            repo.sessionReseedGuard.noteSuspect("saved_cookie_token", auth.sessionGeneration)
+            assertNull(repo.sendTopicTimings(batch))
+            assertEquals(callsBeforeGuard, executorCalls, "sendTopicTimings should skip locally while reseed is paused")
+        } finally {
+            auth.webViewHttpExecutor = prevExec
+            auth.logout()
+            CookieSentinel.clearAll()
+        }
+    }
+
+    @Test fun postChallengeCommittedNavigationFastTracksAndSalvagesManualCloseWithFreshClearance() {
+        CfClearanceAuthority.reset()
+        try {
+            val policy = AndroidVerificationEnginePolicy
+            val preVerify = setOf("cf_stale_263fb9")
+            CfClearanceAuthority.noteChallenged("cf_stale_263fb9")
+
+            // Page 1: initial challenge page (429 cf-mitigated=challenge). Must NEVER fast-track or salvage dismiss!
+            val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+            gate.onMainFrameHttpError("https://linux.do/t/3296532", statusCode = 429, challenged = true)
+            val e1 = gate.onPageStarted("https://linux.do/t/3296532")
+            gate.onMainFrameCommitted(e1)
+            assertFalse(gate.canFastTrackCommittedPostChallenge(e1, isChallengeDocument = false))
+            assertFalse(gate.canSalvagePostChallengeDismiss())
+
+            // Page 2: Turnstile passes and redirects to main frame (state=waiting before #data-preloaded finishes).
+            // Chromium CookieManager already received the brand-new unchallenged cf_clearance (`cf_fresh_b21855`).
+            val e2 = gate.onPageStarted("https://linux.do/t/3296532")
+            // Even 200ms after onPageStarted (before onPageCommitVisible), manual `×` close salvages the fresh clearance:
+            assertTrue(gate.canSalvagePostChallengeDismiss())
+            val hasFresh = policy.hasUsableClearance(
+                values = listOf("cf_stale_263fb9", "cf_fresh_b21855"),
+                excluding = preVerify,
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertTrue(hasFresh)
+            assertTrue(
+                policy.shouldSalvageManualDismissAsVerified(
+                    verifying = true,
+                    circuitBroken = false,
+                    noChallengePrompted = false,
+                    hasPageError = false,
+                    sameAccountSession = true,
+                    challengeObserved = true,
+                    reloadedAfterChallenge = false,
+                    host = "linux.do",
+                    epochEligible = gate.canSalvagePostChallengeDismiss(),
+                    freshClearanceRotated = hasFresh
+                )
+            )
+            // Without a fresh unchallenged cf_clearance (e.g. only pre-verify or challenged cookie), dismiss is NOT salvaged:
+            val onlyStale = policy.hasUsableClearance(
+                values = listOf("cf_stale_263fb9"),
+                excluding = preVerify,
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertFalse(onlyStale)
+            assertFalse(
+                policy.shouldSalvageManualDismissAsVerified(
+                    verifying = true,
+                    circuitBroken = false,
+                    noChallengePrompted = false,
+                    hasPageError = false,
+                    sameAccountSession = true,
+                    challengeObserved = true,
+                    reloadedAfterChallenge = false,
+                    host = "linux.do",
+                    epochEligible = gate.canSalvagePostChallengeDismiss(),
+                    freshClearanceRotated = onlyStale
+                )
+            )
+
+            // Once onPageCommitVisible(page=2) fires while Discourse DOM is still streaming (isForum = false),
+            // fast-track triggers immediately without waiting 8–10s for full Ember/HTML payload:
+            gate.onMainFrameCommitted(e2)
+            assertTrue(gate.canFastTrackCommittedPostChallenge(e2, isChallengeDocument = false))
+            assertTrue(
+                policy.canFastTrackPostChallengeClearance(
+                    host = "linux.do",
+                    challengeObserved = true,
+                    reloadedAfterChallenge = false,
+                    epochEligible = gate.canFastTrackCommittedPostChallenge(e2, isChallengeDocument = false),
+                    freshClearanceRotated = hasFresh
+                )
+            )
+
+            // Guardrails: if page=2 renders a JS challenge interstitial or hits a non-challenge 404 on a restricted
+            // topic (before root fallback), neither fast-track nor dismiss salvage is permitted on that failed epoch:
+            assertFalse(gate.canFastTrackCommittedPostChallenge(e2, isChallengeDocument = true))
+            val jsChallengeGate = AndroidVerificationEnginePolicy.VerificationEpochGate().apply {
+                onMainFrameHttpError("https://linux.do/", statusCode = 429, challenged = true)
+                onPageStarted("https://linux.do/")
+                val p2 = onPageStarted("https://linux.do/")
+                onMainFrameCommitted(p2)
+                onJsChallengeObserved(p2)
+            }
+            assertFalse(jsChallengeGate.canFastTrackCommittedPostChallenge(2L, isChallengeDocument = false))
+            assertFalse(jsChallengeGate.canSalvagePostChallengeDismiss())
+
+            val restrictedTopicGate = AndroidVerificationEnginePolicy.VerificationEpochGate().apply {
+                onMainFrameHttpError("https://linux.do/t/9999999", statusCode = 429, challenged = true)
+                val p1 = onPageStarted("https://linux.do/t/9999999")
+                onMainFrameCommitted(p1)
+                onMainFrameFinished(p1)
+                onMainFrameHttpError("https://linux.do/t/9999999", statusCode = 404, challenged = false)
+                val p2 = onPageStarted("https://linux.do/t/9999999")
+                onMainFrameCommitted(p2)
+            }
+            assertFalse(restrictedTopicGate.canFastTrackCommittedPostChallenge(2L, isChallengeDocument = false))
+            assertFalse(restrictedTopicGate.canSalvagePostChallengeDismiss())
+        } finally {
+            CfClearanceAuthority.reset()
+        }
+    }
+
+    @Test
+    fun unchallengedOriginProbeAndSingle404GuardAndInteractiveChatBypassQuietWindow() = kotlinx.coroutines.runBlocking {
+        // 1. Unchallenged HTML origin probe resolves JSON 429 vs HTML 200 mismatch cleanly
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.COMPLETE_AS_HEALTHY_API,
+            AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                probeStatus = 200,
+                probeChallenged = false,
+                probeHasCsrf = true,
+                challengeFallbackAttempted = false
+            )
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ESCALATE_TO_CHALLENGE_ROUTE,
+            AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                probeStatus = 429,
+                probeChallenged = true,
+                probeHasCsrf = false,
+                challengeFallbackAttempted = false
+            )
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.UnchallengedOriginProbeDecision.ORIGIN_REACHED_WITHOUT_CHALLENGE,
+            AndroidVerificationEnginePolicy.decideUnchallengedOriginProbeAction(
+                probeStatus = 429,
+                probeChallenged = true,
+                probeHasCsrf = false,
+                challengeFallbackAttempted = true
+            )
+        )
+
+        // 2. Deleted/no-permission topic HTTP 404 never double-fires when browser `_t` cookie was already intact
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevCanRecover = UserApiKeyAuthManager.canRecoverMissingBrowserSession
+        val prevUser = UserApiKeyAuthManager.currentUser
+        CookieSentinel.clearAll()
+        LinuxDoRepository.clearTransientRateLimit()
+        try {
+            CookieSentinel.ingestRawCookieString("_t=intact_session_token; cf_clearance=cf_ok", domain = "linux.do")
+            UserApiKeyAuthManager.recordWebSessionLogin(
+                username = "tester",
+                displayName = "Tester",
+                avatarUrl = "",
+                trustLevel = 2,
+                userId = 77
+            )
+            var topic404Calls = 0
+            UserApiKeyAuthManager.canRecoverMissingBrowserSession = { false }
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                if (url.contains("/t/2709627.json")) {
+                    topic404Calls++
+                    404 to """{"errors":["找不到请求的 URL 或资源。"],"error_type":"not_found"}"""
+                } else {
+                    200 to "{}"
+                }
+            }
+            val missing = LinuxDoRepository.fetchTopicDetail(2709627, trackVisit = false)
+            assertEquals(1, topic404Calls, "Genuine 404 with intact _t must never fire a duplicate 404 request")
+            assertTrue(missing.unavailable)
+
+            // When `_t` WAS missing and restored (`canRecoverMissingBrowserSession = { true }`), replay still heals PMs
+            var healedCalls = 0
+            UserApiKeyAuthManager.canRecoverMissingBrowserSession = { true }
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                if (url.contains("/t/880001.json")) {
+                    healedCalls++
+                    if (healedCalls == 1) 404 to """{"error_type":"not_found"}"""
+                    else 200 to """{"id":880001,"title":"恢复私信","archetype":"private_message","posts_count":1,"post_stream":{"stream":[1],"posts":[{"id":1,"post_number":1,"username":"tester","cooked":"<p>ok</p>"}]}}"""
+                } else {
+                    200 to "{}"
+                }
+            }
+            val healed = LinuxDoRepository.fetchTopicDetail(880001, trackVisit = false)
+            assertEquals(2, healedCalls)
+            assertNull(healed.loadError)
+
+            // 3. Post-verify 20s quiet window never marks CommunityPanelState.listFailed on background poll,
+            // while interactive Chat open loads immediately via foreground lane!
+            val panel = do_.linux.lindo.ui.CommunityPanelState("tester")
+            var chatHttpCalls = 0
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, headers ->
+                if (url.contains("/chat/api/me/channels")) {
+                    chatHttpCalls++
+                    val bg = headers["Discourse-Background"] == "true"
+                    assertFalse(bg, "Interactive chat read must bypass background quiet lane")
+                    200 to """{"direct_message_channels":[{"id":9,"current_user_membership":{"muted":false}}],"tracking":{"channel_tracking":{"9":{"unread_count":1}}}}"""
+                } else {
+                    200 to "{}"
+                }
+            }
+            LinuxDoRepository.armPostVerifyBackgroundQuietWindow(System.currentTimeMillis())
+            assertNull(panel.readChannels(77, interactive = false))
+            assertFalse(panel.listFailed, "Local post-verify deferral must NOT mark chat list as failed")
+            assertEquals(0, chatHttpCalls)
+
+            val snap = assertNotNull(panel.readChannels(77, interactive = true))
+            assertFalse(panel.listFailed)
+            assertEquals(1, snap.channels.size)
+            assertEquals(1, chatHttpCalls)
+        } finally {
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.canRecoverMissingBrowserSession = prevCanRecover
+            if (prevUser == null) UserApiKeyAuthManager.logout()
+            CookieSentinel.clearAll()
+        }
+    }
+
+    @Test
+    fun cookieSentinelPurgesConsumedRtAndIsolatesSubresourceCookiesAndSpacesVpnSessionChecks() = kotlinx.coroutines.runBlocking {
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevBrowserOnly = UserApiKeyAuthManager.requireBrowserTransportOnly
+        val prevEchSnap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+        CookieSentinel.clearAll()
+        try {
+            UserApiKeyAuthManager.webViewHttpExecutor = null
+            UserApiKeyAuthManager.requireBrowserTransportOnly = false
+
+            // 1. Login snapshot carries `_t`, `_forum_session`, single-use `_rt`, and `cf_clearance`:
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=tok_initial; _forum_session=fs_initial; _rt=rt_single_use; cf_clearance=cf_live",
+                domain = "linux.do"
+            )
+            assertEquals("rt_single_use", CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_rt"]?.value)
+            // Persistence/default header (`buildCookieHeader`) must NEVER export ephemeral `_rt` to disk!
+            val diskSnapshot = CookieSentinel.buildCookieHeader(targetHost = "linux.do", includeCloudflareCookies = true)
+            assertTrue(diskSnapshot.contains("_t=tok_initial"))
+            assertFalse(diskSnapshot.contains("_rt="), "Ephemeral _rt must never be exported to persisted raw_cookies")
+
+            // Subresource cookie isolation:
+            // - Public avatars/emojis carry ZERO account session cookies (`_t`, `_forum_session`, `_rt`):
+            val avatarHeader = CookieSentinel.buildSubresourceCookieHeader(
+                urlPath = "/user_avatar/linux.do/alice/144/123_2.png",
+                targetHost = "linux.do",
+                includeCloudflareCookies = true
+            )
+            assertFalse(avatarHeader.contains("_t="))
+            assertFalse(avatarHeader.contains("_forum_session="))
+            assertFalse(avatarHeader.contains("_rt="))
+            assertTrue(avatarHeader.contains("cf_clearance=cf_live"))
+
+            // - Protected origin uploads carry read-only `_t`, strictly stripping `_rt` and `_forum_session`:
+            val uploadHeader = CookieSentinel.buildSubresourceCookieHeader(
+                urlPath = "/uploads/default/original/4X/a/b/c/file.png",
+                targetHost = "linux.do",
+                includeCloudflareCookies = false
+            )
+            assertEquals("_t=tok_initial", uploadHeader)
+
+            // 2. Browser consumes & deletes `_rt` on first API call (`GET /latest.json` -> `_rt` absent):
+            // `CookieSentinel` must immediately purge the consumed `_rt` (zero zombie `_rt` retention!).
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=tok_rotated; _forum_session=fs_rotated; cf_clearance=cf_live",
+                domain = "linux.do"
+            )
+            assertNull(
+                CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_rt"],
+                "Consumed _rt missing from authoritative browser snapshot must be purged immediately"
+            )
+            assertEquals("tok_rotated", CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value)
+
+            // 3. Redacted forensic `BridgeCallDiagSink` metadata carries `t=t#...`, `rtTag=rt#...`, `loggedOutHdr=true`
+            val sink = do_.linux.lindo.core.network.BridgeCallDiagSink().apply {
+                cfTag = "cf#b34952"
+                tTag = "t#1a2b3c"
+                hasRt = true
+                rtTag = "rt#9f8e7d"
+                loggedOutHeader = true
+                csrfMode = "cached"
+                requestTag = "2a7a90ea"
+                responseSource = "target"
+                targetDispatched = true
+            }
+            val meta = sink.formatCompactMeta()
+            assertTrue(meta.contains("cf=cf#b34952 t=t#1a2b3c rt=true rtTag=rt#9f8e7d loggedOutHdr=true"))
+
+            // 4. VPN mode (`echActive = false, vpnActive = true`) ALSO spaces background auth-failure session checks
+            // so `403 -> /session/current.json -> confirm -> GET /` never bursts 4 requests within 2.1s!
+            do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(
+                prevEchSnap.copy(
+                    mode = do_.linux.lindo.core.network.EchRoutingMode.SYSTEM_DEFAULT,
+                    active = false,
+                    vpnActive = true
+                )
+            )
+            val user = AuthenticatedUserProfile(userId = 88, username = "huawei_vpn", displayName = "H", trustLevel = 2)
+            UserApiKeyAuthManager.restorePersistedSession(user, null, "_t=vpn_tok")
+            val timestamps = java.util.concurrent.CopyOnWriteArrayList<Long>()
+            val homeReached = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val triggerAtMs = System.currentTimeMillis()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                timestamps += System.currentTimeMillis()
+                when (url) {
+                    "https://linux.do/session/current.json" -> 404 to ""
+                    "https://linux.do/" -> {
+                        homeReached.complete(Unit)
+                        200 to "<html>inconclusive</html>"
+                    }
+                    else -> 200 to "{}"
+                }
+            }
+            LinuxDoRepository.scheduleAuthVerificationIfNeeded(passive = false)
+            kotlinx.coroutines.withTimeout(10_000L) { homeReached.await() }
+            assertEquals(3, timestamps.size)
+            val firstGap = timestamps[0] - triggerAtMs
+            val secondGap = timestamps[1] - timestamps[0]
+            val thirdGap = timestamps[2] - timestamps[1]
+            assertTrue(firstGap >= 1_000L, "VPN auth-denial first probe should wait ~1.2s, got ${firstGap}ms")
+            assertTrue(secondGap >= 1_400L, "VPN confirm probe should wait ~1.6s, got ${secondGap}ms")
+            assertTrue(thirdGap >= 1_600L, "VPN homepage confirmation should wait ~1.8s, got ${thirdGap}ms")
+        } finally {
+            do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(prevEchSnap)
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.requireBrowserTransportOnly = prevBrowserOnly
+            UserApiKeyAuthManager.logout()
+            CookieSentinel.clearAll()
+        }
     }
 }

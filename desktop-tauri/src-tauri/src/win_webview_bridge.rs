@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+use crate::bridge::NO_NAVIGATION_ERROR;
 use crate::platform_bridge::{
     build_win_async_cancel_js, build_win_async_isolated_js, build_win_async_launch_js,
     build_win_async_poll_js, format_windows_memory_diag, next_win_async_poll_delay_ms,
@@ -292,9 +293,11 @@ fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
                 || !matches!(url.host_str(), Some("auth_redirect" | "qr-login"))
             {
                 if window_label == BRIDGE_WINDOW_LABEL {
-                    if crate::platform_bridge::is_cloudflare_challenge_nav_url(url) {
-                        CHALLENGE.observe();
-                    } else if CHALLENGE.seen()
+                    // `observe_main_document`'s `NavigationStarting` handler runs after `on_navigation`
+                    // and resets per-document challenge state via `CHALLENGE.begin_document()` before
+                    // observing challenge URLs, so track post-challenge navs and wake verifier here.
+                    if !crate::platform_bridge::is_cloudflare_challenge_nav_url(url)
+                        && CHALLENGE.seen()
                         && is_forum_host(url.host_str())
                     {
                         POST_CHALLENGE_NAVS.fetch_add(1, Ordering::Relaxed);
@@ -413,7 +416,7 @@ fn register_windows_url_protocols_once() {
 }
 
 static NAVIGATION_ID: AtomicU64 = AtomicU64::new(0);
-static NAVIGATION_ERROR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static NAVIGATION_ERROR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(NO_NAVIGATION_ERROR);
 
 // These WebView2 events are top-level only. A superseded document must not finish a new navigation.
 fn observe_main_document(wv: &WebviewWindow, app: &AppHandle) -> Result<(), String> {
@@ -423,12 +426,28 @@ fn observe_main_document(wv: &WebviewWindow, app: &AppHandle) -> Result<(), Stri
         let mut token = 0;
         let started = NavigationStartingEventHandler::create(Box::new(|_, args| {
             let Some(args) = args else { return Ok(()) };
+            // If an earlier handler (e.g. Tauri `on_navigation` handling `discourse://` / `lindo://`)
+            // already cancelled this navigation, `ContentLoading`/`NavigationCompleted` will never fire:
+            // bail out cleanly instead of sticking `DOCUMENT_PENDING = true` for 300 seconds.
+            let mut cancelled = windows_core::BOOL::default();
+            if args.Cancel(&mut cancelled).is_ok() && cancelled.as_bool() {
+                return Ok(());
+            }
             let mut id = 0;
             args.NavigationId(&mut id)?;
             DOCUMENT_PENDING.store(true, Ordering::Release);
             CHALLENGE.begin_document();
+            let mut uri = PWSTR::null();
+            if args.Uri(&mut uri).is_ok() {
+                let raw = take_pwstr(uri);
+                if Url::parse(&raw)
+                    .is_ok_and(|u| crate::platform_bridge::is_cloudflare_challenge_nav_url(&u))
+                {
+                    CHALLENGE.observe();
+                }
+            }
             NAVIGATION_ID.store(id, Ordering::Release);
-            NAVIGATION_ERROR.store(0, Ordering::Release);
+            NAVIGATION_ERROR.store(NO_NAVIGATION_ERROR, Ordering::Release);
             MAIN_STATUS.store(0, Ordering::Release);
             BRIDGE_ORIGIN_404.store(false, Ordering::Relaxed);
             BRIDGE_LOADING.store(true, Ordering::Release);
@@ -459,6 +478,11 @@ fn observe_main_document(wv: &WebviewWindow, app: &AppHandle) -> Result<(), Stri
                 args.WebErrorStatus(&mut reason)?;
                 if reason != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                     NAVIGATION_ERROR.store(reason.0, Ordering::Release);
+                    let recent = lindo_ech::proxy::recent_forum_proxy_stage().unwrap_or("none");
+                    crate::bridge::emit_diag(
+                        &app, "WARN", "NET", "WebView2Navigation", "主文档未收到 HTTP 响应",
+                        Some(&format!("code={} recentForumProxy={recent}", reason.0)),
+                    );
                 }
             }
             // Completion can wake the verifier before the queued title-change callback.
@@ -622,7 +646,11 @@ fn open_or_reuse_browser_window(
     Ok(())
 }
 
-async fn eval_single_sync(wv: &WebviewWindow, js: String) -> Result<String, String> {
+async fn eval_single_sync_with_timeout(
+    wv: &WebviewWindow,
+    js: String,
+    limit: Duration,
+) -> Result<String, String> {
     let (tx, rx) = oneshot::channel::<String>();
     let cell = std::sync::Mutex::new(Some(tx));
     wv.eval_with_callback(js, move |raw_json| {
@@ -634,10 +662,14 @@ async fn eval_single_sync(wv: &WebviewWindow, js: String) -> Result<String, Stri
     })
     .map_err(|e| format!("WebView2 脚本调用失败: {e}"))?;
 
-    tokio::time::timeout(Duration::from_secs(6), rx)
+    tokio::time::timeout(limit, rx)
         .await
         .map_err(|_| "WebView2 同步脚本读取超时".to_string())?
         .map_err(|_| "WebView2 回调通道已关闭".to_string())
+}
+
+async fn eval_single_sync(wv: &WebviewWindow, js: String) -> Result<String, String> {
+    eval_single_sync_with_timeout(wv, js, Duration::from_secs(6)).await
 }
 
 async fn eval_async_promise(
@@ -1036,11 +1068,16 @@ pub async fn native_call(
             let origin_404 = BRIDGE_ORIGIN_404.load(Ordering::Relaxed);
             let interactive_required = BRIDGE_INTERACTIVE.load(Ordering::Relaxed);
 
-            // Cache navigator.userAgent once; never force synchronous `document.body.innerText` layout flushes on every poll tick.
+            // Cache navigator.userAgent once with a tight 1.2s bound so cold-start `status`
+            // never outlives the caller's 5s `native_call` deadline and aborts verification.
             if ua.is_empty() {
                 if let Some(wv) = app.get_webview_window(BRIDGE_WINDOW_LABEL) {
-                    if let Ok(raw) =
-                        eval_single_sync(&wv, "navigator.userAgent || ''".to_string()).await
+                    if let Ok(raw) = eval_single_sync_with_timeout(
+                        &wv,
+                        "navigator.userAgent || ''".to_string(),
+                        Duration::from_millis(1200),
+                    )
+                    .await
                     {
                         let trimmed = raw.trim();
                         let parsed_ua: String = serde_json::from_str::<String>(trimmed)
@@ -1056,12 +1093,17 @@ pub async fn native_call(
             }
             let pending = DOCUMENT_PENDING.load(Ordering::Acquire);
             let main_status = MAIN_STATUS.load(Ordering::Acquire);
+            let nav_error = NAVIGATION_ERROR.load(Ordering::Acquire);
+            let error = if nav_error == NO_NAVIGATION_ERROR {
+                String::new()
+            } else {
+                crate::bridge::windows_navigation_notice(nav_error, lindo_ech::proxy::recent_forum_proxy_stage())
+            };
             Ok(json!({
                 "cancelled": cancelled,
                 "loading": loading,
-                "error": match NAVIGATION_ERROR.load(Ordering::Acquire) {
-                    0 => String::new(), code => format!("WebView2 导航失败 ({code})"),
-                },
+                "navigationErrorCode": nav_error,
+                "error": error,
                 "documentPending": pending,
                 "mainFrameStatus": main_status,
                 "mainFrameChallenge": CHALLENGE.protects_error(main_status),
@@ -1095,7 +1137,7 @@ pub async fn native_call(
             BRIDGE_LOADING.store(true, Ordering::Relaxed);
             NAVIGATION_ID.store(u64::MAX, Ordering::Release);
             DOCUMENT_PENDING.store(true, Ordering::Release);
-            NAVIGATION_ERROR.store(0, Ordering::Release);
+            NAVIGATION_ERROR.store(NO_NAVIGATION_ERROR, Ordering::Release);
             MAIN_STATUS.store(0, Ordering::Release);
             BRIDGE_ORIGIN_404.store(false, Ordering::Relaxed);
             BRIDGE_INTERACTIVE.store(false, Ordering::Relaxed);

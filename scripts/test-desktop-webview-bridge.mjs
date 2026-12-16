@@ -227,6 +227,8 @@ test("4. enforces 30s CSRF failure cooldown to prevent /session/csrf.json stormi
     { windowProps: sharedWindow, fetchImpl: fetch403 }
   );
   assert.equal(r1.res.status, 403);
+  assert.equal(r1.res.responseSource, "csrf");
+  assert.equal(r1.res.targetDispatched, false);
   assert.equal(csrfCalls, 1);
   assert.ok(r1.windowObj.__lindoCsrfCooldownUntil > Date.now());
 
@@ -240,6 +242,8 @@ test("4. enforces 30s CSRF failure cooldown to prevent /session/csrf.json stormi
   );
   assert.equal(r2.res.status, 429);
   assert.equal(r2.res.localCooldown, true);
+  assert.equal(r2.res.responseSource, "local");
+  assert.equal(r2.res.targetDispatched, false);
   assert.equal(csrfCalls, 1);
 });
 
@@ -371,4 +375,41 @@ test("7. falls back to guest GET when Discourse-Logged-In header receives non-CF
   assert.equal(res.guestFallback, true);
   assert.equal(res.hadUnauthLoggedHeader, true);
   assert.deepEqual(seenLoggedHeaders, [true, false]);
+});
+
+test("a rate-limited public fallback preserves both wait headers and stops at two requests", async () => {
+  const logged = [];
+  const { res } = await runBridgeInVm({
+    headers: { "Discourse-Logged-In": "true" },
+  }, {
+    fetchImpl: async (_url, init) => {
+      logged.push(Boolean(init.headers["Discourse-Logged-In"]));
+      return logged.length === 1
+        ? makeResponse(403, { error_type: "not_logged_in" })
+        : makeResponse(429, { extras: { wait_seconds: 12 } }, { "Retry-After": "0", "X-RateLimit-Reset": "8" });
+    },
+  });
+  assert.deepEqual(logged, [true, false]);
+  assert.equal(res.status, 429);
+  assert.equal(res.responseSource, "guest");
+  assert.equal(res.retryAfter, "0");
+  assert.equal(res.rateLimitReset, "8");
+});
+
+test("CSRF waiters label a shared rejection without mutating the owner's result", async () => {
+  const failure = { err: { status: 429, body: "limited", retryAfter: "17" } };
+  let calls = 0;
+  const { res } = await runBridgeInVm(
+    { method: "POST", url: "https://linux.do/posts.json" },
+    {
+      windowProps: { __lindoCsrfPromise: Promise.resolve(failure) },
+      fetchImpl: async () => { calls++; return makeResponse(200, "{}"); },
+    }
+  );
+  assert.equal(calls, 0);
+  assert.equal(res.responseSource, "csrf");
+  assert.equal(res.targetDispatched, false);
+  assert.equal(res.sharedCsrf, true);
+  assert.equal(res.retryAfter, "17");
+  assert.equal(failure.err.sharedCsrf, undefined);
 });

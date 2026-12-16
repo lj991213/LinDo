@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,14 +12,31 @@ import traceback
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = "do_.linux.lindo"
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--device", default="emulator-5554")
-parser.add_argument("--output", type=Path, default=ROOT / "build/ui-smoke")
+parser.add_argument("--device", default=os.environ.get("ANDROID_SERIAL") or "emulator-5554")
+parser.add_argument("--package", default=os.environ.get("LINDO_ANDROID_PACKAGE") or "do_.linux.lindo")
+parser.add_argument("--activity", default=os.environ.get("LINDO_ANDROID_ACTIVITY") or "do_.linux.lindo.MainActivity")
+parser.add_argument("--expected-version-code", type=int, default=int(os.environ["LINDO_EXPECTED_VERSION_CODE"]) if os.environ.get("LINDO_EXPECTED_VERSION_CODE") else None)
+parser.add_argument("--output", type=Path, default=Path(os.environ.get("LINDO_ANDROID_OUTPUT") or (ROOT / "build/ui-smoke")))
 parser.add_argument("--case", action="append", help="Run only the named case (repeatable)")
+parser.add_argument("--dry-run-config", action="store_true", help="Print resolved target config as JSON and exit without invoking adb")
 args = parser.parse_args()
-args.output.mkdir(parents=True, exist_ok=True)
+PACKAGE = args.package
+ACTIVITY = args.activity
+COMPONENT = f"{PACKAGE}/{ACTIVITY}"
 ADB = ["adb", "-s", args.device]
+if args.dry_run_config:
+    print(json.dumps({
+        "device": args.device,
+        "package": PACKAGE,
+        "activity": ACTIVITY,
+        "component": COMPONENT,
+        "expectedVersionCode": args.expected_version_code,
+        "output": str(args.output.resolve()),
+        "adbPrefix": ADB,
+    }, ensure_ascii=False, indent=2))
+    raise SystemExit(0)
+args.output.mkdir(parents=True, exist_ok=True)
 results = []
 
 
@@ -70,16 +88,42 @@ def tap(label):
     adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
 
+def verify_target_package():
+    pkg_dump = adb("shell", "dumpsys", "package", PACKAGE)
+    if f"Package [{PACKAGE}]" not in pkg_dump:
+        raise RuntimeError(f"Target package not installed on {args.device}: {PACKAGE}")
+    match = re.search(r"versionCode=(\d+)", pkg_dump)
+    installed_vc = int(match.group(1)) if match else None
+    if args.expected_version_code is not None and installed_vc != args.expected_version_code:
+        raise RuntimeError(
+            f"Target package {PACKAGE} versionCode mismatch: expected {args.expected_version_code}, got {installed_vc}"
+        )
+    return installed_vc
+
+
+def verify_foreground_package():
+    win = adb("shell", "dumpsys", "window", "displays", check=False)
+    pid = adb("shell", "pidof", PACKAGE, check=False).strip()
+    if not pid:
+        raise RuntimeError(f"Target package {PACKAGE} has no running process on {args.device}")
+    if PACKAGE not in win:
+        top = adb("shell", "dumpsys", "activity", "activities", check=False)
+        if f"topResumedActivity=" in top and PACKAGE not in top.split("topResumedActivity=", 1)[1][:200]:
+            raise RuntimeError(f"Foreground activity does not belong to {PACKAGE} on {args.device}")
+    return pid
+
+
 def start(scene=None, cold=True):
     command = ["shell", "am", "start"]
     if cold:
         command.append("-S")
-    command += ["-W", "-n", f"{PACKAGE}/.MainActivity"]
+    command += ["-W", "-n", COMPONENT]
     if scene == "gallery":
         command += ["--ez", "lindo.brand_preview", "true"]
     elif scene:
         command += ["--es", "lindo.preview", scene]
     adb(*command)
+    verify_foreground_package()
 
 
 def stats():
@@ -382,6 +426,7 @@ def list_retry_recovery():
     return {"network_restored": True, "loaded_without_error": True}
 
 
+installed_version_code = verify_target_package()
 original_font = adb("shell", "settings", "get", "system", "font_scale").strip()
 try:
     case("welcome-themes-and-touch-target", welcome)
@@ -408,7 +453,7 @@ finally:
     start()
     (args.output / "display.txt").write_text(adb("shell", "dumpsys", "display"))
     (args.output / "crash-log.txt").write_text(adb("logcat", "-b", "crash", "-d"))
-    report = {"device": args.device, "completed_at": datetime.now().isoformat(), "passed": sum(r["status"] == "passed" for r in results), "failed": sum(r["status"] == "failed" for r in results), "results": results}
+    report = {"device": args.device, "package": PACKAGE, "activity": ACTIVITY, "version_code": installed_version_code, "completed_at": datetime.now().isoformat(), "passed": sum(r["status"] == "passed" for r in results), "failed": sum(r["status"] == "failed" for r in results), "results": results}
     (args.output / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"UI suite: {report['passed']} passed, {report['failed']} failed. {args.output / 'results.json'}", flush=True)
 raise SystemExit(1 if any(row["status"] == "failed" for row in results) else 0)

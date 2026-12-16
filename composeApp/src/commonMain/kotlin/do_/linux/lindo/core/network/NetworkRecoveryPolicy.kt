@@ -12,6 +12,14 @@ import kotlinx.coroutines.ensureActive
 object NetworkRecoveryPolicy {
     @Volatile var androidEnabled = false
     @Volatile var androidVerifying = false
+
+    // A visible login and an API WebView share CookieManager. In particular, a
+    // resume from OAuth can see the fresh _t before the app knows the username.
+    private val loginOwner = java.util.concurrent.atomic.AtomicReference<Any?>(null)
+    internal val androidSigningIn: Boolean get() = loginOwner.get() != null
+    internal fun beginAndroidLogin(owner: Any) { loginOwner.set(owner) }
+    internal fun endAndroidLogin(owner: Any) { loginOwner.compareAndSet(owner, null) }
+
     val verifying: Boolean get() = androidVerifying || DesktopNetworkPolicy.verifying
     val enabled: Boolean get() = androidEnabled || DesktopNetworkPolicy.enabled
     internal val reads = ConcurrentHashMap<String, CompletableDeferred<Pair<Int, String>?>>()

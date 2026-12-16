@@ -39,7 +39,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
-        run: npm run build:pages
+        run: |
+          npm run build:pages
+          python3 ../scripts/build_pages_update_manifest.py --repo "${{ github.repository }}" --out out/update-manifest.json
       - uses: actions/upload-pages-artifact@v3
         with:
           path: website/out

@@ -23,6 +23,9 @@ import do_.linux.lindo.core.copy.UiErrorKind
 import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.ApiReadException
+import do_.linux.lindo.core.network.BridgeCallDiagSink
+import do_.linux.lindo.core.network.EchRuntimeSnapshot
+import do_.linux.lindo.core.network.SmartDohDns
 import do_.linux.lindo.core.network.AuthenticatedUserProfile
 import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
 import do_.linux.lindo.core.network.CookieSentinel
@@ -76,6 +79,129 @@ class DiagnosticsAndDesktopPolishTest {
         LinuxDoRepository.clearAllLocalCaches()
         LinDoDiagnosticLogger.resetForTest()
         UserApiKeyAuthManager.onPersistSession = savedPersistSession
+    }
+
+    @Test
+    fun loginAndVerifyOnlyRecordObservedHeadersAndSafeRouteEvidence() {
+        val log = LinDoDiagnosticLogger
+        val info = log.modalHttpEvidence(mapOf(
+            "CF-Mitigated" to "Challenge", "retry-after" to "0", "X-RATELIMIT-RESET" to "8",
+            "Set-Cookie" to "untrusted-cookie", "Server" to "untrusted-server"
+        ))
+        assertTrue(info.contains("challengeHeader=true"))
+        assertTrue(info.contains("waitSource=rate-limit-reset waitHintMs=8000"))
+        assertTrue(info.contains("routeAtResponse="))
+        assertFalse(info.contains("untrusted"))
+        assertTrue(log.modalHttpEvidence(emptyMap()).contains("challengeHeader=false waitSource=none"))
+        log.recordHttpFailure(
+            method = "GET", url = "https://linux.do/u/private_user/bookmarks.json?page=1",
+            statusCode = 404, transport = "Bookmarks", elapsedMs = 10
+        )
+        val entry = log.snapshot().first { it.tag == "Bookmarks" }
+        assertFalse(entry.summary.contains("private_user"))
+        assertTrue(entry.summary.contains("/u/:user/bookmarks.json"))
+    }
+
+    @Test
+    fun zeroRetryPreservesBothRawHeadersAndCreditsReset() {
+        val log = LinDoDiagnosticLogger
+        log.recordHttpFailure(
+            method = "GET", url = "https://linux.do/latest.json", statusCode = 429,
+            transport = "ResetTest", elapsedMs = 8, retryAfter = "0", rateLimitReset = "8",
+            responseSnippet = """{"extras":{"wait_seconds":12}}"""
+        )
+        val record = log.snapshot().first { it.tag == "ResetTest" }
+        assertTrue(record.summary.contains("retryAfter=0"))
+        assertTrue(record.summary.contains("rateLimitReset=8"))
+        assertTrue(record.detail.orEmpty().contains("waitSource=rate-limit-reset waitHintMs=8000"))
+    }
+
+    @Test
+    fun diagnosticEvidenceSeparatesClassifierHeaderWaitSourceAndRouteChanges() {
+        val log = LinDoDiagnosticLogger
+        log.recordHttpFailure(
+            method = "GET", rawUrl = "https://linux.do/u/private_user/card.json?extra=secret_query",
+            statusCode = 403, transport = "legacy", durationMs = 10,
+            isChallenge = true, cfRay = "test-ray", bodyPreview = "private_html"
+        )
+        val inferred = log.snapshot().first { it.tag == "legacy" }
+        assertTrue(inferred.summary.contains("challengeSource=client"))
+        assertFalse(inferred.summary.contains("cfMitigated="))
+        log.recordHttpFailure(
+            method = "GET", url = "https://linux.do/u/private_user/card.json", statusCode = 429,
+            transport = "Card", elapsedMs = 8, server = "cloudflare", cfRay = "ray",
+            responseSnippet = """{"extras":{"wait_seconds":8.17},"note":"private_json"}""",
+            routeAtStart = EchRuntimeSnapshot(supported = true, active = true, stickyIp = "192.0.2.123")
+        )
+        val card = log.snapshot().first { it.tag == "Card" }
+        assertFalse(card.summary.contains("challengeSource="))
+        assertTrue(card.detail.orEmpty().contains("waitSource=body waitHintMs=9000"))
+        assertTrue(card.detail.orEmpty().contains("routeStart: mode=smart_auto,gateway=true"))
+        log.recordHttpFailure(
+            method = "POST", url = "https://linux.do/uploads.json", statusCode = 429,
+            transport = "Upload", elapsedMs = 11, cfMitigated = "Challenge", rateLimitReset = "45",
+            responseSnippet = "<html>private_upload</html>"
+        )
+        val upload = log.snapshot().first { it.tag == "Upload" }
+        assertTrue(upload.summary.contains("cfMitigated=challenge"))
+        assertTrue(upload.summary.contains("challengeSource=header"))
+        assertFalse(upload.summary.contains("retryAfter="))
+        assertTrue(upload.detail.orEmpty().contains("waitSource=rate-limit-reset waitHintMs=45000"))
+        val report = log.buildExportReport()
+        for (secret in listOf("private_user","private_html","private_json","secret_query","192.0.2.123","private_upload")) {
+            assertFalse(report.contains(secret), secret)
+        }
+    }
+
+    @Test
+    fun rejectedTimingLogsTheActualCsrfStepExactlyOnce() = runTest {
+        val auth = UserApiKeyAuthManager
+        val prior = auth.platformHandlesChallengeAndRateLimit
+        auth.requireBrowserTransportOnly = true
+        auth.platformHandlesChallengeAndRateLimit = true
+        CookieSentinel.ingestRawCookieString("_t=test_session", domain = "linux.do", hostOnly = true)
+        auth.webViewHttpExecutor = { _, _, _, _ ->
+            val sink = assertNotNull(kotlin.coroutines.coroutineContext[BridgeCallDiagSink])
+            sink.requestTag = "abcd1234"
+            sink.responseSource = "csrf"
+            sink.targetDispatched = false
+            sink.challengeHeader = true
+            sink.retryAfter = "20"
+            429 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>private_timing</html>"
+        }
+        try {
+            LinuxDoRepository.clearTransientRateLimit()
+            LinuxDoRepository.clearChallengeCooldown()
+            LinuxDoRepository.sendTopicTimings(
+                do_.linux.lindo.core.connect.ConsolidatedTimingBatch(77, 3000, mutableMapOf(1 to 3000))
+            )
+            val report = LinDoDiagnosticLogger.buildExportReport()
+            assertTrue(report.contains("GET /session/csrf.json -> HTTP 429"))
+            assertTrue(report.contains("operation=POST /topics/timings"))
+            assertTrue(report.contains("request=abcd1234 source=csrf"))
+            assertTrue(report.contains("targetDispatched=false"))
+            assertTrue(report.contains("waitSource=retry-after waitHintMs=20000"))
+            assertTrue(report.contains("Traffic(60s) : total=1 (2xx=0, 429=1"))
+            assertFalse(report.contains("private_timing"))
+        } finally {
+            auth.platformHandlesChallengeAndRateLimit = prior
+            LinuxDoRepository.clearTransientRateLimit()
+            LinuxDoRepository.clearChallengeCooldown()
+        }
+    }
+
+    @Test
+    fun resolverThrottlingCannotInflateForumTraffic() {
+        SmartDohDns.clearCache()
+        try {
+            repeat(3) { SmartDohDns.logResolverFailure(listOf("resolver1=http_429"), recovered = true) }
+            assertEquals(1, LinDoDiagnosticLogger.snapshot().count { it.tag == "DnsResolver" })
+            val report = LinDoDiagnosticLogger.buildExportReport()
+            assertTrue(report.contains("layer=dns transport=doh-json type=A resolver1=http_429"))
+            assertFalse(report.contains("Traffic(60s)"))
+        } finally {
+            SmartDohDns.clearCache()
+        }
     }
 
     @Test
@@ -408,6 +534,7 @@ class DiagnosticsAndDesktopPolishTest {
         LinDoDiagnosticLogger.recordBreadcrumb("Lifecycle", "onResume(bgSec=12)")
         LinDoDiagnosticLogger.recordBreadcrumb("Nav", "openTopic(cacheHit=false, resumed=true)")
 
+        val token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
         // Simulate 2xx burst + slow request + 429 trigger with sensitive URLs
         LinDoDiagnosticLogger.recordHttpObservation(
             method = "GET",
@@ -431,7 +558,7 @@ class DiagnosticsAndDesktopPolishTest {
             statusCode = 429,
             transport = "WebView",
             elapsedMs = 95L,
-            responseSnippet = "jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U contact bob@linux.do"
+            responseSnippet = "jwt=$token contact bob@linux.do private_response_marker"
         )
 
         val report = LinDoDiagnosticLogger.buildExportReport()
@@ -457,7 +584,8 @@ class DiagnosticsAndDesktopPolishTest {
         assertFalse(report.contains("admin@example.com"))
         assertFalse(report.contains("dozjgNryP4J3jVmNHl0w5N"))
         assertTrue(report.contains("<REDACTED_EMAIL>"))
-        assertTrue(report.contains("<REDACTED_JWT>"))
+        assertFalse(report.contains("private_response_marker"))
+        assertEquals("<REDACTED_JWT>", LinDoDiagnosticLogger.redactSecrets(token))
 
         // Clean wipe
         LinDoDiagnosticLogger.clearAllLogs()

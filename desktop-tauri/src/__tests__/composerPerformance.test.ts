@@ -765,4 +765,52 @@ describe("ComposerModal performance guards", () => {
     expect(el.querySelector('[data-floor="1"]')).toBe(floor1Node);
     expect(el.querySelector('[data-floor="2"]')).toBe(floor2Node);
   });
+
+  it("toggles html.lindo-composer-open to suspend background blurs/animations, isolates textarea paint, and avoids React re-renders mid-IME composition", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(__dirname, "../styles/app.css"), "utf8");
+    expect(css).toContain("html.lindo-composer-open .lindo-avatar-anim");
+    expect(css).toContain("html.lindo-composer-open .lindo-avatar-halo");
+    expect(css).toContain("html.lindo-composer-open .lindo-feed-header");
+    expect(css).toContain("-webkit-backdrop-filter: none !important;");
+
+    expect(document.documentElement.classList.contains("lindo-composer-open")).toBe(false);
+    const el = mount(
+      React.createElement(ComposerModal, {
+        request: { action: "REPLY", topicId: 42 },
+        categories: CATEGORIES,
+        onClose: vi.fn(),
+        onPublished: vi.fn(),
+        onTopicEdited: vi.fn(),
+        onTriggerVerify: vi.fn(),
+      })
+    );
+    await flushMicrotasks();
+
+    expect(document.documentElement.classList.contains("lindo-composer-open")).toBe(true);
+    const textarea = el.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(textarea.style.contain).toBe("layout style paint");
+    expect(textarea.style.transform).toMatch(/translateZ\(0(px)?\)/);
+
+    // Mid-IME composition updates must keep DOM value responsive without triggering footer char-count re-renders until compositionend
+    act(() => {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      setControlValue(textarea, "nihao");
+      setControlValue(textarea, "nihaoshijie");
+    });
+    expect(textarea.value).toBe("nihaoshijie");
+    expect(el.textContent).toContain("0 字");
+
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setter.call(textarea, "你好世界");
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你好世界" }));
+    });
+    expect(textarea.value).toBe("你好世界");
+    expect(el.textContent).toContain("4 字");
+
+    unmount();
+    expect(document.documentElement.classList.contains("lindo-composer-open")).toBe(false);
+  });
 });

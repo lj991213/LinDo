@@ -395,9 +395,11 @@ internal fun challengeReadKey(generation: Long, method: String, url: String): St
 
 class Cf429AdaptiveClassifier {
     private var consecutiveHits = 0
+    private var sessionHits = 0
     private var backoffUntilMs = 0L
     private var operation: String? = null
     private var manualUntil = 0L
+    private var earlyRetryUsed = false
 
     @Synchronized
     fun markManualRetry(nowMs: Long = System.currentTimeMillis()) {
@@ -407,16 +409,23 @@ class Cf429AdaptiveClassifier {
     @Synchronized
     fun consumeRetry(target: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (target == null || target != operation || nowMs >= manualUntil) return false
+        if (nowMs < backoffUntilMs && earlyRetryUsed) return false
+        earlyRetryUsed = nowMs < backoffUntilMs
         manualUntil = 0L
         return true
     }
 
     @Synchronized
     fun challengeBackoff(nowMs: Long, target: String? = "default", manual: Boolean = true): Long {
+        // Track every real server challenge-429 in the current unverified round (including retries
+        // inside an active backoff window or hits across different endpoints) so stale cf_clearance
+        // tickets are marked challenged by hit #2 instead of looping forever at consecutiveHits=1.
+        sessionHits++
         if (nowMs >= backoffUntilMs) {
             val repeat = manual && target != null && target == operation
             operation = target
             manualUntil = 0L
+            earlyRetryUsed = false
             if (!repeat) consecutiveHits = 0
             val wait = if (repeat) REPEAT_BACKOFF_MS else FIRST_BACKOFF_MS
             backoffUntilMs = nowMs + wait
@@ -427,6 +436,13 @@ class Cf429AdaptiveClassifier {
 
     @Synchronized
     fun currentConsecutiveHits(): Int = consecutiveHits
+
+    @Synchronized
+    fun totalHitsSinceReset(): Int = sessionHits
+
+    @Synchronized
+    fun backoffRemainingMs(nowMs: Long = System.currentTimeMillis()): Long =
+        (backoffUntilMs - nowMs).coerceAtLeast(0L)
 
     @Synchronized
     fun isBackingOff(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < backoffUntilMs
@@ -449,7 +465,9 @@ class Cf429AdaptiveClassifier {
     fun reset() {
         operation = null
         manualUntil = 0L
+        earlyRetryUsed = false
         consecutiveHits = 0
+        sessionHits = 0
         backoffUntilMs = 0L
     }
 
@@ -482,9 +500,19 @@ class AdaptiveTokenBucket(
     fun total429s(): Int = total429Count
 
     @Synchronized
+    private fun effectiveBurst(): Double {
+        if (total429Count == 0 || rate >= initialRate) return maxBurst
+        val scaled = maxBurst * (rate / initialRate.coerceAtLeast(0.1))
+        return max(2.0, min(maxBurst, scaled))
+    }
+
+    @Synchronized
+    fun currentMaxBurst(): Double = effectiveBurst()
+
+    @Synchronized
     fun reserveDelayMs(nowMs: Long = System.currentTimeMillis(), cost: Double = 1.0): Long {
         val elapsedSec = ((nowMs - lastRefillMs).coerceAtLeast(0L)) / 1000.0
-        tokens = min(maxBurst, tokens + elapsedSec * rate)
+        tokens = min(effectiveBurst(), tokens + elapsedSec * rate)
         lastRefillMs = nowMs
         tokens -= cost
         return if (tokens >= 0.0) {
@@ -520,14 +548,14 @@ class AdaptiveTokenBucket(
 /**
  * 精确滑动时间窗速率限制器（3s 滑窗最多 6 个请求）：
  * - 任意 3s 窗口内的前 6 个请求 0ms 零延迟直通，兼顾首屏/点帖秒开体感；
- * - 第 7 个及以上请求按最早槽位虚拟时间平滑排期（并发协程自动阶梯错峰，无惊群），
- *   从根源杜绝密集请求触发 `linux.do` Cloudflare `HTTP 429 [cf-mitigated: challenge]` 速率限制盾。
+ * - 超出预算的请求按最早可用时间排队，避免等待结束后同时唤醒。
  */
 class SlidingWindowPacer(
     private val maxPerWindow: Int = 6,
     private val windowMs: Long = 3_000L
 ) {
     private val scheduledDeparturesMs = ArrayDeque<Long>()
+    private var nextQueuedSlotMs: Long? = null
 
     @Synchronized
     fun reserveDelayMs(nowMs: Long = System.currentTimeMillis()): Long {
@@ -535,14 +563,52 @@ class SlidingWindowPacer(
         while (scheduledDeparturesMs.isNotEmpty() && scheduledDeparturesMs.first() <= cutoff) {
             scheduledDeparturesMs.removeFirst()
         }
-        if (scheduledDeparturesMs.size < maxPerWindow) {
+        val available = if (scheduledDeparturesMs.size >= maxPerWindow)
+            scheduledDeparturesMs.removeFirst() + windowMs else nowMs
+        // Equal timestamps expire together. Space only the queued tail, including
+        // arrivals just as a delayed request wakes. Leave the idle burst intact.
+        val departureAt = maxOf(nowMs, available, nextQueuedSlotMs ?: nowMs)
+        nextQueuedSlotMs = if (departureAt > nowMs) departureAt + 100L else null
+        scheduledDeparturesMs.addLast(departureAt)
+        return departureAt - nowMs
+    }
+
+    @Synchronized
+    fun reset() {
+        scheduledDeparturesMs.clear()
+        nextQueuedSlotMs = null
+    }
+}
+
+/**
+ * 无代理 `Native ECH` 直连专属平滑微节流器：
+ * - 任意 6s 窗口内前 3 个请求 0ms 零延迟直通，保持首屏与正常看帖秒开体感；
+ * - 连续快刷时从第 4 个请求起自动垫入至少 280ms 微间隔（封顶 1400ms），削平大陆直连打向单一 `-HKG` Anycast 边缘节点的瞬时毛刺；
+ * - 代理 / VPN / `system_default`（`echActive == false`）下完全旁路（0ms）。
+ */
+class EchDirectMicroPacer(
+    private val freeBurst: Int = 3,
+    private val windowMs: Long = 6_000L,
+    private val stepSpacingMs: Long = 280L,
+    private val maxWaitMs: Long = 1_400L
+) {
+    private val scheduledDeparturesMs = ArrayDeque<Long>()
+
+    @Synchronized
+    fun reserveDelayMs(echActive: Boolean, nowMs: Long = System.currentTimeMillis()): Long {
+        if (!echActive) return 0L
+        val cutoff = nowMs - windowMs
+        while (scheduledDeparturesMs.isNotEmpty() && scheduledDeparturesMs.first() <= cutoff) {
+            scheduledDeparturesMs.removeFirst()
+        }
+        if (scheduledDeparturesMs.size < freeBurst) {
             scheduledDeparturesMs.addLast(nowMs)
             return 0L
         }
-        val oldest = scheduledDeparturesMs.removeFirst()
-        val departureAt = max(nowMs, oldest + windowMs)
+        val lastDep = scheduledDeparturesMs.lastOrNull() ?: nowMs
+        val departureAt = min(nowMs + maxWaitMs, max(nowMs, lastDep + stepSpacingMs))
         scheduledDeparturesMs.addLast(departureAt)
-        return (departureAt - nowMs).coerceAtLeast(0L)
+        return departureAt - nowMs
     }
 
     @Synchronized
@@ -592,7 +658,9 @@ class PriorityGate(
     suspend fun acquire(priority: RequestPriority, nowMs: Long = System.currentTimeMillis()): Permit {
         val waiter: Waiter = synchronized(lock) {
             val isLow = priority == RequestPriority.LOW
-            val canEnter = inflight < maxInflight && (!isLow || lowInflight < maxLowInflight) && waiters.isEmpty()
+            // A queue of LOW requests at its own cap cannot use a free foreground slot.
+            val canEnter = inflight < maxInflight && (!isLow || lowInflight < maxLowInflight) &&
+                (waiters.isEmpty() || pickNextEligibleIndexLocked(nowMs) < 0)
             if (canEnter) {
                 inflight += 1
                 if (isLow) lowInflight += 1
@@ -755,6 +823,12 @@ class ActiveCallDeadlineContext(
     companion object Key : CoroutineContext.Key<ActiveCallDeadlineContext>
 }
 
+class ActiveUploadTypeContext(
+    val uploadType: String
+) : AbstractCoroutineContextElement(ActiveUploadTypeContext) {
+    companion object Key : CoroutineContext.Key<ActiveUploadTypeContext>
+}
+
 /**
  * 协程级单次桥接调用边缘与凭据诊断收集槽（零并发串扰、零 ThreadLocal 跨挂起点丢失）：
  * 供平台 WebView 桥接回填真实 `cf-ray`、`server`、`Retry-After`、短指纹 `cfTag`、`_rt` 与 CSRF 来源。
@@ -764,23 +838,42 @@ class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
 
     @Volatile var targetDispatched: Boolean? = null
     @Volatile var challengeHeader: Boolean = false
+    @Volatile var requestTag: String? = null
+    @Volatile var responseSource: String? = null
+    @Volatile var rateLimitReset: String? = null
+    @Volatile var queueWaitMs: Long? = null
+    @Volatile var readyWaitMs: Long? = null
     @Volatile var cfRay: String? = null
     @Volatile var server: String? = null
     @Volatile var retryAfter: String? = null
     @Volatile var cfTag: String? = null
+    @Volatile var tTag: String? = null
     @Volatile var hasRt: Boolean? = null
+    @Volatile var rtTag: String? = null
+    @Volatile var loggedOutHeader: Boolean = false
     @Volatile var csrfMode: String? = null
     @Volatile var refPath: String? = null
     @Volatile var isBackground: Boolean? = null
 
+    // HTML heuristics can also trigger the local classifier. Only a captured
+    // response header can be reported as evidence from the server.
+    internal fun challengeEvidence(): String =
+        if (challengeHeader) "cfMitigated=challenge" else "challengeSource=client"
+
     fun formatCompactMeta(): String = buildList {
         cfTag?.takeIf { it.isNotBlank() }?.let { add("cf=$it") }
+        tTag?.takeIf { it.isNotBlank() }?.let { add("t=$it") }
         hasRt?.let { add("rt=$it") }
+        rtTag?.takeIf { it.isNotBlank() && it != "rt#none" }?.let { add("rtTag=$it") }
+        if (loggedOutHeader) add("loggedOutHdr=true")
         csrfMode?.takeIf { it.isNotBlank() }?.let { add("csrf=$it") }
-        retryAfter?.takeIf { it.isNotBlank() }?.let { add("retryAfter=$it") } ?: add("retryAfter=none")
-        server?.takeIf { it.isNotBlank() }?.let { add("server=$it") }
+        requestTag?.let { add("request=$it") }
+        add("source=${responseSource ?: "unknown"}")
+        queueWaitMs?.let { add("bridgeQueueMs=$it") }
+        readyWaitMs?.let { add("bridgeReadyMs=$it") }
         refPath?.takeIf { it.isNotBlank() }?.let { add("ref=$it") }
         isBackground?.let { add("bg=$it") }
+        targetDispatched?.let { add("targetDispatched=$it") }
     }.joinToString(" ")
 }
 
@@ -893,7 +986,8 @@ class BackgroundChallengeTracker(
 
 /**
  * 验证循环检测器（双端一致）：
- * - 15 分钟内验证通过 >= 2 次，且最近一次验证通过后 10 分钟内又收到 Cloudflare 挑战型 429，即判定为验证循环；
+ * - 15 分钟内验证通过 >= 2 次，且最近一次验证通过后 10 分钟内前台又收到 Cloudflare 挑战型 429，即判定为验证循环；
+ * - 后台 429 仅保留在诊断计数里，不触发或延长面向用户的提示。
  * - 支持按网络签名 24h 免打扰（切换网络或过期后自动恢复提示）。
  */
 enum class ChallengeLoopNetworkEnv {
@@ -912,9 +1006,15 @@ class ChallengeLoopDetector(
     private val passTimesMs = ArrayDeque<Long>()
     private val challenge429TimesMs = ArrayDeque<Long>()
     private var lastPassAtMs: Long = 0L
-    private var loopActive: Boolean = false
+    private var lastLoopHitMs: Long? = null
+    private var lastStickyRotateAtMs: Long = 0L
     private var dismissedUntilMs: Long = 0L
     private var dismissedNetSig: String = ""
+
+    companion object {
+        const val SHORT_POST_PASS_ROTATE_WINDOW_MS: Long = 90_000L
+        const val STICKY_ROTATE_COOLDOWN_MS: Long = 60_000L
+    }
 
     private fun pruneLocked(nowMs: Long) {
         val passCutoff = nowMs - passWindowMs
@@ -935,21 +1035,21 @@ class ChallengeLoopDetector(
     }
 
     @Synchronized
-    fun noteChallenge429(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun noteChallenge429(nowMs: Long = System.currentTimeMillis(), background: Boolean = false): Boolean {
         pruneLocked(nowMs)
         challenge429TimesMs.addLast(nowMs)
-        if (passTimesMs.size >= 2 && lastPassAtMs > 0L && (nowMs - lastPassAtMs) <= postPass429WindowMs) {
-            loopActive = true
+        if (!background && passTimesMs.size >= 2 && lastPassAtMs > 0L && nowMs - lastPassAtMs in 0..postPass429WindowMs) {
+            lastLoopHitMs = nowMs
         }
-        return loopActive
+        return isLoopDetected(nowMs)
     }
 
     @Synchronized
     fun isLoopDetected(nowMs: Long = System.currentTimeMillis()): Boolean {
         pruneLocked(nowMs)
-        if (!loopActive) return false
-        if (passTimesMs.size < 2 || challenge429TimesMs.isEmpty()) {
-            loopActive = false
+        val hit = lastLoopHitMs ?: return false
+        if (passTimesMs.size < 2 || nowMs - hit > recent429CountWindowMs) {
+            lastLoopHitMs = null
             return false
         }
         return true
@@ -981,12 +1081,38 @@ class ChallengeLoopDetector(
         return ((nowMs - lastPassAtMs).coerceAtLeast(0L)) / 1000L
     }
 
+    /**
+     * 当 `Native ECH` 处于活跃直连态且不在验证窗口中时，若刚过完盾 `< 90s` 内又再次遭遇前台 `challenge-429`（或已进入验证循环），
+     * 触发一次 60s 去抖的 `stickyIp` 轮换，切离当前对该住宅出口处于高频风控的 Cloudflare 边缘节点。
+     */
+    @Synchronized
+    fun shouldRotateEchStickyIpOnChallenge429(
+        echActive: Boolean,
+        verifying: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!echActive || verifying) return false
+        pruneLocked(nowMs)
+        if (lastStickyRotateAtMs > 0L && nowMs - lastStickyRotateAtMs in 0L until STICKY_ROTATE_COOLDOWN_MS) {
+            return false
+        }
+        val shortPostPassRepeat = lastPassAtMs > 0L &&
+            nowMs >= lastPassAtMs &&
+            (nowMs - lastPassAtMs) <= SHORT_POST_PASS_ROTATE_WINDOW_MS
+        if (!shortPostPassRepeat && !isLoopDetected(nowMs)) {
+            return false
+        }
+        lastStickyRotateAtMs = nowMs
+        return true
+    }
+
     @Synchronized
     fun reset(clearDismiss: Boolean = false) {
         passTimesMs.clear()
         challenge429TimesMs.clear()
         lastPassAtMs = 0L
-        loopActive = false
+        lastLoopHitMs = null
+        lastStickyRotateAtMs = 0L
         if (clearDismiss) {
             dismissedUntilMs = 0L
             dismissedNetSig = ""
@@ -1442,9 +1568,33 @@ object NetworkPolicyEngine {
     val verifyCoordinator = VerifyCoordinator()
     val cf429Classifier = Cf429AdaptiveClassifier()
     val slidingWindowPacer = SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
-    val apiTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.8, maxRate = 2.0, maxBurst = 6.0)
-    val mediaTokenBucket = AdaptiveTokenBucket(initialRate = 5.0, minRate = 1.2, maxRate = 6.5, maxBurst = 6.0)
+    val echDirectMicroPacer = EchDirectMicroPacer()
+    val apiTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.5, maxRate = 2.0, maxBurst = 6.0)
+    val mediaTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.8, maxRate = 2.5, maxBurst = 3.0)
+    private val mediaCooldownUntilMs = AtomicLong(0L)
     val priorityGate = PriorityGate(maxInflight = 3, maxLowInflight = 1)
+
+    fun isMediaInCooldown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < mediaCooldownUntilMs.get()
+
+    fun noteMediaRateLimit(
+        isChallenge: Boolean,
+        retryAfterHeader: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        mediaTokenBucket.onTrue429(nowMs)
+        val defaultMs = if (isChallenge) 8_000L else 4_000L
+        val hintedMs = serverRetryAfterMillis(retryAfterHeader = retryAfterHeader, nowMs = nowMs)
+            ?.coerceIn(4_000L, 60_000L)
+        val waitMs = maxOf(defaultMs, hintedMs ?: defaultMs)
+        val until = nowMs + waitMs
+        mediaCooldownUntilMs.updateAndGet { prev -> maxOf(prev, until) }
+        return waitMs
+    }
+
+    fun clearMediaCooldown() {
+        mediaCooldownUntilMs.set(0L)
+    }
     val timeoutBlackholeDetector = TimeoutBlackholeDetector()
     val backgroundChallengeTracker = BackgroundChallengeTracker()
     val challengeLoopDetector = ChallengeLoopDetector()
@@ -1463,8 +1613,8 @@ object NetworkPolicyEngine {
         refreshChallengeLoopHintState(nowMs)
     }
 
-    fun noteChallenge429ForLoop(nowMs: Long = System.currentTimeMillis()): Boolean {
-        val detected = challengeLoopDetector.noteChallenge429(nowMs)
+    fun noteChallenge429ForLoop(nowMs: Long = System.currentTimeMillis(), background: Boolean = false): Boolean {
+        val detected = challengeLoopDetector.noteChallenge429(nowMs, background)
         refreshChallengeLoopHintState(nowMs)
         return detected
     }
@@ -1618,12 +1768,23 @@ object NetworkPolicyEngine {
         }
     }
 
+    @Volatile
+    private var foregroundWriteChallengePending: Boolean = false
+
+    fun noteForegroundWriteChallenge() {
+        foregroundWriteChallengePending = true
+    }
+
+    fun hasUnresolvedForegroundWriteChallenge(): Boolean = foregroundWriteChallengePending
+
     fun clearVerifyAttentionAndSnooze() {
         val hadAttentionOrSnooze = verifyAttentionNeeded ||
             synchronized(snoozeLock) { userDismissedUntilMs > 0L } ||
-            pendingInteractiveVerifyFromBackground
+            pendingInteractiveVerifyFromBackground ||
+            foregroundWriteChallengePending
         clearUserDismissedVerify()
         pendingInteractiveVerifyFromBackground = false
+        foregroundWriteChallengePending = false
         updateVerifyAttentionNeeded(false)
         if (!verifyCoordinator.isActive()) {
             if (hadAttentionOrSnooze) {
@@ -1799,7 +1960,7 @@ object NetworkPolicyEngine {
     }
 
     /**
-     * 完整 4 来源 `Retry-After` 解析（与 PC Rust `parse_retry_after_secs` 完全对齐）：
+     * 按与桌面端相同的优先级选择首个正等待时长。
      * 1. `Retry-After` 响应头（秒数或 RFC-7231 HTTP-Date）；
      * 2. `X-RateLimit-Reset` 响应头（Unix epoch 秒或相对秒数）；
      * 3. Discourse JSON `extras.wait_seconds` / `extras.time_left`；
@@ -1813,6 +1974,19 @@ object NetworkPolicyEngine {
     ): Long = serverRetryAfterMillis(retryAfterHeader, rateLimitResetHeader, bodyText, nowMs) ?: 2_000L
 
 
+    // Consumers with a single Retry-After slot must never treat a reset epoch as a duration.
+    // Keep the raw pair separately for diagnostics.
+    internal fun effectiveRetryAfter(
+        status: Int,
+        retryAfter: String,
+        rateLimitReset: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (status != 429) return retryAfter
+        val wait = serverRetryAfterMillis(retryAfter, rateLimitReset, nowMs = nowMs) ?: return ""
+        return (wait / 1000L).toString()
+    }
+
     /** Returns null when the response gives no usable wait duration. */
     fun serverRetryAfterMillis(
         retryAfterHeader: String? = null,
@@ -1825,24 +1999,16 @@ object NetworkPolicyEngine {
         // 1. Retry-After header (seconds, RFC-7231 HTTP-Date, or RFC 3339 timestamp)
         val ra = retryAfterHeader?.trim().orEmpty()
         if (ra.isNotEmpty()) {
-            ra.toLongOrNull()?.let { secs ->
-                if (secs >= 0) return secs.coerceAtMost(604_800L) * 1000L
+            // Match Rust's whole-second clock. A zero or expired hint must not mask a
+            // positive reset window or Discourse wait_seconds in the same response.
+            val seconds = ra.toLongOrNull() ?: run {
+                val target = runCatching {
+                    ZonedDateTime.parse(ra, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()
+                }.getOrNull() ?: runCatching { OffsetDateTime.parse(ra).toEpochSecond() }.getOrNull()
+                    ?: runCatching { Instant.parse(ra).epochSecond }.getOrNull()
+                target?.minus(nowSec)
             }
-            runCatching {
-                val targetMs = ZonedDateTime.parse(ra, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
-                return diff
-            }
-            runCatching {
-                val targetMs = OffsetDateTime.parse(ra).toInstant().toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
-                return diff
-            }
-            runCatching {
-                val targetMs = Instant.parse(ra).toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
-                return diff
-            }
+            if (seconds != null && seconds > 0L) return seconds.coerceAtMost(604_800L) * 1000L
         }
 
         // 2. X-RateLimit-Reset header (Unix epoch or delta seconds)
@@ -1905,7 +2071,9 @@ object NetworkPolicyEngine {
         backgroundChallengeTracker.reset()
         challengeLoopDetector.reset(clearDismiss = false)
         runUiSafeStateWrite { challengeLoopHintVisible = false }
+        echDirectMicroPacer.reset()
         clearCsrfCooldown()
+        clearMediaCooldown()
         // The existing snooze checks the effective network signature when next consulted.
         CfClearanceAuthority.reset()
     }
@@ -1914,6 +2082,7 @@ object NetworkPolicyEngine {
         verifyCoordinator.resetForTesting()
         cf429Classifier.reset()
         slidingWindowPacer.reset()
+        echDirectMicroPacer.reset()
         apiTokenBucket.reset()
         mediaTokenBucket.reset()
         priorityGate.resetForTesting()
@@ -1921,7 +2090,9 @@ object NetworkPolicyEngine {
         backgroundChallengeTracker.reset()
         challengeLoopDetector.reset(clearDismiss = true)
         runUiSafeStateWrite { challengeLoopHintVisible = false }
+        echDirectMicroPacer.reset()
         clearCsrfCooldown()
+        clearMediaCooldown()
         clearVerifyAttentionAndSnooze()
         lastUserTypingAtMs = 0L
         imeComposingActive = false

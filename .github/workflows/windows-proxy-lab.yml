@@ -1,0 +1,107 @@
+name: Windows proxy lab
+on:
+  push:
+    branches: [codex/win-loopback-regression]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop-tauri/src-tauri -> target
+            native-ech -> target
+          key: regression-windows-latest
+          cache-on-failure: true
+      - name: Install NASM
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          }
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Desktop network, session and 429 regressions
+        working-directory: desktop-tauri
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm exec tsc --noEmit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm exec vitest run --maxWorkers 2 --testTimeout 15000
+      - name: Desktop Rust
+        working-directory: desktop-tauri/src-tauri
+        run: cargo test --locked --lib
+      - name: Re-check the effective route on a new navigation
+        working-directory: desktop-tauri/src-tauri
+        run: cargo test --locked --lib windows_loopback_webview_retry -- --ignored --nocapture --test-threads=1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Prepare loopback-only WebView2 and Xray fixture
+        working-directory: scripts/windows-proxy-lab
+        run: |
+          Invoke-WebRequest 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip' -OutFile xray.zip
+          if ((Get-FileHash xray.zip).Hash -ne '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d') { throw 'Unexpected Xray archive' }
+          Expand-Archive xray.zip -DestinationPath core
+          dotnet build -c Release -o out
+      - name: WebView2, real gateway, local Xray and TLS origin
+        working-directory: desktop-tauri/src-tauri
+        run: |
+          $env:LINDO_WIN_LAB = Resolve-Path ..\..\scripts\windows-proxy-lab
+          cargo test --locked --lib ech_desktop::windows_loopback_webview -- --ignored --nocapture --test-threads=1
+      - name: Gateway, proxy and ECH regressions
+        if: always()
+        working-directory: native-ech
+        run: cargo test --locked --lib
+  journey:
+    name: Windows Tauri proxy change
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 32
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop-tauri/src-tauri -> target
+            native-ech -> target
+          key: regression-windows-latest
+          shared-key: windows
+          save-if: false
+      - name: Install NASM
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          }
+      - name: Cache locked Windows dependencies before isolating the test
+        working-directory: desktop-tauri/src-tauri
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Prepare local proxy
+        working-directory: scripts/windows-proxy-lab
+        run: |
+          Invoke-WebRequest 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip' -OutFile xray.zip
+          if ((Get-FileHash xray.zip).Hash -ne '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d') { throw 'Unexpected Xray archive' }
+          Expand-Archive xray.zip -DestinationPath core
+      - name: Windows Tauri login after a real system proxy change (beta.2 and candidate)
+        env:
+          LINDO_RUNNER_ENV: ${{ runner.environment }}
+        run: python scripts/windows-proxy-lab/journey.py

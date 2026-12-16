@@ -31,6 +31,55 @@ class SessionRetentionRegressionTest {
         UserApiKeyAuthManager.onSessionAuthenticated(user, "_t=saved-token")
     }
 
+    @Test fun explicitLoginInvalidatesChecksEvenIfWebViewAlreadySyncedTheSameAccountToken() {
+        login()
+        CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=rotated")
+        val before = UserApiKeyAuthManager.sessionGeneration
+        UserApiKeyAuthManager.onSessionAuthenticated(user, "_t=rotated")
+        assertTrue(UserApiKeyAuthManager.sessionGeneration > before)
+        assertEquals("reader", UserApiKeyAuthManager.currentUser?.username)
+        assertFalse(SavedAccounts.accounts.single().needsLogin)
+    }
+
+    @Test fun partialOrContradictoryForumPreloadsCannotProveLogout() {
+        val partial = """<script id="data-preloaded">{"siteSettings":{}}</script>"""
+        assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, partial))
+        assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, """<html class="logged-in">$guestPage</html>"""))
+        assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, """$guestPage<div id="current-user"></div>"""))
+    }
+
+    @Test fun newerPrivateReadStopsAnOlderGuestCheck() = runTest {
+        login()
+        val requests = mutableListOf<String>()
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            requests += url.substringAfter("linux.do").substringBefore('?')
+            when {
+                url.contains("/notifications.json") -> 200 to """{"notifications":[]}"""
+                url.endsWith("/session/current.json") -> 404 to ""
+                else -> 200 to guestPage
+            }
+        }
+        UserApiKeyAuthManager.onPrepareManualRecovery = { LinuxDoRepository.fetchUserNotifications() }
+        LinuxDoRepository.fetchCurrentUserProfile()
+        assertTrue(UserApiKeyAuthManager.isAuthorized())
+        assertEquals(listOf("/session/current.json", "/notifications.json"), requests)
+        assertTrue(LinuxDoRepository.sessionReseedGuard.canRestore("saved-token", UserApiKeyAuthManager.sessionGeneration))
+    }
+
+    @Test fun reauthDuringGuestConfirmationKeepsNewSessionEvenWhenCookieIsUnchanged() = runTest {
+        login()
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            if (url == "https://linux.do/") {
+                UserApiKeyAuthManager.onSessionAuthenticated(user, "_t=saved-token")
+                200 to guestPage
+            } else 404 to ""
+        }
+        // AccountSessionGate cancels reads that crossed an explicit sign-in.
+        assertFailsWith<kotlinx.coroutines.CancellationException> { LinuxDoRepository.fetchCurrentUserProfile() }
+        assertTrue(UserApiKeyAuthManager.isAuthorized())
+        assertNull(UserApiKeyAuthManager.expiredSessionUsername)
+    }
+
     @Test fun partialBrowserSnapshotRestoresAccountButNeverOldCloudflareTickets() {
         val cookies = sessionCookiesForRestore("theme=dark; cf_clearance=live", "_t=saved; _forum_session=session; cf_clearance=old; __cf_bm=old")
         assertTrue(cookies.contains("_t=saved"))
@@ -190,6 +239,34 @@ class SessionRetentionRegressionTest {
         assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(503, guestPage))
     }
 
+    @Test fun publicGuestFallbackKeeps429InsteadOfReportingExpiredLogin() = runTest {
+        login()
+        val enabled = NetworkRecoveryPolicy.androidEnabled
+        val handled = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val logged = mutableListOf<Boolean>()
+        try {
+            NetworkRecoveryPolicy.androidEnabled = true
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, headers ->
+                if (url.contains("/t/3304843.json")) {
+                    logged += headers.containsKey("Discourse-Logged-In")
+                    if (logged.last()) {
+                        403 to """{"error_type":"not_logged_in","errors":["You need to be logged in"]}"""
+                    } else {
+                        429 to """{"extras":{"wait_seconds":12}}"""
+                    }
+                } else 200 to "{}"
+            }
+            val topic = LinuxDoRepository.fetchTopicDetail(3304843)
+            assertEquals(listOf(true, false), logged)
+            assertEquals(do_.linux.lindo.core.copy.LinDoNetworkCopy.RATE_LIMITED_SHORT.text, topic?.loadError)
+            assertTrue(UserApiKeyAuthManager.isAuthorized())
+        } finally {
+            NetworkRecoveryPolicy.androidEnabled = enabled
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = handled
+        }
+    }
+
     @Test fun authOnlyReadNotLoggedInSurvivesGuestFallbackAndSession403InvalidAccessTriggersGuestCheck() = runTest {
         login()
         // 1. Auth-only /notifications.json returning 403 not_logged_in MUST NOT fire a redundant guest retry
@@ -221,6 +298,8 @@ class SessionRetentionRegressionTest {
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader/bookmarks.json?page=0"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/topics/private-messages/reader.json"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/unread.json"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/search.json?q=lindo&page=1"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/search/query.json?term=lindo"))
         assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/latest.json?no_definitions=true"))
         assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/t/3065931.json?track_visit=true"))
         assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader.json"))

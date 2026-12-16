@@ -48,6 +48,19 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+it("does not poll five briefly opened topics and reconciles only the one still visible", async () => {
+  const readPage = read();
+  for (let id = 42; id <= 46; id++) {
+    detail = { ...detail, id };
+    await render(true, id);
+    await advance(2_000);
+  }
+  expect(readPage).not.toHaveBeenCalled();
+  await advance(58_000);
+  expect(readPage).toHaveBeenCalledTimes(1);
+  expect(readPage.mock.calls[0][0]).toBe(46);
+});
+
 it("coalesces event bursts, keeps an earlier pagination window intact and identifies the first new reply", async () => {
   vi.spyOn(discourseMessageBus, "topicFallbackNeeded", "get").mockReturnValue(false);
   const readPage = read().mockResolvedValueOnce([post(13, 23692), post(13, 23692), post(14, 23710)]);

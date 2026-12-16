@@ -32,8 +32,10 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     PERIOD_DAILY("今日"),
     PERIOD_WEEKLY("本周"),
     PERIOD_MONTHLY("本月"),
+    PERIOD_QUARTERLY("本季"),
     PERIOD_YEARLY("今年"),
     PERIOD_ALL("全部"),
+    PERIOD_CUSTOM("自定义"),
 
     // 首页信息流与筛选栏
     NOTIFICATIONS_DESC("消息通知"),
@@ -48,6 +50,9 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     EDIT_TAG_FILTER_LABEL("修改或切换标签"),
     TAG_FILTER_INPUT_PLACEHOLDER("输入或搜索标签名"),
     TAG_FILTER_SUBMIT("浏览"),
+    TAG_FILTER_POPULAR_HEADING("当前与热门标签"),
+    TAG_FILTER_MATCHED_HEADING("匹配标签"),
+    TAG_FILTER_EMPTY_HINT("按回车或点击「浏览」直接查看 #{0}"),
     CLEAR_TAG_INPUT_DESC("清空输入"),
     CLEAR_TAG_SHORT("清除筛选"),
     REFRESH_LIST_DESC("刷新列表"),
@@ -56,6 +61,7 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     CLEAR_CATEGORY_FILTER_LABEL("清除分类筛选"),
     CLEAR_TAG_FILTER_LABEL("清除标签筛选"),
     NEW_ACTIVITY_BANNER("{0} 条新动态"),
+    NEW_CREATED_TOPICS_BANNER("{0} 篇新主题"),
     NEW_TOPICS_BANNER("{0} 篇新帖"),
     NEW_UNREAD_BANNER("{0} 条未读更新"),
     EMPTY_TOPICS("暂无话题"),

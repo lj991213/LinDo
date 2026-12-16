@@ -32,6 +32,23 @@ class SavedAccountsRegressionTest {
         UserApiKeyAuthManager.logout()
         CookieSentinel.clearAll()
     }
+    @Test fun repairOnlyUsesTheAccountMatchingTheActiveEncryptedCredential() {
+        authenticate("alice")
+        val before = stored
+        fun recover(disk: String, effective: String = disk) =
+            SavedAccounts.profileForActiveLogin(stored, disk, effective, null)
+        assertEquals("alice", recover("_t=test-alice")?.username)
+        assertNull(recover(""))
+        assertNull(recover("", "_t=test-alice"))
+        assertNull(recover("_t=test-alice", "_t=test-bob"))
+        assertNull(recover("_t=test-bob"))
+        assertNull(recover("_t=test-alice; _t=test-bob"))
+        assertEquals(before, stored)
+        SavedAccounts.markExpired(user("alice"))
+        assertNull(recover("_t=test-alice"))
+        assertNull(SavedAccounts.profileForActiveLogin("invalid", "_t=test-alice", "_t=test-alice", null))
+    }
+
     @Test fun addSwitchAndReturnKeepCredentialsDraftsAndReadingSeparate() = runTest {
         authenticate("alice")
         LinuxDoRepository.restoreReadTopics("100:7")

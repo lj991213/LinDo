@@ -26,6 +26,80 @@ class Issue9SafetyTest {
         fixture.cleanup()
     }
 
+    @Test fun loginOwnsBrowserCookiesUntilItsOwnWindowCloses() = runBlocking {
+        val old = Any()
+        val current = Any()
+        NetworkRecoveryPolicy.beginAndroidLogin(old)
+        NetworkRecoveryPolicy.beginAndroidLogin(current)
+        NetworkRecoveryPolicy.endAndroidLogin(old)
+        try {
+            assertTrue(NetworkRecoveryPolicy.androidSigningIn)
+            assertFalse(NetworkRecoveryPolicy.verifying)
+            auth.restorePersistedSession(AuthenticatedUserProfile(userId = 1, username = "alpha", displayName = "A"), null, "_t=stub")
+            var calls = 0
+            auth.webViewHttpExecutor = { _, _, _, _ -> calls++; 404 to "" }
+            LinuxDoRepository.confirmHomeSession()
+            assertEquals(0, calls)
+        } finally {
+            NetworkRecoveryPolicy.endAndroidLogin(current)
+        }
+        assertFalse(NetworkRecoveryPolicy.androidSigningIn)
+    }
+
+    @Test fun verificationStartingDuringNegativeProbeStopsGuestFallback() = runBlocking {
+        auth.restorePersistedSession(AuthenticatedUserProfile(userId = 1, username = "alpha", displayName = "A"), null, "_t=stub")
+        var calls = 0
+        auth.webViewHttpExecutor = { _, _, _, _ ->
+            calls++
+            NetworkRecoveryPolicy.androidVerifying = true
+            404 to ""
+        }
+        try {
+            LinuxDoRepository.fetchCurrentUserProfile()
+            assertEquals(1, calls)
+            assertTrue(auth.isAuthorized())
+        } finally {
+            NetworkRecoveryPolicy.androidVerifying = false
+        }
+    }
+
+    @Test fun restoredHomeAndDelayedUnreadShareOneMissWithoutOpeningGuestPage() = runBlocking {
+        auth.restorePersistedSession(AuthenticatedUserProfile(userId = 1, username = "alpha", displayName = "A"), null, "_t=restored")
+        val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        auth.webViewHttpExecutor = { url, _, _, _ ->
+            requests.add(url.substringAfter("linux.do").substringBefore('?'))
+            if (url.contains("/notifications.json")) 403 to """{"error_type":"not_logged_in"}"""
+            else 404 to ""
+        }
+        LinuxDoRepository.confirmHomeSession()
+        LinuxDoRepository.refreshUnreadNotifications(background = true)
+        LinuxDoRepository.confirmHomeSession()
+        assertEquals(listOf("/session/current.json", "/notifications.json"), requests.toList())
+        assertTrue(auth.isAuthorized())
+    }
+
+    @Test fun oneBackgroundDenialDoesNotImmediatelyFanOutOrExpireAccount() = runBlocking {
+        auth.restorePersistedSession(AuthenticatedUserProfile(userId = 1, username = "alpha", displayName = "A"), null, "_t=stub")
+        val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val checked = kotlinx.coroutines.CompletableDeferred<Unit>()
+        auth.webViewHttpExecutor = { url, _, _, headers ->
+            requests.add(url.substringAfter("linux.do") + ":" + headers["Discourse-Background"])
+            when {
+                url.contains("/notifications.json") -> 403 to """{"error_type":"not_logged_in"}"""
+                url.endsWith("/session/current.json") -> { checked.complete(Unit); 404 to "" }
+                else -> 200 to """<html class="anon"><script id="data-preloaded">{"site":{}}</script></html>"""
+            }
+        }
+        LinuxDoRepository.refreshUnreadNotifications(background = true)
+        kotlinx.coroutines.withTimeout(4000) { checked.await() }
+        LinuxDoRepository.confirmHomeSession()
+        assertEquals(listOf("/notifications.json?limit=60&silent=true:true", "/session/current.json:true"), requests.toList())
+        assertTrue(auth.isAuthorized())
+        // A foreground check still confirms a real expiration without a local lockout.
+        LinuxDoRepository.fetchCurrentUserProfile()
+        assertFalse(auth.isAuthorized())
+    }
+
     @Test fun browserLoginNeedsNoHomeProbeButRealAuthFailureStillChecks() = runBlocking {
         val user = AuthenticatedUserProfile(userId = 1, username = "alpha", displayName = "A", trustLevel = 1)
         val requests = java.util.concurrent.CopyOnWriteArrayList<String>()

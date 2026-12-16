@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { LinDoIcons } from "./LinDoIcons";
 import { AvatarWithFlair } from "./SecondaryScreens";
 import type {
@@ -12,10 +13,18 @@ import {
   fetchPostReactionUsers,
   fetchPostRevision,
   inviteUserToPm,
+  removeTopicBookmarks,
   removeUserFromPm,
   saveBookmarkWithDetails,
   searchUsersForMention,
 } from "../lib/api";
+import {
+  normalizeBookmarkTag,
+  parseBookmarkName,
+  recordBookmarkTags,
+  serializeBookmarkName,
+  suggestBookmarkTags,
+} from "../lib/bookmarkTags";
 import { prepareCookedHtml } from "../lib/cooked";
 import { isImeComposingEvent } from "../lib/imeGuard";
 import { useImeSearchInput } from "../lib/imeSearch";
@@ -384,24 +393,75 @@ function toLocalInputDateTime(iso?: string | null): string {
 export const BookmarkReminderModal: React.FC<{
   postId: number;
   postNumber: number;
+  bookmarkableType?: "Post" | "Topic";
+  topicId?: number | null;
+  isCurrentlyBookmarked?: boolean;
   existingBookmarkId?: number | null;
   initialName?: string | null;
   initialReminderAt?: string | null;
+  accountUsername?: string | null;
+  knownBookmarkNames?: readonly (string | null | undefined)[];
   onSaved: (res: { id: number | null; name: string | null; reminderAt: string | null }) => void;
   onClose: () => void;
 }> = ({
   postId,
   postNumber,
+  bookmarkableType = "Post",
+  topicId,
+  isCurrentlyBookmarked = false,
   existingBookmarkId,
   initialName,
   initialReminderAt,
+  accountUsername,
+  knownBookmarkNames,
   onSaved,
   onClose,
 }) => {
-  const [name, setName] = useState(initialName || "");
+  const initialParsed = useMemo(() => parseBookmarkName(initialName), [initialName]);
+  const [tags, setTags] = useState<string[]>(() => initialParsed.tags);
+  const [tagDraft, setTagDraft] = useState("");
+  const [note, setNote] = useState(() => initialParsed.note);
   const [reminderLocal, setReminderLocal] = useState(() => toLocalInputDateTime(initialReminderAt));
+  const [activePreset, setActivePreset] = useState<
+    "none" | "2h" | "tomorrow" | "3d" | "monday" | "custom"
+  >(() => (initialReminderAt ? "custom" : "none"));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const customDateInputRef = useRef<HTMLInputElement | null>(null);
+
+  const suggestions = useMemo(
+    () =>
+      suggestBookmarkTags({
+        username: accountUsername,
+        extractedNames: knownBookmarkNames,
+        selectedTags: tags,
+        query: tagDraft,
+        limit: 10,
+      }),
+    [accountUsername, knownBookmarkNames, tags, tagDraft]
+  );
+
+  const commitDraftTag = (raw: string) => {
+    const parts = raw.split(/[\s,，]+/).map(normalizeBookmarkTag).filter(Boolean);
+    if (parts.length === 0) {
+      setTagDraft("");
+      return;
+    }
+    setTags((prev) => {
+      const next = [...prev];
+      const seen = new Set(prev.map((x) => x.toLowerCase()));
+      for (const p of parts) {
+        if (next.length >= 8) break;
+        const lower = p.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          next.push(p);
+        }
+      }
+      return next;
+    });
+    setTagDraft("");
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -415,9 +475,27 @@ export const BookmarkReminderModal: React.FC<{
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const applyPreset = (kind: "none" | "2h" | "tomorrow" | "3d" | "monday") => {
+  const applyPreset = (kind: "none" | "2h" | "tomorrow" | "3d" | "monday" | "custom") => {
+    setActivePreset(kind);
     if (kind === "none") {
       setReminderLocal("");
+      return;
+    }
+    if (kind === "custom") {
+      if (!reminderLocal) {
+        const def = new Date();
+        def.setHours(def.getHours() + 4, 0, 0, 0);
+        setReminderLocal(toLocalInputDateTime(def.toISOString()));
+      }
+      requestAnimationFrame(() => {
+        const el = customDateInputRef.current as (HTMLInputElement & { showPicker?: () => void }) | null;
+        el?.focus();
+        try {
+          el?.showPicker?.();
+        } catch {
+          // showPicker may throw in headless jsdom
+        }
+      });
       return;
     }
     const now = new Date();
@@ -439,17 +517,42 @@ export const BookmarkReminderModal: React.FC<{
     setReminderLocal(toLocalInputDateTime(target.toISOString()));
   };
 
+  const canRemoveExisting = Boolean(
+    (existingBookmarkId && existingBookmarkId > 0) ||
+      (isCurrentlyBookmarked && topicId && topicId > 0)
+  );
+
   const handleSave = async () => {
     setSaving(true);
     setError(null);
     try {
-      const reminderIso = reminderLocal ? new Date(reminderLocal).toISOString() : null;
+      const pendingParts = tagDraft
+        .split(/[\s,，]+/)
+        .map(normalizeBookmarkTag)
+        .filter(Boolean);
+      const finalTags = [...tags];
+      const seen = new Set(finalTags.map((x) => x.toLowerCase()));
+      for (const p of pendingParts) {
+        if (finalTags.length >= 8) break;
+        if (!seen.has(p.toLowerCase())) {
+          seen.add(p.toLowerCase());
+          finalTags.push(p);
+        }
+      }
+      const serializedName = serializeBookmarkName(finalTags, note);
+      const parsedDate = reminderLocal ? new Date(reminderLocal) : null;
+      const reminderIso =
+        parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : null;
       const res = await saveBookmarkWithDetails({
         postId,
+        bookmarkableType,
         existingBookmarkId,
-        name,
+        name: serializedName,
         reminderAt: reminderIso,
       });
+      if (finalTags.length > 0) {
+        recordBookmarkTags(accountUsername, finalTags);
+      }
       onSaved({ id: res.id, name: res.name ?? null, reminderAt: res.reminderAt ?? null });
       onClose();
     } catch (e: any) {
@@ -460,11 +563,15 @@ export const BookmarkReminderModal: React.FC<{
   };
 
   const handleRemove = async () => {
-    if (!existingBookmarkId) return;
+    if (!canRemoveExisting) return;
     setSaving(true);
     setError(null);
     try {
-      await deleteBookmarkById(existingBookmarkId);
+      if (existingBookmarkId && existingBookmarkId > 0) {
+        await deleteBookmarkById(existingBookmarkId);
+      } else if (topicId && topicId > 0) {
+        await removeTopicBookmarks(topicId);
+      }
       onSaved({ id: null, name: null, reminderAt: null });
       onClose();
     } catch (e: any) {
@@ -474,15 +581,26 @@ export const BookmarkReminderModal: React.FC<{
     }
   };
 
-  return (
+  const modalTitle = canRemoveExisting
+    ? bookmarkableType === "Topic" || postNumber <= 1
+      ? "编辑书签"
+      : `编辑 #${postNumber} 楼书签`
+    : bookmarkableType === "Topic" || postNumber <= 1
+      ? "添加书签"
+      : `收藏 #${postNumber} 楼`;
+
+  const overlay = (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={modalTitle}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/58 p-5"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !saving) onClose();
       }}
     >
       <div
-        className="w-[min(440px,92vw)] overflow-hidden rounded-2xl shadow-2xl"
+        className="w-[min(456px,92vw)] overflow-hidden rounded-2xl shadow-2xl"
         style={{
           backgroundColor: "var(--card-surface)",
           border: "0.5px solid var(--hairline)",
@@ -491,7 +609,7 @@ export const BookmarkReminderModal: React.FC<{
       >
         <header className="lindo-hairline-b flex h-[46px] items-center justify-between px-5">
           <span className="text-[14px] font-semibold" style={{ color: "var(--ink-primary)" }}>
-            {existingBookmarkId ? `编辑 #${postNumber} 楼书签` : `收藏 #${postNumber} 楼并设置提醒`}
+            {modalTitle}
           </span>
           <button
             type="button"
@@ -503,16 +621,107 @@ export const BookmarkReminderModal: React.FC<{
           </button>
         </header>
 
-        <div className="space-y-4 px-5 py-4">
+        <div className="space-y-3.5 px-5 py-4">
           <div className="space-y-1.5">
             <label className="block text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-              书签备注（选填）
+              标签（选填，回车添加）
+            </label>
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5"
+              style={{
+                backgroundColor: "var(--subtle-surface)",
+                border: "0.5px solid var(--hairline)",
+              }}
+            >
+              {tags.map((t) => (
+                <span
+                  key={t}
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium"
+                  style={{
+                    backgroundColor: "var(--active-chip-bg)",
+                    color: "var(--active-chip-text)",
+                  }}
+                >
+                  <span>#{t}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除标签 ${t}`}
+                    onClick={() => setTags((prev) => prev.filter((x) => x !== t))}
+                    className="opacity-75 hover:opacity-100 cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              <input
+                type="text"
+                value={tagDraft}
+                disabled={saving || tags.length >= 8}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (/[\s,，]$/.test(val)) {
+                    commitDraftTag(val);
+                  } else {
+                    setTagDraft(val);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    if (tagDraft.trim()) {
+                      e.preventDefault();
+                      commitDraftTag(tagDraft);
+                    }
+                  } else if (e.key === "Backspace" && !tagDraft && tags.length > 0) {
+                    setTags((prev) => prev.slice(0, -1));
+                  }
+                }}
+                placeholder={tags.length === 0 ? "如：配置、教程、待跟进..." : "继续添加标签..."}
+                className="min-w-[110px] flex-1 bg-transparent py-0.5 text-[12.8px] outline-none"
+                style={{ color: "var(--ink-primary)" }}
+              />
+            </div>
+            {suggestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
+                  常用：
+                </span>
+                {suggestions.map((sug) => (
+                  <button
+                    key={sug}
+                    type="button"
+                    onClick={() => commitDraftTag(sug)}
+                    className="lindo-interactive rounded-full px-2 py-0.5 text-[11.2px]"
+                    style={{
+                      backgroundColor: "var(--subtle-surface)",
+                      color: "var(--ink-secondary)",
+                      border: "0.5px solid var(--hairline)",
+                    }}
+                  >
+                    #{sug}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+              备注（选填）
             </label>
             <input
               type="text"
               autoFocus
-              value={name}
-              onChange={(e) => setName(e.target.value)}
+              value={note}
+              disabled={saving}
+              onChange={(e) => setNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
+                if (e.key === "Enter" && !saving) {
+                  e.preventDefault();
+                  void handleSave();
+                }
+              }}
               placeholder="例如：周末复现配置、等作者更新..."
               className="w-full rounded-lg px-3 py-2 text-[13px] outline-none"
               style={{
@@ -525,7 +734,7 @@ export const BookmarkReminderModal: React.FC<{
 
           <div className="space-y-2">
             <label className="block text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-              提醒时间（选填）
+              提醒时间
             </label>
             <div className="flex flex-wrap gap-1.5">
               {(
@@ -535,34 +744,49 @@ export const BookmarkReminderModal: React.FC<{
                   { key: "tomorrow", label: "明天 09:00" },
                   { key: "3d", label: "3 天后" },
                   { key: "monday", label: "下周一 09:00" },
+                  { key: "custom", label: "自定义时间" },
                 ] as const
-              ).map((p) => (
-                <button
-                  key={p.key}
-                  type="button"
-                  onClick={() => applyPreset(p.key)}
-                  className="lindo-interactive rounded-full px-2.5 py-1 text-[11.8px]"
-                  style={{
-                    backgroundColor: "var(--subtle-surface)",
-                    color: "var(--ink-secondary)",
-                    border: "0.5px solid var(--hairline)",
-                  }}
-                >
-                  {p.label}
-                </button>
-              ))}
+              ).map((p) => {
+                const isSelected =
+                  p.key === "none" ? !reminderLocal : activePreset === p.key && Boolean(reminderLocal);
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    onClick={() => applyPreset(p.key)}
+                    className="lindo-interactive rounded-full px-2.5 py-1 text-[11.8px]"
+                    style={{
+                      backgroundColor: isSelected
+                        ? "var(--active-chip-bg)"
+                        : "var(--subtle-surface)",
+                      color: isSelected ? "var(--active-chip-text)" : "var(--ink-secondary)",
+                      border: "0.5px solid var(--hairline)",
+                      fontWeight: isSelected ? 600 : 400,
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
             </div>
-            <input
-              type="datetime-local"
-              value={reminderLocal}
-              onChange={(e) => setReminderLocal(e.target.value)}
-              className="w-full rounded-lg px-3 py-1.5 text-[12.8px] outline-none"
-              style={{
-                backgroundColor: "var(--subtle-surface)",
-                border: "0.5px solid var(--hairline)",
-                color: "var(--ink-primary)",
-              }}
-            />
+            {(activePreset === "custom" || Boolean(reminderLocal)) && (
+              <input
+                ref={customDateInputRef}
+                type="datetime-local"
+                value={reminderLocal}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setReminderLocal(val);
+                  setActivePreset(val ? "custom" : "none");
+                }}
+                className="w-full rounded-lg px-3 py-1.5 text-[12.8px] outline-none"
+                style={{
+                  backgroundColor: "var(--subtle-surface)",
+                  border: "0.5px solid var(--hairline)",
+                  color: "var(--ink-primary)",
+                }}
+              />
+            )}
           </div>
 
           {error && (
@@ -572,7 +796,7 @@ export const BookmarkReminderModal: React.FC<{
           )}
 
           <div className="flex items-center justify-between pt-1">
-            {existingBookmarkId ? (
+            {canRemoveExisting ? (
               <button
                 type="button"
                 disabled={saving}
@@ -580,7 +804,7 @@ export const BookmarkReminderModal: React.FC<{
                 className="lindo-interactive rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium"
                 style={{ color: "#EF4444" }}
               >
-                删除书签
+                移除书签
               </button>
             ) : (
               <span />
@@ -613,6 +837,8 @@ export const BookmarkReminderModal: React.FC<{
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(overlay, document.body) : overlay;
 };
 
 /* ==================== 4. 私信参与者管理条 ==================== */
@@ -948,6 +1174,7 @@ export const InTopicFindBar: React.FC<{
 
   return (
     <div
+      data-in-topic-find="1"
       className="absolute right-5 top-[52px] z-30 flex items-center gap-1.5 rounded-xl px-3 py-1.5 shadow-2xl"
       style={{
         backgroundColor: "var(--card-surface)",
@@ -1085,6 +1312,188 @@ export const TopicTocPopover: React.FC<{
           </button>
         ))}
       </div>
+    </div>
+  );
+};
+
+function formatMiniTimelineDate(iso?: string): string {
+  const raw = (iso || "").trim();
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 10);
+  const nowYear = new Date().getFullYear();
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  if (y !== nowYear) {
+    return `${y}/${m}/${day}`;
+  }
+  return `${m}月${day}日`;
+}
+
+export const ReaderFloorScrubberRail: React.FC<{
+  lastFloor: number;
+  thumbRef: React.RefObject<HTMLDivElement | null>;
+  onSelectFloor: (floor: number, mode: "exact" | "nearest" | "last") => void;
+  persistentTimeline?: {
+    currentFloor: number;
+    createdAt?: string;
+    lastPostedAt?: string;
+  } | null;
+}> = ({ lastFloor, thumbRef, onSelectFloor, persistentTimeline = null }) => {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const [preview, setPreview] = useState<{ floor: number; ratio: number; dragging: boolean } | null>(null);
+  const draggingRef = useRef(false);
+
+  const showPersistent = Boolean(persistentTimeline && lastFloor >= 2);
+  if (lastFloor < 6 && !showPersistent) return null;
+
+  const resolveFromClientY = (clientY: number) => {
+    const el = trackRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.height <= 4) return null;
+    const ratio = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const floor = Math.min(
+      lastFloor,
+      Math.max(1, Math.round(1 + ratio * Math.max(1, lastFloor - 1)))
+    );
+    return { floor, ratio };
+  };
+
+  const startDateLabel = showPersistent
+    ? formatMiniTimelineDate(persistentTimeline?.createdAt)
+    : "";
+  const endDateLabel = showPersistent
+    ? formatMiniTimelineDate(persistentTimeline?.lastPostedAt)
+    : "";
+  const currentClamped = showPersistent
+    ? Math.min(lastFloor, Math.max(1, persistentTimeline?.currentFloor ?? 1))
+    : 1;
+
+  return (
+    <div
+      className={`absolute right-1.5 top-[70px] bottom-[62px] z-20 flex flex-col items-end justify-between select-none ${
+        showPersistent ? "pointer-events-none" : ""
+      }`}
+    >
+      {showPersistent && startDateLabel && (
+        <span
+          data-testid="reader-mini-timeline-start"
+          className="mb-1.5 pr-1 text-[10.2px] font-medium tabular-nums whitespace-nowrap w-max"
+          style={{ color: "var(--ink-tertiary)" }}
+        >
+          {startDateLabel}
+        </span>
+      )}
+
+      <div
+        ref={trackRef}
+        data-testid="reader-floor-scrubber-rail"
+        aria-label="楼层快速跳转滑轨"
+        onPointerEnter={(e) => {
+          const hit = resolveFromClientY(e.clientY);
+          if (hit) setPreview({ ...hit, dragging: draggingRef.current });
+        }}
+        onPointerMove={(e) => {
+          const hit = resolveFromClientY(e.clientY);
+          if (hit) setPreview({ ...hit, dragging: draggingRef.current });
+        }}
+        onPointerLeave={() => {
+          if (!draggingRef.current) setPreview(null);
+        }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          draggingRef.current = true;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore synthetic test events without pointerId capture
+          }
+          const hit = resolveFromClientY(e.clientY);
+          if (hit) setPreview({ ...hit, dragging: true });
+        }}
+        onPointerUp={(e) => {
+          const hit = resolveFromClientY(e.clientY) ?? preview;
+          const wasDragging = draggingRef.current;
+          draggingRef.current = false;
+          try {
+            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // ignore
+          }
+          setPreview(null);
+          if (hit && (wasDragging || e.button === 0)) {
+            const mode = hit.floor <= 1 ? "exact" : hit.floor >= lastFloor ? "last" : "nearest";
+            onSelectFloor(hit.floor, mode);
+          }
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+          setPreview(null);
+        }}
+        className="group pointer-events-auto relative flex min-h-0 flex-1 w-4 cursor-pointer items-center justify-center"
+      >
+        <div
+          className={`relative h-full w-[3px] rounded-full transition-opacity duration-150 ${
+            showPersistent ? "opacity-45 group-hover:opacity-90" : "opacity-25 group-hover:opacity-85"
+          }`}
+          style={{
+            backgroundColor: "color-mix(in srgb, var(--ink-tertiary) 42%, transparent)",
+            opacity: preview ? 0.92 : undefined,
+          }}
+        >
+          <div
+            ref={thumbRef}
+            className="pointer-events-none absolute left-1/2 h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform duration-75"
+            style={{
+              top: "0%",
+              backgroundColor: "var(--brand-gold)",
+            }}
+          />
+        </div>
+
+        {showPersistent && !preview && (
+          <div
+            data-testid="reader-persistent-mini-timeline"
+            className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 rounded-full px-2 py-0.5 text-[10.8px] font-semibold tabular-nums whitespace-nowrap w-max"
+            style={{
+              backgroundColor: "color-mix(in srgb, var(--card-surface) 88%, transparent)",
+              border: "0.5px solid var(--hairline)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            {currentClamped} / {lastFloor}
+          </div>
+        )}
+
+        {preview && (
+          <div
+            className="pointer-events-none absolute right-5 -translate-y-1/2 rounded-full px-2.5 py-1 text-[11.5px] font-semibold tabular-nums shadow-lg whitespace-nowrap w-max"
+            style={{
+              top: `${Math.round(preview.ratio * 1000) / 10}%`,
+              backgroundColor: "var(--card-surface)",
+              border: "0.5px solid var(--hairline)",
+              color: preview.dragging ? "var(--brand-gold)" : "var(--ink-primary)",
+            }}
+          >
+            #{preview.floor} / {lastFloor} 楼
+          </div>
+        )}
+      </div>
+
+      {showPersistent && endDateLabel && (
+        <span
+          data-testid="reader-mini-timeline-end"
+          className="mt-1.5 pr-1 text-[10.2px] font-medium tabular-nums whitespace-nowrap w-max"
+          style={{ color: "var(--ink-tertiary)" }}
+        >
+          {endDateLabel}
+        </span>
+      )}
     </div>
   );
 };

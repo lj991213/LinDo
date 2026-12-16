@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.runUiSafeStateWrite
+import do_.linux.lindo.core.network.NetworkPolicyEngine
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -18,10 +19,55 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+
+/** Release lookups have their own limits, unrelated to the forum session.
+ * A plain 403 does not establish quota exhaustion. Only share a wait across
+ * channels for a rate signal on the same origin. Never store response bodies. */
+internal class ReleaseCheckBackoff {
+    internal class Rejected(val status: Int, val waitMs: Long, source: String) :
+        IllegalStateException("HTTP $status waitSource=$source waitMs=$waitMs")
+
+    private data class Block(val status: Int, val until: Long)
+    private val blocks = mutableMapOf<String, Block>()
+
+    private fun origin(endpoint: String) = URI.create(endpoint).let { "${it.scheme}://${it.authority}" }
+
+    @Synchronized
+    fun check(endpoint: String, now: Long = System.currentTimeMillis()) {
+        blocks.entries.removeAll { it.value.until <= now }
+        val block = blocks[origin(endpoint)] ?: blocks[endpoint] ?: return
+        throw Rejected(block.status, block.until - now, "local-cooldown")
+    }
+
+    @Synchronized
+    fun reject(
+        endpoint: String, status: Int, retry: String?, remaining: String?, reset: String?,
+        now: Long = System.currentTimeMillis()
+    ): Rejected {
+        val exhausted = remaining?.trim() == "0"
+        val retryMs = NetworkPolicyEngine.serverRetryAfterMillis(retryAfterHeader = retry, nowMs = now)
+        val resetMs = if (exhausted)
+            NetworkPolicyEngine.serverRetryAfterMillis(rateLimitResetHeader = reset, nowMs = now) else null
+        val wait = maxOf(retryMs ?: 0L, resetMs ?: 0L).takeIf { it > 0L } ?: 60_000L
+        val source = when (wait) {
+            resetMs -> "quota-reset"
+            retryMs -> "retry-after"
+            else -> "local"
+        }
+        val key = if (status == 429 || exhausted || retryMs != null) origin(endpoint) else endpoint
+        if ((blocks[key]?.until ?: 0L) < now + wait) blocks[key] = Block(status, now + wait)
+        return Rejected(status, wait, source)
+    }
+}
 
 data class MobileUpdateInfo(
     val hasUpdate: Boolean,
@@ -59,6 +105,12 @@ object AppUpdateManager {
         "https://api.github.com/repos/lucaslus/LinDo/releases?per_page=20"
     const val DOWNLOAD_PAGE_URL: String =
         "https://github.com/lucaslus/LinDo/releases"
+    const val PAGES_STATIC_UPDATE_MANIFEST_URL: String =
+        "https://lucaslus.github.io/LinDo/update-manifest.json"
+    const val RELEASE_ASSET_STATIC_UPDATE_MANIFEST_URL: String =
+        "https://github.com/lucaslus/LinDo/releases/latest/download/update-manifest.json"
+    const val GITHUB_LATEST_RELEASE_REDIRECT_URL: String =
+        "https://github.com/lucaslus/LinDo/releases/latest"
 
     private val json = Json { ignoreUnknownKeys = true }
     private val buildNumberRegex = Regex("""build[-_.]?(\d+)""", RegexOption.IGNORE_CASE)
@@ -103,9 +155,11 @@ object AppUpdateManager {
 
     private data class CompletedCheck(val result: Result<MobileUpdateInfo>, val finishedAt: Long)
     private val checkMutex = Mutex()
+    private val releaseChecks = ReleaseCheckBackoff()
     private val betaCheckMutex = Mutex()
     @Volatile private var completedCheck: CompletedCheck? = null
     @Volatile private var lastEndpointWasLoopback: Boolean = false
+    private val etagBodyCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
     @Volatile
     var cacheDirProvider: (() -> File)? = null
@@ -176,6 +230,9 @@ object AppUpdateManager {
         }
     }
 
+    internal fun checkFailureLabel(error: Throwable, fallback: String): String =
+        if (error is ReleaseCheckBackoff.Rejected) "GitHub ${error.status}，稍后重试" else fallback
+
     const val CHECK_INTERVAL_MS = 30L * 60_000L
 
     internal fun timeUntilNextCheck(): Long {
@@ -243,9 +300,14 @@ object AppUpdateManager {
         runUiSafeStateWrite { betaChecking = true }
         try {
             val info = withContext(Dispatchers.IO) {
+                if (apiEndpointOverride == null) {
+                    tryFetchBetaViaStaticManifest()?.let { return@withContext it }
+                }
                 val baseEndpoint = apiEndpointOverride ?: GITHUB_RELEASES_LIST_API
+                releaseChecks.check(baseEndpoint)
+                val cachedPair = if (apiEndpointOverride == null) etagBodyCache[baseEndpoint] else null
                 val sep = if (baseEndpoint.contains('?')) '&' else '?'
-                val targetEndpoint = "$baseEndpoint${sep}_t=${System.currentTimeMillis()}"
+                val targetEndpoint = if (cachedPair != null) baseEndpoint else "$baseEndpoint${sep}_t=${System.currentTimeMillis()}"
                 val conn = (URI.create(targetEndpoint).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     instanceFollowRedirects = true
@@ -253,18 +315,37 @@ object AppUpdateManager {
                     readTimeout = 12000
                     useCaches = false
                     setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("Cache-Control", "no-cache")
+                    if (cachedPair != null) {
+                        setRequestProperty("If-None-Match", cachedPair.first)
+                    } else {
+                        setRequestProperty("Cache-Control", "no-cache")
+                    }
                     setRequestProperty("User-Agent", "Lindo-Android/${LinDoDiagnosticLogger.APP_VERSION_NAME}")
                 }
                 try {
                     val status = conn.responseCode
+                    if (status == 403 || status == 429) {
+                        throw releaseChecks.reject(
+                            baseEndpoint, status, conn.getHeaderField("Retry-After"),
+                            conn.getHeaderField("X-RateLimit-Remaining"), conn.getHeaderField("X-RateLimit-Reset")
+                        )
+                    }
                     if (status == 404) {
                         return@withContext emptyBetaResult()
                     }
-                    if (status !in 200..299) {
+                    if (status != 304 && status !in 200..299) {
                         throw IllegalStateException("GitHub Release 接口响应异常 (HTTP $status)")
                     }
-                    val releasesRaw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val releasesRaw = if (status == 304 && cachedPair != null) {
+                        cachedPair.second
+                    } else {
+                        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                        if (apiEndpointOverride == null && etag != null) {
+                            etagBodyCache[baseEndpoint] = etag to text
+                        }
+                        text
+                    }
                     val selected = selectLatestBetaReleaseObject(
                         releasesRawJson = releasesRaw,
                         allowLoopbackAssetUrls = allowLoopback
@@ -368,9 +449,14 @@ object AppUpdateManager {
         runUiSafeStateWrite { checking = true }
         return try {
             val info = withContext(Dispatchers.IO) {
+                if (apiEndpointOverride == null) {
+                    tryFetchStableViaStaticManifestOrRedirect()?.let { return@withContext it }
+                }
                 val baseEndpoint = apiEndpointOverride ?: GITHUB_LATEST_RELEASE_API
+                releaseChecks.check(baseEndpoint)
+                val cachedPair = if (apiEndpointOverride == null) etagBodyCache[baseEndpoint] else null
                 val sep = if (baseEndpoint.contains('?')) '&' else '?'
-                val targetEndpoint = "$baseEndpoint${sep}_t=${System.currentTimeMillis()}"
+                val targetEndpoint = if (cachedPair != null) baseEndpoint else "$baseEndpoint${sep}_t=${System.currentTimeMillis()}"
                 val conn = (URI.create(targetEndpoint).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     instanceFollowRedirects = true
@@ -378,11 +464,21 @@ object AppUpdateManager {
                     readTimeout = 12000
                     useCaches = false
                     setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("Cache-Control", "no-cache")
+                    if (cachedPair != null) {
+                        setRequestProperty("If-None-Match", cachedPair.first)
+                    } else {
+                        setRequestProperty("Cache-Control", "no-cache")
+                    }
                     setRequestProperty("User-Agent", "Lindo-Android/${LinDoDiagnosticLogger.APP_VERSION_NAME}")
                 }
                 try {
                     val status = conn.responseCode
+                    if (status == 403 || status == 429) {
+                        throw releaseChecks.reject(
+                            baseEndpoint, status, conn.getHeaderField("Retry-After"),
+                            conn.getHeaderField("X-RateLimit-Remaining"), conn.getHeaderField("X-RateLimit-Reset")
+                        )
+                    }
                     // HTTP 404 on `/releases/latest` means GitHub has no published Release yet -> cleanly report up-to-date!
                     if (status == 404) {
                         return@withContext MobileUpdateInfo(
@@ -398,10 +494,19 @@ object AppUpdateManager {
                             updatedAt = ""
                         )
                     }
-                    if (status !in 200..299) {
+                    if (status != 304 && status !in 200..299) {
                         throw IllegalStateException("GitHub Release 接口响应异常 (HTTP $status)")
                     }
-                    val releaseRaw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val releaseRaw = if (status == 304 && cachedPair != null) {
+                        cachedPair.second
+                    } else {
+                        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                        if (apiEndpointOverride == null && etag != null) {
+                            etagBodyCache[baseEndpoint] = etag to text
+                        }
+                        text
+                    }
                     val releaseObj = json.parseToJsonElement(releaseRaw).jsonObject
 
                     // Optional `latest.json` asset inside GitHub Release assets
@@ -484,6 +589,138 @@ object AppUpdateManager {
             c.disconnect()
         }
     }.getOrNull()
+
+    /**
+     * Tier 1 + Tier 2 anti-403 stable update resolution:
+     * 1) Static `update-manifest.json` on GitHub Pages CDN or GitHub Releases direct static asset
+     * 2) `github.com/.../releases/latest` 302 redirect Location tag + `SHA256SUMS.txt` + optional `latest.json`
+     */
+    internal fun parseStaticManifestChannel(
+        manifestRawJson: String,
+        betaChannel: Boolean
+    ): MobileUpdateInfo? = runCatching {
+        val root = json.parseToJsonElement(manifestRawJson).jsonObject
+        val relObj = if (betaChannel) {
+            (root["beta"] as? JsonObject)
+                ?: root.takeIf { it["prerelease"]?.jsonPrimitive?.booleanOrNull == true && it["assets"] is JsonArray }
+        } else {
+            (root["stable"] as? JsonObject)
+                ?: root.takeIf { it["prerelease"]?.jsonPrimitive?.booleanOrNull != true && it["assets"] is JsonArray }
+        } ?: return null
+        val parsed = parseGithubReleaseObject(
+            root = relObj,
+            manifestRawJson = null,
+            sha256SumsRaw = null,
+            allowPrerelease = betaChannel
+        )
+        if (parsed.latestVersionName.isBlank()) null
+        else if (parsed.hasUpdate && (parsed.apkUrl.isBlank() || !sha256Hex.matches(parsed.sha256))) null
+        else parsed
+    }.getOrNull()
+
+    internal fun synthesizeReleaseJsonFromSums(
+        tag: String,
+        sumsRaw: String,
+        repo: String = "lucaslus/LinDo"
+    ): String? {
+        val cleanTag = tag.trim()
+        if (cleanTag.isEmpty() || !cleanTag.all { it.isLetterOrDigit() || it in "._-" }) return null
+        val lineRe = Regex("""^([0-9a-fA-F]{64})\s+\*?(.+)$""")
+        val assets = buildJsonArray {
+            for (line in sumsRaw.lineSequence()) {
+                val m = lineRe.matchEntire(line.trim()) ?: continue
+                val sha = m.groupValues[1].lowercase()
+                val fname = m.groupValues[2].trim().substringAfterLast('/')
+                if (fname.isEmpty() || !fname.all { it.isLetterOrDigit() || it in "._-" }) continue
+                add(
+                    buildJsonObject {
+                        put("name", JsonPrimitive(fname))
+                        put("size", JsonPrimitive(0))
+                        put("browser_download_url", JsonPrimitive("https://github.com/$repo/releases/download/$cleanTag/$fname"))
+                        put("digest", JsonPrimitive("sha256:$sha"))
+                    }
+                )
+            }
+        }
+        if (assets.isEmpty()) return null
+        val obj = buildJsonObject {
+            put("tag_name", JsonPrimitive(cleanTag))
+            put("prerelease", JsonPrimitive(cleanTag.removePrefix("v").contains('-')))
+            put("draft", JsonPrimitive(false))
+            put("assets", assets)
+        }
+        return obj.toString()
+    }
+
+    private fun resolveLatestTagVia302Redirect(): String? = runCatching {
+        val c = (URI.create(GITHUB_LATEST_RELEASE_REDIRECT_URL).toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = false
+            connectTimeout = 8000
+            readTimeout = 8000
+            useCaches = false
+            setRequestProperty("Accept", "text/html")
+            setRequestProperty("User-Agent", "Lindo-Android/${LinDoDiagnosticLogger.APP_VERSION_NAME}")
+        }
+        try {
+            val code = c.responseCode
+            if (code in 300..399) {
+                val loc = c.getHeaderField("Location").orEmpty().trim()
+                val marker = "/releases/tag/"
+                val idx = loc.indexOf(marker)
+                if (idx >= 0) {
+                    loc.substring(idx + marker.length)
+                        .substringBefore('?')
+                        .substringBefore('#')
+                        .trim('/')
+                        .takeIf { it.isNotEmpty() }
+                } else null
+            } else null
+        } finally {
+            c.disconnect()
+        }
+    }.getOrNull()
+
+    private fun tryFetchStableViaStaticManifestOrRedirect(): MobileUpdateInfo? {
+        for (manifestUrl in listOf(PAGES_STATIC_UPDATE_MANIFEST_URL, RELEASE_ASSET_STATIC_UPDATE_MANIFEST_URL)) {
+            val raw = fetchOptionalText(manifestUrl) ?: continue
+            parseStaticManifestChannel(raw, betaChannel = false)?.let { return it }
+        }
+        val tag = resolveLatestTagVia302Redirect() ?: return null
+        val remoteSemver = tag.removePrefix("v").removePrefix("V").trim()
+        val currentSemver = LinDoDiagnosticLogger.APP_VERSION_NAME
+        if (remoteSemver.isNotEmpty() && compareSemver(remoteSemver, currentSemver) <= 0) {
+            return MobileUpdateInfo(
+                hasUpdate = false,
+                currentVersionName = currentSemver,
+                currentVersionCode = LinDoDiagnosticLogger.APP_BUILD,
+                latestVersionName = remoteSemver,
+                latestVersionCode = LinDoDiagnosticLogger.APP_BUILD,
+                apkUrl = "",
+                sha256 = "",
+                sizeBytes = 0L,
+                notes = emptyList(),
+                updatedAt = ""
+            )
+        }
+        val sumsUrl = "https://github.com/lucaslus/LinDo/releases/download/$tag/SHA256SUMS.txt"
+        val sumsRaw = fetchOptionalText(sumsUrl) ?: return null
+        val synthJson = synthesizeReleaseJsonFromSums(tag, sumsRaw) ?: return null
+        val latestMeta = fetchOptionalText("https://github.com/lucaslus/LinDo/releases/download/$tag/latest.json")
+        val parsed = runCatching {
+            parseGithubRelease(
+                releaseRawJson = synthJson,
+                manifestRawJson = latestMeta,
+                sha256SumsRaw = sumsRaw
+            )
+        }.getOrNull() ?: return null
+        return if (parsed.hasUpdate && (parsed.apkUrl.isBlank() || !sha256Hex.matches(parsed.sha256))) null else parsed
+    }
+
+    private fun tryFetchBetaViaStaticManifest(): MobileUpdateInfo? {
+        val raw = fetchOptionalText(PAGES_STATIC_UPDATE_MANIFEST_URL) ?: return null
+        return parseStaticManifestChannel(raw, betaChannel = true)
+    }
 
     suspend fun downloadAndInstall(
         info: MobileUpdateInfo,
@@ -581,8 +818,9 @@ object AppUpdateManager {
             val fileName = expectedApkFileName(info)
             val targetFile = File(baseDir, fileName)
 
+            val partName = "$fileName.part"
             baseDir.listFiles()?.forEach { f ->
-                if (f.name != fileName && (f.name.endsWith(".apk") || f.name.endsWith(".part"))) {
+                if (f.name != fileName && f.name != partName && (f.name.endsWith(".apk") || f.name.endsWith(".part"))) {
                     runCatching { f.delete() }
                 }
             }
@@ -607,108 +845,155 @@ object AppUpdateManager {
                 }
             }
 
-            val partFile = File(baseDir, "$fileName.part")
-            runCatching { partFile.delete() }
+            val partFile = File(baseDir, partName)
+            val maxAttempts = 3
+            var finalTotal = info.sizeBytes
+            var finalDownloaded = 0L
+            var lastAttemptErr: Throwable? = null
 
-            val conn = (URI.create(info.apkUrl).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 15000
-                readTimeout = 45000
-                useCaches = false
-                setRequestProperty("User-Agent", "Lindo-Android/${LinDoDiagnosticLogger.APP_VERSION_NAME}")
+            for (attempt in 1..maxAttempts) {
+                val resumeFrom = if (partFile.exists() && partFile.length() > 0L) partFile.length() else 0L
+                val conn = (URI.create(info.apkUrl).toURL().openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 35000
+                    useCaches = false
+                    setRequestProperty("User-Agent", "Lindo-Android/${LinDoDiagnosticLogger.APP_VERSION_NAME}")
+                    if (resumeFrom > 0L) {
+                        setRequestProperty("Range", "bytes=$resumeFrom-")
+                    }
+                }
+                try {
+                    val status = conn.responseCode
+                    if (status == 416 && resumeFrom > 0L) {
+                        // Existing .part reached or exceeded full size; verify or reset
+                        if (cachedFileMatches(partFile, expectedSha)) {
+                            finalDownloaded = partFile.length()
+                            finalTotal = maxOf(finalTotal, finalDownloaded)
+                            lastAttemptErr = null
+                            break
+                        } else {
+                            runCatching { partFile.delete() }
+                            continue
+                        }
+                    }
+                    if (status != 206 && status !in 200..299) {
+                        LinDoDiagnosticLogger.warn(
+                            category = DiagnosticCategory.SYSTEM,
+                            tag = "AppUpdate",
+                            message = "APK download HTTP $status (code=${info.latestVersionCode}, attempt=$attempt/$maxAttempts)"
+                        )
+                        throw IllegalStateException("下载安装包失败 (HTTP $status)")
+                    }
+                    val appending = status == 206 && resumeFrom > 0L
+                    val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                    val total = when {
+                        appending && contentLen > 0L -> resumeFrom + contentLen
+                        contentLen > 0L -> contentLen
+                        else -> info.sizeBytes
+                    }
+                    var downloaded = if (appending) resumeFrom else 0L
+                    var lastEmitMs = 0L
+                    val buf = ByteArray(32 * 1024)
+
+                    conn.inputStream.use { input ->
+                        FileOutputStream(partFile, appending).use { output ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                downloaded += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 90L) {
+                                    lastEmitMs = now
+                                    val pct = if (total > 0L) {
+                                        ((downloaded.toDouble() / total.toDouble()) * 95.0).toInt().coerceIn(1, 95)
+                                    } else {
+                                        45
+                                    }
+                                    runUiSafeStateWrite {
+                                        progress = UpdateDownloadProgress(
+                                            stage = "downloading",
+                                            downloadedBytes = downloaded,
+                                            totalBytes = total,
+                                            percent = pct,
+                                            message = if (appending) "正在断点续传新版本安装包..." else "正在从 GitHub 下载新版本安装包..."
+                                        )
+                                    }
+                                }
+                            }
+                            output.fd.sync()
+                        }
+                    }
+                    finalDownloaded = downloaded
+                    finalTotal = maxOf(total, downloaded)
+                    lastAttemptErr = null
+                    break
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (err: Throwable) {
+                    lastAttemptErr = err
+                    if (attempt < maxAttempts) {
+                        kotlinx.coroutines.delay(700L * attempt)
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            if (lastAttemptErr != null) {
+                throw lastAttemptErr
+            }
+
+            runUiSafeStateWrite {
+                progress = UpdateDownloadProgress(
+                    stage = "verifying",
+                    downloadedBytes = finalDownloaded,
+                    totalBytes = finalTotal,
+                    percent = 97,
+                    message = "正在校验安装包 SHA-256..."
+                )
             }
 
             val digest = MessageDigest.getInstance("SHA-256")
-            try {
-                val status = conn.responseCode
-                if (status !in 200..299) {
-                    LinDoDiagnosticLogger.warn(
-                        category = DiagnosticCategory.SYSTEM,
-                        tag = "AppUpdate",
-                        message = "APK download HTTP $status (code=${info.latestVersionCode})"
-                    )
-                    throw IllegalStateException("下载安装包失败 (HTTP $status)")
+            partFile.inputStream().use { verifyIn ->
+                val verifyBuf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = verifyIn.read(verifyBuf)
+                    if (n <= 0) break
+                    digest.update(verifyBuf, 0, n)
                 }
-                val total = conn.contentLengthLong.takeIf { it > 0L } ?: info.sizeBytes
-                var downloaded = 0L
-                var lastEmitMs = 0L
-                val buf = ByteArray(32 * 1024)
-
-                conn.inputStream.use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            digest.update(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmitMs >= 90L) {
-                                lastEmitMs = now
-                                val pct = if (total > 0L) {
-                                    ((downloaded.toDouble() / total.toDouble()) * 95.0).toInt().coerceIn(1, 95)
-                                } else {
-                                    45
-                                }
-                                runUiSafeStateWrite {
-                                    progress = UpdateDownloadProgress(
-                                        stage = "downloading",
-                                        downloadedBytes = downloaded,
-                                        totalBytes = total,
-                                        percent = pct,
-                                        message = "正在从 GitHub 下载新版本安装包..."
-                                    )
-                                }
-                            }
-                        }
-                        output.fd.sync()
-                    }
-                }
-
-                runUiSafeStateWrite {
-                    progress = UpdateDownloadProgress(
-                        stage = "verifying",
-                        downloadedBytes = downloaded,
-                        totalBytes = total,
-                        percent = 97,
-                        message = "正在校验安装包 SHA-256..."
-                    )
-                }
-
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    LinDoDiagnosticLogger.error(
-                        category = DiagnosticCategory.SYSTEM,
-                        tag = "AppUpdate",
-                        message = "APK SHA-256 mismatch (code=${info.latestVersionCode}, expected=${expectedSha.take(12)}, actual=${actualSha.take(12)}, bytes=$downloaded)"
-                    )
-                    runCatching { partFile.delete() }
-                    throw IllegalStateException("安装包完整性校验不一致，请重试")
-                }
-
-                if (targetFile.exists()) targetFile.delete()
-                if (!partFile.renameTo(targetFile)) {
-                    partFile.copyTo(targetFile, overwrite = true)
-                    partFile.delete()
-                }
-
-                runUiSafeStateWrite {
-                    if (!info.isPrerelease) {
-                        cachedApkReady = true
-                    }
-                    progress = UpdateDownloadProgress(
-                        stage = "installing",
-                        downloadedBytes = targetFile.length(),
-                        totalBytes = targetFile.length(),
-                        percent = 100,
-                        message = "校验通过，正在调起系统安装程序..."
-                    )
-                }
-                targetFile
-            } finally {
-                conn.disconnect()
             }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                LinDoDiagnosticLogger.error(
+                    category = DiagnosticCategory.SYSTEM,
+                    tag = "AppUpdate",
+                    message = "APK SHA-256 mismatch (code=${info.latestVersionCode}, expected=${expectedSha.take(12)}, actual=${actualSha.take(12)}, bytes=$finalDownloaded)"
+                )
+                runCatching { partFile.delete() }
+                throw IllegalStateException("安装包完整性校验不一致，请重试")
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+
+            runUiSafeStateWrite {
+                if (!info.isPrerelease) {
+                    cachedApkReady = true
+                }
+                progress = UpdateDownloadProgress(
+                    stage = "installing",
+                    downloadedBytes = targetFile.length(),
+                    totalBytes = targetFile.length(),
+                    percent = 100,
+                    message = "校验通过，正在调起系统安装程序..."
+                )
+            }
+            targetFile
         }
 
     internal fun parseBetaReleasesList(

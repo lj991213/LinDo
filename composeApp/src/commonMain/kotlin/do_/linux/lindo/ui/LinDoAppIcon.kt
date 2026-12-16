@@ -30,8 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -114,36 +112,28 @@ internal data class LinDoAppIcon(val artwork: LinDoIconArtwork, val background: 
 
 internal val LocalLinDoAppIcon = staticCompositionLocalOf<LinDoAppIcon?> { null }
 
-private val MonochromeColorFilter: ColorFilter by lazy {
-    ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
-}
-
 @Composable
 internal fun LinDoIconArtworkImage(
     artwork: LinDoIconArtwork,
     modifier: Modifier,
     contentDescription: String? = artwork.description
 ) {
-    val palette = LocalPalette.current
     val hideMascot = LocalLinDoHideMascot.current
     val effectiveArtwork = if (hideMascot) LinDoIconArtwork.Official else artwork
-    val filter = if (palette.isLightweight) MonochromeColorFilter else null
     Box(modifier) {
         val base = if (effectiveArtwork == LinDoIconArtwork.Official) Res.drawable.lindo_linuxdo_mark else Res.drawable.lindo_brand_mark
         Image(
             painterResource(base),
             contentDescription,
             Modifier.matchParentSize(),
-            contentScale = ContentScale.Fit,
-            colorFilter = filter
+            contentScale = ContentScale.Fit
         )
         effectiveArtwork.expression?.let { overlay ->
             Image(
                 painterResource(overlay),
                 null,
                 Modifier.matchParentSize(),
-                contentScale = ContentScale.Fit,
-                colorFilter = filter
+                contentScale = ContentScale.Fit
             )
         }
     }

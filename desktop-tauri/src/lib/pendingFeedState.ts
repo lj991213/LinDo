@@ -34,6 +34,17 @@ export interface PendingFeedSnapshot<T extends PendingFeedTopicItem> {
   freshPage0: T[];
   seenChanges: ReadonlyMap<number, PendingTopicWatermark>;
   fetchedAtMs: number;
+  baselineMaxTopicId?: number;
+}
+
+export function computeMaxTopicId(topics: readonly { id: number }[]): number {
+  let maxId = 0;
+  for (const item of topics) {
+    if (Number.isFinite(item.id) && item.id > maxId) {
+      maxId = item.id;
+    }
+  }
+  return maxId;
 }
 
 export type PendingFeedApplyDecision<T extends PendingFeedTopicItem> =
@@ -64,15 +75,20 @@ export function formatPendingNewCount(count: number): string {
 
 /**
  * 按当前排序流返回语义清晰的新内容提示文案：
- * - `latest`（动态）-> `N 条新动态`
+ * - `latest`（动态）-> `N 条新动态`（开启 `newTopicsOnly` 时为 `N 篇新主题`）
  * - `new`（新帖）-> `N 篇新帖`
  * - `unread`（未读）-> `N 条未读更新`
  */
-export function formatPendingFeedBannerText(sort: string, count: number): string {
+export function formatPendingFeedBannerText(
+  sort: string,
+  count: number,
+  options?: { newTopicsOnly?: boolean }
+): string {
   const formatted = formatPendingNewCount(count);
   if (!formatted) return "";
   if (sort === "new") return `${formatted} 篇新帖`;
   if (sort === "unread") return `${formatted} 条未读更新`;
+  if (sort === "latest" && options?.newTopicsOnly) return `${formatted} 篇新主题`;
   return `${formatted} 条新动态`;
 }
 
@@ -104,7 +120,8 @@ function isTopicAheadOfCurrent<T extends PendingFeedTopicItem>(
  */
 export function countEffectivePendingTopics<T extends PendingFeedTopicItem>(
   snapshot: PendingFeedSnapshot<T>,
-  currentTopics: readonly T[]
+  currentTopics: readonly T[],
+  options?: { newTopicsOnly?: boolean; baselineMaxTopicId?: number }
 ): number {
   if (
     snapshot.freshPage0.length === 0 ||
@@ -116,8 +133,18 @@ export function countEffectivePendingTopics<T extends PendingFeedTopicItem>(
   for (const item of currentTopics) {
     currentById.set(item.id, item);
   }
+  const effectiveBaselineMaxId = options?.newTopicsOnly
+    ? Math.max(
+        options.baselineMaxTopicId ?? 0,
+        snapshot.baselineMaxTopicId ?? 0,
+        computeMaxTopicId(currentTopics)
+      )
+    : 0;
   let count = 0;
   for (const [id, watermark] of snapshot.seenChanges.entries()) {
+    if (options?.newTopicsOnly && id <= effectiveBaselineMaxId) {
+      continue;
+    }
     if (isWatermarkAheadOfTopic(watermark, currentById.get(id))) {
       count += 1;
     }
@@ -133,7 +160,11 @@ export function evaluatePendingFeedPoll<T extends PendingFeedTopicItem>(
   currentTopics: readonly T[],
   freshPage0: readonly T[],
   nowMs: number,
-  options?: { allowEmptyCurrent?: boolean }
+  options?: {
+    allowEmptyCurrent?: boolean;
+    newTopicsOnly?: boolean;
+    baselineMaxTopicId?: number;
+  }
 ): PendingFeedSnapshot<T> {
   if (freshPage0.length === 0 || (currentTopics.length === 0 && !options?.allowEmptyCurrent)) {
     return createEmptyPendingFeedSnapshot();
@@ -147,15 +178,46 @@ export function evaluatePendingFeedPoll<T extends PendingFeedTopicItem>(
     freshById.set(item.id, item);
   }
 
+  const effectiveBaselineMaxId = Math.max(
+    options?.baselineMaxTopicId ?? 0,
+    prev.baselineMaxTopicId ?? 0,
+    computeMaxTopicId(currentTopics)
+  );
+  const newTopicsOnly = Boolean(options?.newTopicsOnly);
+
   const changedInFresh = freshPage0.filter(
-    (item) => !item.pinned && isTopicAheadOfCurrent(item, currentById.get(item.id))
+    (item) =>
+      !item.pinned &&
+      (!newTopicsOnly || item.id > effectiveBaselineMaxId) &&
+      isTopicAheadOfCurrent(item, currentById.get(item.id))
   );
   if (changedInFresh.length === 0) {
+    if (newTopicsOnly && prev.seenChanges.size > 0) {
+      const retained = new Map<number, PendingTopicWatermark>();
+      for (const [id, prevWatermark] of prev.seenChanges.entries()) {
+        if (
+          id > effectiveBaselineMaxId &&
+          !freshById.has(id) &&
+          isWatermarkAheadOfTopic(prevWatermark, currentById.get(id))
+        ) {
+          retained.set(id, prevWatermark);
+        }
+      }
+      if (retained.size > 0) {
+        return {
+          freshPage0: [...freshPage0],
+          seenChanges: retained,
+          fetchedAtMs: nowMs,
+          baselineMaxTopicId: effectiveBaselineMaxId,
+        };
+      }
+    }
     return createEmptyPendingFeedSnapshot();
   }
 
   const nextSeen = new Map<number, PendingTopicWatermark>();
   for (const [id, prevWatermark] of prev.seenChanges.entries()) {
+    if (newTopicsOnly && id <= effectiveBaselineMaxId) continue;
     if (!freshById.has(id) && isWatermarkAheadOfTopic(prevWatermark, currentById.get(id))) {
       nextSeen.set(id, prevWatermark);
     }
@@ -177,6 +239,7 @@ export function evaluatePendingFeedPoll<T extends PendingFeedTopicItem>(
     freshPage0: [...freshPage0],
     seenChanges: nextSeen,
     fetchedAtMs: nowMs,
+    baselineMaxTopicId: effectiveBaselineMaxId,
   };
 }
 

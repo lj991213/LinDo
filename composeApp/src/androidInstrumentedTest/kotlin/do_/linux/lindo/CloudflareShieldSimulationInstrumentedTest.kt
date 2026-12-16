@@ -12,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -281,7 +282,83 @@ class CloudflareShieldSimulationInstrumentedTest {
         return resRef.get()
     }
 
-    // A non-interactive local layout, including a fixed, centered image grid.
+    // scripts/test-android-session-restart.sh launches separate processes without seeding a login.
+    @Test fun webLoginSurvivesProcessDeath() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("restartStep") ?: return org.junit.Assume.assumeTrue("Use restart test runner", false)
+        org.junit.Assume.assumeTrue("Isolated emulator package only", ctx.packageName.endsWith(".restartlab"))
+        val prefs = KeystorePreferences(ctx)
+        val logins = java.util.concurrent.atomic.AtomicInteger()
+        val identity = """{"id":81,"username":"window_user","name":"Fixture","trust_level":1}"""
+        val valid = """{"current_user":$identity}"""
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            when {
+                req.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    if (req.url.path == "/login") {
+                        logins.incrementAndGet()
+                        htmlResp(200, "OK", """<script>location.replace('/confirmed')</script>""")
+                    } else htmlResp(200, "OK", """<script>document.cookie="_t=fixture_login; Path=/; Secure"</script><script id="data-preloaded" type="application/json">{"currentUser":$identity}</script>""")
+                }
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                req.url.path == "/session/current.json" -> if (phase == "login") jsonResp(200, "OK", valid)
+                    else jsonResp(503, "Unavailable", "{}")
+                req.url.path == "/latest.json" -> jsonResp(200, "OK", """{"users":[],"topic_list":{"topics":[]}}""")
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        if (phase == "signedOut") {
+            launchAndWaitReady()
+            assertFalse(UserApiKeyAuthManager.isAuthorized())
+            assertNull(UserApiKeyAuthManager.currentUser)
+            assertNull(prefs.getString("username", null))
+            assertFalse(prefs.getString("raw_cookies", "").orEmpty().contains("_t=fixture_login"))
+            assertEquals(0, logins.get())
+            composeRule.onNodeWithText("使用 Linuxdo 登录").assertExists()
+            return
+        }
+        if (phase == "remembered") {
+            ctx.getSharedPreferences("lindo_startup", 0).edit().putString("guest_v1", "BROWSE").commit()
+        }
+        if (phase == "missing") {
+            // Simulate a previous version clearing the profile while the matching session survived.
+            prefs.edit().remove("username").commit()
+        }
+        if (phase == "legacy") {
+            // An incompatible non-account preference must never interrupt restoring a valid login.
+            prefs.edit().putString("ui_font_scale_v4", "0.95").commit()
+        }
+        if (phase == "login") {
+            assertTrue("Run in a fresh lab package", !prefs.contains("username"))
+        } else {
+            if (phase != "missing") assertEquals("Lost stored profile before Activity startup", "window_user", prefs.getString("username", null))
+            assertTrue("Missing saved login", prefs.getString("raw_cookies", "")!!.contains("_t=fixture_login"))
+        }
+        launchAndWaitReady()
+        if (phase == "login") {
+            composeRule.waitUntil(8_000L) { composeRule.onAllNodesWithText("使用 Linuxdo 登录").fetchSemanticsNodes().isNotEmpty() }
+            composeRule.onNodeWithText("使用 Linuxdo 登录").performClick()
+            composeRule.waitUntil(15_000L) { UserApiKeyAuthManager.currentUser?.username == "window_user" }
+            assertEquals(1, logins.get())
+        } else {
+            assertEquals("Did not restore active session from disk", "window_user", UserApiKeyAuthManager.currentUser?.username)
+            assertEquals(0, logins.get())
+        }
+        composeRule.waitUntil(12_000L) { composeRule.onAllNodesWithTag("home_top_glass_bar").fetchSemanticsNodes().isNotEmpty() }
+        if (phase != "missing") assertEquals("window_user", prefs.getString("username", null))
+        assertTrue("Active token must survive restart", UserApiKeyAuthManager.hasValidWebSessionCookie())
+        assertTrue("Expected encrypted session to persist", prefs.getString("raw_cookies", "")!!.contains("_t=fixture_login"))
+        assertTrue(composeRule.onAllNodesWithText("使用 Linuxdo 登录").fetchSemanticsNodes().isEmpty())
+        if (phase == "logout") {
+            scenario!!.onActivity { UserApiKeyAuthManager.logout() }
+            composeRule.waitUntil(5_000L) {
+                !UserApiKeyAuthManager.isAuthorized() && !prefs.contains("username") &&
+                    !prefs.getString("raw_cookies", "").orEmpty().contains("_t=fixture_login")
+            }
+        }
+    }
+
     // No third-party challenge or live login is requested by these tests.
     private fun loginPageFixture(delayMs: Long = 0, release: CountDownLatch? = null): java.util.concurrent.atomic.AtomicInteger {
         val loads = java.util.concurrent.atomic.AtomicInteger()
@@ -613,7 +690,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertEquals("站点安全检查返回 HTTP 429，请稍后再试", error.message)
         assertEquals(3, posts.get())
         assertTrue(LinDoDiagnosticLogger.snapshotEntries().any { it.tag == "PostSubmit" &&
-            "targetDispatched=true, source=target, status=429, retryAfter=60" in it.summary })
+            "targetDispatched=true, source=target, status=429, effectiveRetryAfter=60" in it.summary })
         assertTrue(LinuxDoRepository.serverRateLimitUntilMs.value - System.currentTimeMillis() in 55_000L..60_000L)
     }
 
@@ -1078,6 +1155,98 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     @Test
+    fun manualReloadRetainsChallengeUntilFreshClearanceSettles() {
+        seedLoggedInPrefsAndCookies(initialCf = "fixture_old")
+        val result = AtomicReference<VerificationDialogResult?>()
+        val loads = java.util.concurrent.atomic.AtomicInteger()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, request ->
+            when {
+                request.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && request.isForMainFrame -> {
+                    if (loads.incrementAndGet() == 1) challengeResp(429)
+                    else htmlResp(200, "OK",
+                        "<html><body data-discourse-setup><div id='main-outlet'>Forum</div></body></html>")
+                }
+                request.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { PlatformSessionRecovery.openEmbeddedVerifyModal!!.invoke(result::set) }
+        composeRule.waitUntil(12_000) {
+            LinDoDiagnosticLogger.snapshotEntries().any {
+                it.tag == "SiteVerify" && it.summary.contains("status=429, challenge=true")
+            }
+        }
+        // The pending card hides its children until it expands. Wait for the
+        // visible control so a tap cannot accidentally just expand the card.
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithTag(VerificationModalTestTags.REFRESH_BUTTON).fetchSemanticsNodes().size == 1
+        }
+        composeRule.onNodeWithTag(VerificationModalTestTags.REFRESH_BUTTON).performClick()
+        composeRule.waitUntil(10_000) { loads.get() == 2 }
+        assertEquals(null, result.get())
+        mainHandler.post {
+            MainActivity.currentWebViewCookieManager().setCookie(
+                "https://linux.do", "cf_clearance=fixture_after_reload; Path=/; Secure")
+        }
+        composeRule.waitUntil(16_000) { result.get() != null }
+        assertEquals(VerificationDialogResult.Passed, result.get())
+        assertEquals(2, loads.get())
+        composeRule.onNodeWithText("返回原页面").assertDoesNotExist()
+    }
+
+    @Test
+    fun postChallenge404WaitsForFreshCookieWithoutManualReload() =
+        verifyChallengeRedirect(delayedCookie = true)
+
+    @Test
+    fun forumThenChallengeThen404WithRotatedCookieFinishesWithoutRefresh() =
+        verifyChallengeRedirect(delayedCookie = false)
+
+    private fun verifyChallengeRedirect(delayedCookie: Boolean) {
+        seedLoggedInPrefsAndCookies()
+        val result = AtomicReference<VerificationDialogResult?>()
+        val loads = CopyOnWriteArrayList<String>()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, request ->
+            when {
+                request.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && request.isForMainFrame -> {
+                    val path = request.url.path.orEmpty()
+                    loads.add(path)
+                    val cookie = "cf_clearance=fixture_rotated; Path=/; Secure"
+                    when {
+                        path == "/" && !delayedCookie ->
+                            htmlResp(200, "OK", "<html><body data-discourse-setup><div id='main-outlet'>Forum</div></body></html>")
+                        path == "/" || (!delayedCookie && loads.count { it == "/challenge" } == 1) ->
+                            challengeResp(403, interactive = false, autoSubmitAfterMs = 180L)
+                        path == "/challenge" -> {
+                            if (delayedCookie) {
+                                mainHandler.postDelayed({
+                                    CookieManager.getInstance().setCookie("https://linux.do", cookie)
+                                }, 450L)
+                            } else {
+                                CookieManager.getInstance().setCookie("https://linux.do", cookie)
+                            }
+                            origin404Resp()
+                        }
+                        else -> empty204()
+                    }
+                }
+                request.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { PlatformSessionRecovery.openEmbeddedVerifyModal!!.invoke(result::set) }
+        composeRule.waitUntil(15_000) { result.get() != null }
+        assertEquals(VerificationDialogResult.Passed, result.get())
+        val expected = if (delayedCookie) listOf("/", "/challenge") else listOf("/", "/challenge", "/challenge")
+        assertEquals(expected, loads.toList())
+        composeRule.onNodeWithText("返回原页面").assertDoesNotExist()
+    }
+
+    @Test
     fun explicitVerificationReturnsToReaderAfterUnchallengedFallback404() {
         seedLoggedInPrefsAndCookies()
         val fallbackLoads = java.util.concurrent.atomic.AtomicInteger()
@@ -1105,6 +1274,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         composeRule.waitUntil(15_000) {
             composeRule.onAllNodesWithText("返回原页面").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithTag(VerificationModalTestTags.REFRESH_BUTTON).assertIsNotEnabled()
         repeat(3) {
             composeRule.onNodeWithTag(VerificationModalTestTags.REFRESH_BUTTON).performTouchInput { click() }
         }
@@ -1114,6 +1284,8 @@ class CloudflareShieldSimulationInstrumentedTest {
         composeRule.onNodeWithText("安全验证已刷新").assertDoesNotExist()
         assertEquals(1, fallbackLoads.get())
         assertFalse(PlatformSessionRecovery.verifyPillVisible)
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+        composeRule.onNodeWithTag("verify_attention").assertDoesNotExist()
     }
 
     @Test

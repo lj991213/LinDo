@@ -158,7 +158,7 @@ class LightweightThemeAndMascotUiTest {
                 }
             }
             onNodeWithText("轻量主题已自动关闭").assertIsDisplayed()
-            onNodeWithText("中性墨色（轻量）").assertIsDisplayed()
+            onNodeWithText(BrandThemeOption.WARM_ORANGE.label).assertIsDisplayed()
         }
 
     @Test

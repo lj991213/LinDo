@@ -20,16 +20,20 @@ import { AppErrorBoundary } from "../components/AppErrorBoundary";
 import {
   buildDiagReport,
   clearDiagEntries,
+  collectClientMemorySummary,
   DESKTOP_APP_VERSION,
   diagLog,
+  exportDiagLogToFile,
   flushDiagPersistenceNow,
   getDiagBreadcrumbs,
   getDiagEntries,
   getEffectiveDesktopAppVersion,
+  observeRuntimePerf,
   recordBreadcrumb,
   redactDiagText,
   resetBreadcrumbsCacheForTest,
   resetRuntimeAppVersionForTest,
+  resetRuntimePerfStatsForTest,
   resolveRuntimeAppVersion,
   sanitizeDiagText,
   setUiSettingsCollector,
@@ -135,10 +139,40 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
         .click();
       await Promise.resolve();
     });
+    expect(onExportDiag).not.toHaveBeenCalled();
+    await act(async () => {
+      activeContainer!.querySelector<HTMLButtonElement>('[data-testid="crash-export-confirm"]')!.click();
+    });
     expect(onExportDiag).toHaveBeenCalledTimes(1);
     expect(
       activeContainer.querySelector('[data-testid="app-error-boundary-status"]')?.textContent
     ).toContain("/Downloads/lindo-diag.log");
+
+    // A failed file save must not write potentially large reports to the system clipboard.
+    const writeText = vi.fn(async () => {});
+    Object.assign(navigator, { clipboard: { writeText } });
+    onExportDiag.mockRejectedValueOnce(new Error("fs error"));
+    await act(async () => {
+      activeContainer!
+        .querySelector<HTMLButtonElement>('[data-testid="app-error-boundary-export"]')!
+        .click();
+      await Promise.resolve();
+    });
+    const rangeGroup = activeContainer!.querySelector('[role="radiogroup"][aria-label="时间范围"]')!;
+    const oneHourBtn = [...rangeGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (btn) => btn.textContent === "近 1 小时"
+    )!;
+    act(() => {
+      oneHourBtn.click();
+    });
+    await act(async () => {
+      activeContainer!.querySelector<HTMLButtonElement>('[data-testid="crash-export-confirm"]')!.click();
+    });
+    expect(onExportDiag).toHaveBeenLastCalledWith(1);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(
+      activeContainer.querySelector('[data-testid="app-error-boundary-status"]')?.textContent
+    ).toContain("导出失败");
 
     consoleErrSpy.mockRestore();
   });
@@ -192,6 +226,33 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
     getVersionMock.mockResolvedValueOnce("2.0.0-beta.3");
     expect(await resolveRuntimeAppVersion()).toBe("2.0.0-beta.3");
     expect(getEffectiveDesktopAppVersion(DESKTOP_APP_VERSION)).toBe("2.0.0-beta.3");
+  });
+
+  it("always exports the complete redacted timeline even if a caller passes an old AUTH filter", async () => {
+    diagLog("INFO", "AUTH", "Browser", "login completed");
+    diagLog("WARN", "NETWORK", "Bridge", "HTTP 429 cfMitigated=challenge cf_clearance=secret-test");
+    recordBreadcrumb("Nav", "openTopic");
+    invokeMock.mockResolvedValueOnce({ nativeDiagRing: ["[INFO] [NETWORK/SiteVerify] native verification"] });
+    await exportDiagLogToFile(DESKTOP_APP_VERSION, true, "AUTH");
+    const report = invokeMock.mock.calls.find(([cmd]) => cmd === "export_diagnostic_log")?.[1].content;
+    expect(report).toContain("login completed");
+    expect(report).toContain("HTTP 429 cfMitigated=challenge");
+    expect(report).toContain("openTopic");
+    expect(report).toContain("native verification");
+    expect(report).not.toContain("secret-test");
+  });
+
+  it("keeps the first and last records of a report over 1 MiB at the Tauri file export boundary", async () => {
+    const detail = "a ".repeat(950);
+    for (let i = 0; i < 601; i++) {
+      diagLog("INFO", "SYSTEM", "Event" + i, "sample-" + i, detail);
+    }
+    await exportDiagLogToFile(DESKTOP_APP_VERSION, true);
+    const report = invokeMock.mock.calls.find(([cmd]) => cmd === "export_diagnostic_log")?.[1].content;
+    expect(report.length).toBeGreaterThan(1024 * 1024);
+    expect(report).toContain("[SYSTEM/Event0] sample-0");
+    expect(report).toContain("[SYSTEM/Event600] sample-600");
+    expect(report.match(/\[SYSTEM\/Event\d+\]/g)).toHaveLength(601);
   });
 
   it("deduplicates mirrored native ring entries in buildDiagReport while keeping native-only ring lines and UiSettings/runtime version", async () => {
@@ -325,5 +386,40 @@ describe("Desktop diagnostics & pre-release polish (#140)", () => {
 
     const diagSrc = fs.readFileSync(path.resolve(__dirname, "../lib/diagnostics.ts"), "utf8");
     expect(diagSrc).toContain(`export const DESKTOP_APP_VERSION = "${DESKTOP_APP_VERSION}";`);
+  });
+
+  it("reports active animAvatars/halos DOM counts and longtask jank counters in client telemetry", () => {
+    resetRuntimePerfStatsForTest();
+    const origPO = (globalThis as any).PerformanceObserver;
+    const capturedCbs: Array<(list: { getEntries: () => Array<{ duration: number }> }) => void> = [];
+    class StubPerformanceObserver {
+      static supportedEntryTypes = ["longtask"];
+      constructor(cb: any) {
+        capturedCbs.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    }
+    (globalThis as any).PerformanceObserver = StubPerformanceObserver;
+    const animImg = document.createElement("img");
+    animImg.className = "lindo-avatar-anim";
+    const haloSpan = document.createElement("span");
+    haloSpan.className = "lindo-avatar-halo";
+    document.body.appendChild(animImg);
+    document.body.appendChild(haloSpan);
+    try {
+      const stop = observeRuntimePerf();
+      expect(capturedCbs).toHaveLength(1);
+      capturedCbs[0]({ getEntries: () => [{ duration: 75 }, { duration: 140 }, { duration: 12 }] });
+      const summary = collectClientMemorySummary();
+      expect(summary).toContain("animAvatars=1,halos=1");
+      expect(summary).toContain("longTasks=2(max=140ms,total=215ms)");
+      stop();
+    } finally {
+      animImg.remove();
+      haloSpan.remove();
+      resetRuntimePerfStatsForTest();
+      (globalThis as any).PerformanceObserver = origPO;
+    }
   });
 });

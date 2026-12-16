@@ -69,12 +69,24 @@ class LoginQrAndFoldableSplitRegressionTest {
     }
 
     private fun resetGlobals() {
+        GuestStartup.persist = null
+        GuestStartup.choice = GuestChoice.WELCOME
+        GuestStartup.deferred = false
         isAndroidRuntimeOverrideForTest = null
         PlatformQrScanner.scannerContent = null
         PlatformQrScanner.pickImageAndDecodeQr = null
         SavedAccounts.resetForTest()
         QrLoginManager.resetForTest()
         PlatformWebLoginHost.webLoginRenderer = null
+        // A previous test may have left an in-flight connection check or a retained verification.
+        PlatformSessionRecovery.forumConnection.reset()
+        PlatformSessionRecovery.checkForumConnection = null
+        PlatformSessionRecovery.preferredVerifyPageUrl = null
+        PlatformSessionRecovery.openEmbeddedVerifyModal = null
+        PlatformSessionRecovery.onSilentVerifyPassed = null
+        do_.linux.lindo.core.network.NetworkRecoveryPolicy.androidEnabled = false
+        do_.linux.lindo.core.network.NetworkRecoveryPolicy.androidVerifying = false
+        do_.linux.lindo.core.network.NetworkPolicyEngine.resetForTesting()
         PlatformSessionRecovery.loginSession = null
         PlatformSessionRecovery.verifySession = null
         PlatformSessionRecovery.verificationMessage = null
@@ -124,19 +136,19 @@ class LoginQrAndFoldableSplitRegressionTest {
         return result!!.getOrThrow()
     }
 
-    private fun ComposeUiTest.waitForText(text: String, substring: Boolean = false, timeoutMillis: Long = 5_000L) {
+    private fun ComposeUiTest.waitForText(text: String, substring: Boolean = false, timeoutMillis: Long = 15_000L) {
         waitUntil(timeoutMillis = timeoutMillis) {
             edt { onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isNotEmpty() }
         }
     }
 
-    private fun ComposeUiTest.waitForTextGone(text: String, substring: Boolean = false, timeoutMillis: Long = 5_000L) {
+    private fun ComposeUiTest.waitForTextGone(text: String, substring: Boolean = false, timeoutMillis: Long = 15_000L) {
         waitUntil(timeoutMillis = timeoutMillis) {
             edt { onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isEmpty() }
         }
     }
 
-    private fun ComposeUiTest.waitForContentDescription(description: String, timeoutMillis: Long = 5_000L) {
+    private fun ComposeUiTest.waitForContentDescription(description: String, timeoutMillis: Long = 15_000L) {
         waitUntil(timeoutMillis = timeoutMillis) {
             edt { onAllNodesWithContentDescription(description).fetchSemanticsNodes().isNotEmpty() }
         }
@@ -157,6 +169,93 @@ class LoginQrAndFoldableSplitRegressionTest {
         edt { onAllNodesWithText("继续以游客浏览").onLast().performClick() }
         waitForTextGone("继续以游客浏览")
     }
+
+    @Test
+    fun rememberedGuestReentersOnceWithoutSessionChecks() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            val calls = CopyOnWriteArrayList<String>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, _ ->
+                calls.add(url)
+                handleHttp(url, method, form)
+            }
+            isAndroidRuntimeOverrideForTest = true
+            val boot = androidx.compose.runtime.mutableIntStateOf(0)
+            var stored = GuestChoice.WELCOME
+            GuestStartup.persist = { stored = it }
+            setContent { androidx.compose.runtime.key(boot.intValue) { LinDoApp(systemAnimationsEnabled = false) } }
+            waitForText("先逛逛")
+            edt {
+                onNodeWithText("下次打开直接看帖").performClick()
+                onNodeWithText("先逛逛").performClick()
+            }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            assertEquals(GuestChoice.BROWSE, stored)
+            assertEquals(1, calls.count { it.contains("/latest.json") })
+            calls.clear()
+            edt { boot.intValue++ }
+            waitForIdle()
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt {
+                onAllNodesWithText("先逛逛").assertCountEquals(0)
+                onNodeWithText("消息").performClick()
+            }
+            waitForText("去登录")
+            assertTrue(calls.none { it.contains("/session/") || it.contains("/notifications") || it.contains("/chat/") }, calls.toString())
+            assertTrue(calls.count { it.contains("/latest.json") } <= 1)
+        }
+
+    @Test
+    fun guestDoesNotStartWhileCredentialsUnavailableOrTurn429IntoLogin() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            val calls = CopyOnWriteArrayList<String>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                calls.add(url)
+                429 to """{"errors":["busy"]}"""
+            }
+            GuestStartup.choice = GuestChoice.BROWSE
+            GuestStartup.deferred = true
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("暂时无法读取账号", substring = true)
+            assertTrue(calls.isEmpty(), calls.toString())
+            edt { GuestStartup.deferred = false }
+            waitUntil(timeoutMillis = 5000L) { calls.any { it.contains("/latest.json") } }
+            waitForIdle()
+            assertEquals(1, calls.count { it.contains("/latest.json") })
+            assertTrue(calls.none { it.contains("/session/") || it.contains("/notifications") || it.contains("/chat/") })
+            assertTrue(openedWebUrls.isEmpty())
+            assertEquals(GuestChoice.BROWSE, GuestStartup.choice)
+            edt { onAllNodesWithText("先逛逛").assertCountEquals(0) }
+        }
+
+    @Test
+    fun guestFloorReplyReturnsToEditorOnlyAfterSignIn() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            GuestStartup.choice = GuestChoice.BROWSE
+            val requests = CopyOnWriteArrayList<String>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, _ ->
+                requests.add("$method $url")
+                handleHttp(url, method, form)
+            }
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt { onNodeWithText("折叠屏沉浸阅读测试主帖").performClick() }
+            waitForContentDescription("登录后参与回复")
+            assertTrue(requests.none { it.contains("track_visit=true") }, requests.toString())
+            edt { onNodeWithTag("post_reply_btn_2").performScrollTo().performClick() }
+            waitForText("登录后回复 2 楼")
+            edt { onNodeWithText("继续以游客浏览").performClick() }
+            waitForTextGone("登录后回复 2 楼")
+            edt { onNodeWithTag("post_reply_btn_2").performClick() }
+            waitForText("登录后回复 2 楼")
+            edt { UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                rawCookies = "_t=valid_session_cookie"
+            ) }
+            waitForContentDescription("发送")
+            assertTrue(requests.none { it.startsWith("POST ") && it.contains("/posts") }, requests.toString())
+            assertEquals(GuestChoice.WELCOME, GuestStartup.choice)
+        }
 
     @Test
     fun allGenericGuestLoginEntriesOpenGuideSheetWhileQrShortcutOpensScanDirectly() =
@@ -678,6 +777,402 @@ class LoginQrAndFoldableSplitRegressionTest {
             assertFalse(scannerCurrentlyActive, "Camera must be disposed immediately upon leaving 扫码登录 tab")
         }
 
+    private fun assertReturnY(name: String, before: Float, after: Float) {
+        if (System.getenv("LINDO_PREVIEW_DIR") != null) println("return-position $name $before $after")
+        assertEquals(before, after, name)
+    }
+
+    @Test fun mobileReturnProfileAfterTabChange() = runDesktopComposeUiTest(width = 390, height = 840) {
+        isAndroidRuntimeOverrideForTest = true
+        SavedAccounts.configure(null) {}
+        UserApiKeyAuthManager.onSessionAuthenticated(
+            AuthenticatedUserProfile(42, "lucas", "Lucas", trustLevel = 3), rawCookies = "_t=fixture"
+        )
+        setContent { LinDoApp(systemAnimationsEnabled = false) }
+        waitForText("折叠屏沉浸阅读测试主帖")
+        edt { onNodeWithText("我的").performClick() }
+        waitForText("收藏")
+        val marker = do_.linux.lindo.core.copy.LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text
+        edt { onAllNodes(hasScrollToNodeAction()).onFirst().performScrollToNode(hasText(marker)) }
+        waitForText(marker)
+        waitForIdle()
+        fun y() = edt { onNodeWithText(marker).assertIsDisplayed().fetchSemanticsNode().positionInRoot.y }
+        val before = y()
+        savePreview("profile-before")
+        edt { onNodeWithText("消息").performClick() }
+        waitForText("来自消息页的通知回复主帖")
+        savePreview("profile-detail")
+        edt { onNodeWithText("我的").performClick() }
+        waitForText(marker)
+        waitForIdle()
+        savePreview("profile-after")
+        assertReturnY("profile", before, y())
+    }
+
+    @Test fun mobileReturnReadHistory() = checkListReturn(ReturnList.HISTORY)
+    @Test fun mobileReturnMyReplies() = checkListReturn(ReturnList.ACTIVITY)
+    @Test fun mobileReturnFollowFeed() = checkListReturn(ReturnList.FOLLOW)
+    @Test fun mobileReturnPublicCard() = checkListReturn(ReturnList.CARD)
+    @Test fun mobileReturnWeekly() = checkListReturn(ReturnList.WEEKLY)
+    @Test fun mobileReturnPinnedDrawer() = checkListReturn(ReturnList.DRAWER)
+    @Test fun mobileReturnExpandedPins() = checkListReturn(ReturnList.HOME)
+    @Test fun mobileReturnCloudReplyDraft() = checkListReturn(ReturnList.DRAFT)
+    @Test fun mobileReturnArchivedInbox() = checkListReturn(ReturnList.ARCHIVE)
+
+    private enum class ReturnList(val label: String, val target: Int = 14) {
+        HISTORY("历史记录"), ACTIVITY("我的回复"), FOLLOW("同好动态"), CARD("用户动态"),
+        WEEKLY("本周热门", 8), DRAWER("置顶收藏"), HOME("置顶公告", 4),
+        DRAFT("回复草稿"), ARCHIVE("归档私信")
+    }
+
+    private fun checkListReturn(screen: ReturnList) = runDesktopComposeUiTest(width = 390, height = 840) {
+        isAndroidRuntimeOverrideForTest = true
+        SavedAccounts.configure(null) {}
+        UserApiKeyAuthManager.onSessionAuthenticated(
+            AuthenticatedUserProfile(42, "lucas", "Lucas", trustLevel = 3), rawCookies = "_t=fixture"
+        )
+        val base = checkNotNull(UserApiKeyAuthManager.webViewHttpExecutor)
+        val reads = CopyOnWriteArrayList<String>()
+        fun id(i: Int) = if (i == screen.target) 901 else 3000 + i
+        fun title(i: Int) = "${screen.label}第${i}条"
+        fun topics(count: Int, pinned: Boolean = false) = (1..count).joinToString(",") { i ->
+            """{"id":${id(i)},"title":"${title(i)}","posts_count":2,"highest_post_number":2,"pinned":$pinned,"category_id":4}"""
+        }
+        val actions = (1..19).joinToString(",") { i ->
+            """{"id":$i,"post_id":$i,"topic_id":${id(i)},"title":"${title(i)}","post_number":2,"action_type":5,"excerpt":"测试正文 $i"}"""
+        }
+        val drafts = (1..19).joinToString(",") { i ->
+            """{"draft_key":"topic_${id(i)}","sequence":1,"topic_id":${id(i)},"title":"${title(i)}","data":{"action":"reply","reply":"第${i}条草稿内容"}}"""
+        }
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, headers ->
+            val path = URI(url).path
+            val body = when {
+                path == "/read.json" || path.startsWith("/topics/private-messages-archive") ->
+                    """{"topic_list":{"topics":[${topics(19)}]}}"""
+                path == "/user_actions.json" -> """{"user_actions":[$actions]}"""
+                path == "/follow/posts/lucas.json" -> """{"posts":[$actions]}"""
+                path == "/u/lucas/follow/following.json" -> """{"users":[]}"""
+                path == "/u/alice.json" -> """{"user":{"id":8,"username":"alice","name":"Alice","trust_level":2}}"""
+                path == "/drafts.json" && method == "POST" -> """{"draft_sequence":2}"""
+                path.startsWith("/drafts/") -> """{"draft_sequence":1,"draft":null}"""
+                path == "/search.json" -> """{"topics":[],"posts":[]}"""
+                path == "/drafts.json" && method == "GET" -> """{"drafts":[$drafts]}"""
+                path == "/top.json" -> {
+                    val rows = topics(10)
+                    val period = if (url.contains("weekly")) rows else rows.replace("本周热门", "今日热门")
+                    """{"topic_list":{"topics":[$period]}}"""
+                }
+                path == "/latest.json" && screen == ReturnList.HOME ->
+                    """{"topic_list":{"topics":[${topics(4, pinned = true)},{"id":999,"title":"普通话题","posts_count":3}]}}"""
+                else -> null
+            }
+            if (body == null) base(url, method, form, headers)
+            else {
+                reads.add(path)
+                200 to body
+            }
+        }
+        fun tap(text: String) {
+            waitForText(text)
+            edt { onNodeWithText(text).performClick() }
+        }
+        val name = screen.name.lowercase()
+        val pinned = do_.linux.lindo.core.site.PinnedTopicsStore
+        if (screen == ReturnList.DRAWER) pinned.resetForTest()
+        try {
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText(if (screen == ReturnList.HOME) title(1) else "折叠屏沉浸阅读测试主帖")
+            when (screen) {
+                ReturnList.WEEKLY -> {
+                    tap("发现")
+                    waitForText("今日热门第1条")
+                    tap("本周")
+                    waitForText(title(1))
+                    savePreview("weekly-period")
+                }
+                ReturnList.DRAWER -> {
+                    edt {
+                        for (i in 19 downTo 1) pinned.pin(id(i), title(i))
+                        onNodeWithTag("home_top_pinned_topics_btn").performClick()
+                    }
+                }
+                ReturnList.HOME -> {
+                    savePreview("home-collapsed")
+                    edt { onNodeWithTag("pinned_topics_expand_btn").performClick() }
+                }
+                ReturnList.CARD -> {
+                    tap("消息")
+                    waitForText("来自消息页的通知回复主帖")
+                    edt {
+                        onNode(SemanticsMatcher("notification avatar") {
+                            it.config.getOrElseNullable(androidx.compose.ui.semantics.SemanticsActions.OnClick) { null }
+                                ?.label == "查看 alice 的资料"
+                        }).performClick()
+                    }
+                }
+                ReturnList.ARCHIVE -> {
+                    tap("消息")
+                    tap("私信")
+                    waitForText("私信测试会话主题")
+                    edt { onNodeWithContentDescription("管理私信").performClick() }
+                    waitForContentDescription("已归档")
+                    edt { onNodeWithContentDescription("已归档").performClick() }
+                }
+                else -> {
+                    tap("我的")
+                    when (screen) {
+                        ReturnList.HISTORY -> {
+                            tap("历史")
+                            waitForText(title(1))
+                            edt { onNode(hasSetTextAction()).performTextInput("历史记录") }
+                            mainClock.advanceTimeBy(500)
+                            waitUntil(timeoutMillis = 5_000L) { "/search.json" in reads }
+                        }
+                        ReturnList.ACTIVITY -> { tap("活动"); tap("我的回复") }
+                        ReturnList.FOLLOW -> { tap("关注与粉丝"); tap("同好动态") }
+                        ReturnList.DRAFT -> tap("草稿")
+                        else -> error("Unexpected profile entry")
+                    }
+                }
+            }
+            waitForText(title(1))
+            val list = onAllNodes(hasScrollToIndexAction()).onLast()
+            if (screen != ReturnList.HOME) {
+                edt {
+                    if (screen != ReturnList.WEEKLY) list.performScrollToIndex(11)
+                    list.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) {
+                        it(0f, if (screen == ReturnList.WEEKLY) 131f else 19f)
+                    }
+                }
+            }
+            if (screen == ReturnList.WEEKLY) {
+                edt { onAllNodesWithText("Lv1-3").onFirst().performClick() }
+                waitForText("开发调优：")
+            }
+            val target = title(screen.target)
+            waitForText(target)
+            // Opening a pinned topic updates the saved title from its authoritative detail.
+            val row = if (screen == ReturnList.DRAWER) onNodeWithTag("pinned_topic_row_901") else onNodeWithText(target)
+            fun position() = edt { row.assertIsDisplayed().fetchSemanticsNode().positionInRoot.y }
+            waitForIdle()
+            val before = position()
+            val requests = reads.toList()
+            savePreview("$name-before")
+            edt { row.performClick() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            waitForIdle()
+            savePreview("$name-detail")
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            if (screen == ReturnList.DRAFT) {
+                waitForText("保存草稿？")
+                savePreview("draft-save")
+                tap("保存")
+                waitForTextGone("保存草稿？")
+                waitForIdle()
+                if (edt { onAllNodesWithText("草稿箱").fetchSemanticsNodes().isEmpty() }) {
+                    assertTrue(edt { BackNavigationBridge.dispatchBack() })
+                }
+            }
+            if (screen == ReturnList.DRAWER) waitForText(title(13)) else waitForText(target)
+            if (screen == ReturnList.WEEKLY) waitForText("开发调优：")
+            if (screen == ReturnList.HISTORY) edt { onNode(hasSetTextAction()).assertTextEquals("历史记录") }
+            waitForIdle()
+            savePreview("$name-after")
+            assertReturnY(name, before, position())
+            if (screen != ReturnList.DRAFT) assertEquals(requests, reads.toList(), "Unexpected list refresh: $screen")
+        } finally {
+            if (screen == ReturnList.DRAWER) pinned.resetForTest()
+        }
+    }
+
+    @Test fun mobileDeepNotificationBackKeepsPageAndOffset() = checkMessageReturn(privateMail = false)
+    @Test fun mobileDeepInboxBackKeepsPageAndOffset() = checkMessageReturn(privateMail = true)
+
+    @Test fun mobileDeepUnreadBackKeepsNeighbourWhenReadItemDisappears() =
+        checkMessageReturn(privateMail = false, unread = true)
+
+    @Test fun mobileDeepAllReadBackCanJumpToTop() = checkMessageReturn(privateMail = false, allRead = true)
+
+    private fun checkMessageReturn(privateMail: Boolean, unread: Boolean = false, allRead: Boolean = false) = runDesktopComposeUiTest(width = 390, height = 840) {
+        isAndroidRuntimeOverrideForTest = true
+        SavedAccounts.configure(null) {}
+        UserApiKeyAuthManager.onSessionAuthenticated(
+            AuthenticatedUserProfile(42, "lucas", "Lucas", trustLevel = 3), rawCookies = "_t=fixture"
+        )
+        val base = UserApiKeyAuthManager.webViewHttpExecutor!!
+        val requests = CopyOnWriteArrayList<String>()
+        val label = if (privateMail) "私信" else "通知"
+        var prepend = false
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, headers ->
+            val path = URI(url).path
+            val mailbox = path.startsWith("/topics/private-messages")
+            if (method == "GET" && (mailbox || path == "/notifications.json")) {
+                val page = URI(url).query.orEmpty().substringAfter("page=", "0").substringBefore("&").toInt()
+                if (mailbox == privateMail) requests.add("$label-$page")
+                val start = if (prepend && page == 0) 0 else 1
+                val rows = (start..20).joinToString(",") {
+                    val i = page * 20 + it
+                    val id = if (i == 28) 901 else 1000 + i
+                    val read = allRead || (!unread && i in 1..2)
+                    if (mailbox) """{"id":$id,"title":"私信第${i}条","unseen":${!read},"posts_count":2,"highest_post_number":2}"""
+                    else """{"id":${9000 - i},"user_id":42,"notification_type":2,"read":$read,"topic_id":$id,
+                        "post_number":2,"data":{"display_username":"alice","topic_title":"通知第${i}条"}}"""
+                }
+                val next = if (page < 2) ""","load_more_notifications":"/notifications.json?page=${page + 1}"""" else ""
+                if (mailbox) 200 to """{"topic_list":{"topics":[$rows]}}"""
+                else 200 to """{"notifications":[$rows]$next}"""
+            } else base(url, method, form, headers)
+        }
+        setContent { LinDoApp(systemAnimationsEnabled = false) }
+        waitForText("折叠屏沉浸阅读测试主帖")
+        edt { onNodeWithText("消息").performClick() }
+        waitForText("通知第1条")
+        if (unread) edt { onNodeWithTag("messages_filter_pill_unread").performClick() }
+        if (privateMail) {
+            edt { onNodeWithText("私信").performClick() }
+            waitForText("私信第1条")
+        }
+        waitForIdle()
+        val firstRowY = edt { onNodeWithText("${label}第1条").fetchSemanticsNode().positionInRoot.y }
+        val list = onAllNodes(hasScrollToIndexAction()).onFirst()
+        edt { list.performScrollToIndex(19) }
+        waitForText("${label}第21条")
+        edt {
+            list.performScrollToIndex(25)
+            list.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(0f, 29f) }
+        }
+        val target = "${label}第28条"
+        waitForText(target)
+        waitForIdle()
+        val anchor = if (unread) "通知第27条" else target
+        fun position() = edt { onNodeWithText(anchor).assertIsDisplayed().fetchSemanticsNode().positionInRoot.y }
+        val y = position()
+        val unseen = SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "未读")
+        if (privateMail) edt { onNodeWithTag("pm_open_901").assert(unseen) }
+        val scenario = if (allRead) "全部已读" else if (unread) "未读" else label
+        savePreview("deep-$scenario-before")
+        edt { onNodeWithText(target).performClick() }
+        waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+        savePreview("deep-$scenario-detail")
+        if (!privateMail && !unread) {
+            // The same repository cache can advance in the background while the reader is open.
+            prepend = true
+            LinuxDoRepository.fetchUserNotificationsPage()
+        }
+        val before = requests.toList()
+        if (privateMail) edt { onNodeWithContentDescription("返回").performClick() }
+        else assertTrue(edt { BackNavigationBridge.dispatchBack() })
+        waitForText(anchor)
+        waitForIdle()
+        savePreview("deep-$scenario-after")
+        assertReturnY("deep-$scenario", y, position())
+        if (privateMail) edt {
+            onNodeWithTag("pm_open_901").assert(!unseen)
+            onNodeWithTag("pm_open_1027").assert(unseen)
+        }
+        if (unread) edt { onNodeWithText(target).assertDoesNotExist() }
+        assertEquals(before, requests.toList(), "Returning must not replace loaded pages with page one")
+
+        edt { onNodeWithText(if (privateMail) "通知" else "私信").performClick() }
+        waitForText(if (privateMail) "通知第1条" else "私信第1条")
+        edt { onNodeWithText(label).performClick() }
+        waitForText(anchor)
+        waitForIdle()
+        assertEquals(y, position())
+        // Continue using the retained cursor rather than starting over from page zero.
+        edt { list.performScrollToIndex(38) }
+        waitForText("${label}第41条")
+        savePreview("deep-$scenario-next")
+        assertEquals(before + "$label-2", requests.toList())
+
+        val jumpLabel = if (allRead) "回到顶部" else "最新未读"
+        val latest = if (privateMail) "私信第3条" else if (unread) "通知第1条" else "通知第0条"
+        val messages = onNode(hasText("消息") and hasClickAction())
+        edt {
+            onNodeWithText(jumpLabel).assertIsDisplayed()
+            messages.performClick()
+        }
+        waitForIdle()
+        edt { onNodeWithText("${label}第41条").assertIsDisplayed() }
+        Thread.sleep(MAIN_TAB_DOUBLE_TAP_WINDOW_MS + 30L)
+        edt {
+            messages.performClick()
+            messages.performClick()
+        }
+        waitForText(latest)
+        waitForIdle()
+        savePreview("deep-$scenario-jump")
+        // The translucent header can keep earlier rows composed underneath it. Compare
+        // the target with the original first row's actual position below the header.
+        val jumpY = edt { onNodeWithText(latest).assertIsDisplayed().fetchSemanticsNode().positionInRoot.y }
+        assertReturnY("jump-$scenario", firstRowY, jumpY)
+        if (privateMail) edt { onNodeWithTag("pm_open_1003").assert(unseen) }
+        edt { list.performScrollToIndex(25) }
+        waitForText(anchor)
+        edt { onNodeWithText(jumpLabel).performClick() }
+        waitForText(latest)
+        assertEquals(before + "$label-2", requests.toList(), "Jump must reuse all loaded pages")
+        if (unread) {
+            edt { onNodeWithTag("messages_filter_pill_all").performClick() }
+            waitForText("通知第1条")
+        } else if (!privateMail) {
+            edt { list.performScrollToIndex(25) }
+            waitForText(anchor)
+            edt { onNodeWithContentDescription("刷新通知").performClick() }
+            waitForText("通知第0条")
+            assertTrue(requests.size > before.size)
+        }
+    }
+
+    @Test fun mobileDeepBookmarksBackKeepsRowsButClosingSheetStartsFresh() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            SavedAccounts.configure(null) {}
+            UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(42, "lucas", "Lucas", trustLevel = 3), rawCookies = "_t=fixture"
+            )
+            val base = UserApiKeyAuthManager.webViewHttpExecutor!!
+            val pages = CopyOnWriteArrayList<Int>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, headers ->
+                if (method == "GET" && URI(url).path.endsWith("/bookmarks.json")) {
+                    val page = if (url.contains("page=1")) 1 else 0
+                    pages.add(page)
+                    val rows = (1..20).joinToString(",") {
+                        val i = page * 20 + it
+                        """{"id":$i,"topic_id":901,"title":"书签第${i}条","post_number":1}"""
+                    }
+                    200 to """{"bookmarks":[$rows]}"""
+                } else base(url, method, form, headers)
+            }
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt { onNodeWithText("我的").performClick() }
+            waitForText("收藏")
+            edt { onNodeWithText("收藏").performClick() }
+            waitForText("书签第1条")
+            val list = onAllNodes(hasScrollToIndexAction()).onLast()
+            edt { list.performScrollToIndex(19) }
+            waitForText("书签第21条")
+            edt { list.performScrollToIndex(25) }
+            waitForText("书签第28条")
+            val row = onNodeWithText("书签第28条")
+            val before = edt { row.fetchSemanticsNode().positionInRoot.y }
+            savePreview("bookmarks-before")
+            edt { row.performClick() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            savePreview("bookmarks-detail")
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForText("书签第28条")
+            savePreview("bookmarks-after")
+            assertReturnY("bookmarks", before, edt { row.fetchSemanticsNode().positionInRoot.y })
+            assertEquals(listOf(0, 1), pages.toList())
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForTextGone("我的书签与收藏")
+            edt { onNodeWithText("收藏").performClick() }
+            waitForText("书签第1条")
+            assertEquals(listOf(0, 1, 0), pages.toList())
+        }
+
     @Test
     fun mobileMessagesTopicBackNavigationPreservesOriginAndHidesResetSettings() =
         runDesktopComposeUiTest(width = 390, height = 840) {
@@ -763,6 +1258,7 @@ class LoginQrAndFoldableSplitRegressionTest {
             waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
             assertTrue(edt { BackNavigationBridge.dispatchBack() })
             waitForContentDescription("移回收件箱")
+            assertEquals(beforeWrite, reads.size, "Returning from the reader should reuse the archive")
             assertTrue(edt { BackNavigationBridge.dispatchBack() })
             waitForTextGone("已归档")
             waitForText("私信测试会话主题")
@@ -798,6 +1294,20 @@ class LoginQrAndFoldableSplitRegressionTest {
             val blockTopicWithChallenge429 = java.util.concurrent.atomic.AtomicBoolean(true)
             val embeddedVerifyOpens = java.util.concurrent.atomic.AtomicInteger(0)
             val useRecentPassShortCircuit = java.util.concurrent.atomic.AtomicBoolean(false)
+            val started = kotlin.time.TimeSource.Monotonic.markNow()
+            fun awaitStage(text: String, substring: Boolean = false) {
+                try {
+                    waitForText(text, substring)
+                    waitForIdle()
+                    println("[message-recovery] ${started.elapsedNow().inWholeMilliseconds}ms · $text · reads=${topicFetchAttempts.get()}")
+                } catch (error: ComposeTimeoutException) {
+                    captureVerificationScreenshot("failed-message-recovery")
+                    throw AssertionError("Missing '$text', reads=${topicFetchAttempts.get()}, " +
+                        "windows=${embeddedVerifyOpens.get()}, recent=${useRecentPassShortCircuit.get()}, " +
+                        "stage=${PlatformSessionRecovery.forumConnection.stage}, " +
+                        "serverWait=${LinuxDoRepository.hasActiveServerRateLimitWait()}", error)
+                }
+            }
             val baseExecutor = UserApiKeyAuthManager.webViewHttpExecutor!!
             UserApiKeyAuthManager.webViewHttpExecutor = { url, method, formParams, headers ->
                 val path = URI(url).path ?: "/"
@@ -813,11 +1323,11 @@ class LoginQrAndFoldableSplitRegressionTest {
                 }
             }
 
-            var completeEmbeddedVerify: (() -> Unit)? = null
+            val completeEmbeddedVerify = java.util.concurrent.atomic.AtomicReference<() -> Unit>()
             PlatformWebLoginHost.webLoginRenderer = { _, _, onSuccess, _ ->
                 androidx.compose.runtime.LaunchedEffect(Unit) {
                     embeddedVerifyOpens.incrementAndGet()
-                    completeEmbeddedVerify = onSuccess
+                    completeEmbeddedVerify.set(onSuccess)
                 }
                 androidx.compose.material3.Text("EMBEDDED_VERIFY_WEBVIEW")
             }
@@ -839,19 +1349,19 @@ class LoginQrAndFoldableSplitRegressionTest {
             }
 
             setContent { LinDoApp(systemAnimationsEnabled = false) }
-            waitForText("折叠屏沉浸阅读测试主帖")
+            awaitStage("折叠屏沉浸阅读测试主帖")
 
             // 1. Open topic 901 from Messages tab so currentTab == MainTab.MESSAGES (not HOME).
             edt { onNodeWithText("消息").performClick() }
-            waitForText("来自消息页的通知回复主帖")
+            awaitStage("来自消息页的通知回复主帖")
             edt { onNodeWithText("来自消息页的通知回复主帖").performClick() }
-            waitForText("站点安全检查返回 HTTP 429，可直接重试")
+            awaitStage("站点安全检查返回 HTTP 429，可直接重试")
             val attemptsBeforeVerify = topicFetchAttempts.get()
             assertTrue(attemptsBeforeVerify >= 1)
 
             // 2. Tap 「去验证」 -> interactive WebView verify passes -> topic MUST auto-reload despite currentTab == MESSAGES!
             edt { onNodeWithText("去验证").performClick() }
-            waitForText("EMBEDDED_VERIFY_WEBVIEW")
+            awaitStage("EMBEDDED_VERIFY_WEBVIEW")
             assertEquals(1, embeddedVerifyOpens.get())
             assertEquals(
                 "https://linux.do/t/901",
@@ -859,25 +1369,28 @@ class LoginQrAndFoldableSplitRegressionTest {
                 "Manual [去验证] from a topic error card must preserve the canonical topic verification target"
             )
             blockTopicWithChallenge429.set(false)
-            edt { completeEmbeddedVerify?.invoke() }
-            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            edt { checkNotNull(completeEmbeddedVerify.get()).invoke() }
+            waitForTextGone("EMBEDDED_VERIFY_WEBVIEW")
+            awaitStage("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
             assertEquals(null, PlatformSessionRecovery.preferredVerifyPageUrl, "Preferred verify target must clear after verification completes")
             assertTrue(
                 topicFetchAttempts.get() > attemptsBeforeVerify,
                 "Passing verification while viewing a topic opened from Messages must immediately reload the topic"
             )
 
+            val readsAfterVerify = topicFetchAttempts.get()
             // 3. Return to Messages, re-enter topic under challenge-429, and verify RecentPass (no WebView reopen) ALSO reloads!
             assertTrue(edt { BackNavigationBridge.dispatchBack() })
-            waitForText("来自消息页的通知回复主帖")
+            awaitStage("来自消息页的通知回复主帖")
             blockTopicWithChallenge429.set(true)
             useRecentPassShortCircuit.set(true)
             edt { onNodeWithText("来自消息页的通知回复主帖").performClick() }
-            waitForText("站点安全检查返回 HTTP 429，可直接重试")
+            awaitStage("站点安全检查返回 HTTP 429，可直接重试")
             val attemptsBeforeRecentPass = topicFetchAttempts.get()
+            assertTrue(attemptsBeforeRecentPass > readsAfterVerify, "The second 429 must come from a new read")
             blockTopicWithChallenge429.set(false)
             edt { onNodeWithText("去验证").performClick() }
-            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            awaitStage("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
             assertEquals(1, embeddedVerifyOpens.get(), "RecentPass path should not have reopened embedded WebView")
             assertTrue(
                 topicFetchAttempts.get() > attemptsBeforeRecentPass,

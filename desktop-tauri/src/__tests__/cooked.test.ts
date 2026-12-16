@@ -375,3 +375,15 @@ describe("Internal forum link parser & external URL safety", () => {
     }
   });
 });
+
+it("keeps inline movies and audio opt-in and hides media inside spoilers in parent previews", () => {
+  const media = '<video autoplay poster="/poster.png" src="/clip.mp4"></video><audio src="/t.mp3"></audio>';
+  const doc = new DOMParser().parseFromString(prepareCookedHtml(media, { inlineReply:true }), "text/html");
+  expect(doc.querySelectorAll("video, audio")).toHaveLength(2);
+  expect(doc.querySelectorAll("[autoplay]")).toHaveLength(0);
+  expect(doc.querySelectorAll('[preload=none]')).toHaveLength(2);
+  const reply = extractPostReplyPreview(910, media+'<span class="spoiler"><img src="/secret.jpg"></span>');
+  expect(reply.firstImageUrl).toBeNull();
+  expect(reply.snippet).toContain("视频");
+  expect(reply.snippet).toContain("音频");
+});

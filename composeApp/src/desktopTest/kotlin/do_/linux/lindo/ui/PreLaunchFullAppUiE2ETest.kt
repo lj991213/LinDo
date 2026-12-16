@@ -608,6 +608,13 @@ class PreLaunchFullAppUiE2ETest {
             UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.currentUser?.username == "lucas"
         }
         waitForTextGone("登录 Lindo")
+        // Login from Publish resumes the composer. Leave it explicitly before tapping the reader.
+        waitForText("新话题")
+        waitForContentDescription("打开版块抽屉")
+        assertTrue(backend.createdTopics.isEmpty(), "Restoring the composer must not publish a topic")
+        onAllNodesWithContentDescription("返回").onLast().edtClick()
+        waitForTextGone("新话题")
+        assertTrue(backend.createdTopics.isEmpty(), "Leaving the empty composer must not publish a topic")
         waitForText("Lindo 预发版全功能自动化巡检主贴")
         onAllNodesWithText("Lindo 预发版全功能自动化巡检主贴").onFirst().edtClick()
         waitForText("回复话题")
@@ -623,10 +630,13 @@ class PreLaunchFullAppUiE2ETest {
         waitUntil(timeoutMillis = 5_000L) { backend.aiSummaryRequestCount.get() >= 1 }
         waitForText("这是预发版全功能巡检生成的 AI 智能总结", substring = true)
 
-        // Bookmark & Post Reaction (Like)
+        // Bookmark (opens direct BookmarkEditorDialog by default per Issue #18) & Post Reaction (Like)
         val bookmarkBefore = backend.bookmarkMutationCount.get()
         onNodeWithContentDescription("收藏").edtClick()
+        waitForText("添加书签")
+        onNodeWithText("保存书签").edtClick()
         waitUntil(timeoutMillis = 5_000L) { backend.bookmarkMutationCount.get() > bookmarkBefore }
+        waitForTextGone("添加书签")
 
         val reactionBefore = backend.reactionMutationCount.get()
         waitForContentDescription("点赞（长按选择表情表态）")

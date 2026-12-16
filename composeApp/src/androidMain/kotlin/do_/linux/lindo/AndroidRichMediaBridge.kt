@@ -172,7 +172,10 @@ private val mediaImageClient: OkHttpClient by lazy {
             // Strictly attach first-party session cookies ONLY on https://linux.do:443 hops;
             // cross-origin CDN/object-storage redirects receive zero linux.do cookies.
             if (isFirstPartyLinuxDoOrigin(request.url)) {
-                val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+                val cookies = CookieSentinel.buildSubresourceCookieHeader(
+                    urlPath = request.url.encodedPath,
+                    targetHost = "linux.do"
+                )
                 if (cookies.isNotBlank()) builder.header("Cookie", cookies)
                 builder.header("Referer", "https://linux.do/")
             }
@@ -300,7 +303,10 @@ internal fun resolveSafeMediaPlaybackUrlWithProbe(rawUrl: String): ResolvedMedia
             .header("Sec-Fetch-Dest", "video")
             .header("Sec-Fetch-Mode", "no-cors")
             .header("Sec-Fetch-Site", "same-origin")
-        val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+        val cookies = CookieSentinel.buildSubresourceCookieHeader(
+            urlPath = current.encodedPath,
+            targetHost = "linux.do"
+        )
         if (cookies.isNotBlank()) reqBuilder.header("Cookie", cookies)
         if (ua != null) {
             reqBuilder.header("User-Agent", ua)
@@ -646,7 +652,11 @@ internal fun buildMediaHeaders(rawUrl: String): Map<String, String> = buildMap {
     // Never default unparseable/non-HTTPS/external hosts to linux.do, and never read CookieManager
     // fallback (which would send Chromium-TLS-bound cf_clearance over Stagefright TLS).
     if (parsed != null && isFirstPartyLinuxDoOrigin(parsed)) {
-        val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+        val cookies = CookieSentinel.buildSubresourceCookieHeader(
+            urlPath = parsed.encodedPath,
+            targetHost = "linux.do",
+            includeCloudflareCookies = false
+        )
         if (cookies.isNotBlank()) put("Cookie", cookies)
         put("Referer", "https://linux.do/")
     }
@@ -749,6 +759,19 @@ internal object AndroidVideoPreviewCache {
 
     private fun extractAndPersist(context: Context, url: String): VideoPreviewMetadata? {
         if (isProbableNonVideoPreviewUrl(url)) return null
+        if (LinuxDoRepository.isRateLimitedNow() || LinuxDoRepository.shouldPauseForSiteVerification(url)) {
+            return null
+        }
+        // Strict single-stack isolation: never let automatic scroll-time video preview extraction
+        // send non-Chromium OkHttp/Stagefright TLS requests directly to first-party https://linux.do
+        // (which carry `_t` without `cf_clearance` and trigger CF 403/429 waves while browsing).
+        val parsedInitial = url.toHttpUrlOrNull()
+        if (UserApiKeyAuthManager.requireBrowserTransportOnly &&
+            parsedInitial != null &&
+            isFirstPartyLinuxDoOrigin(parsedInitial)
+        ) {
+            return null
+        }
         val probe = resolveSafeMediaPlaybackUrlWithProbe(url)
         if (!shouldExtractVideoPreviewFromProbe(probe)) return null
         val resolvedUrl = probe.url

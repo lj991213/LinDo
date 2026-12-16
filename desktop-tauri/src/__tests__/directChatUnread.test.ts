@@ -31,7 +31,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
     return () => { subscriptions.delete(ch); };
   });
   let count = 0;
-  let unavailable = false;
+  let unavailable: number | null = null;
   let reads = 0;
   let historyReads = 0;
   const opened: string[] = [];
@@ -48,7 +48,7 @@ it("shows incoming direct chat on both entry points until the server confirms it
       }
       if (path === "/chat/api/me/channels") {
         reads++;
-        if (unavailable) return { status: 503, body: "" };
+        if (unavailable !== null) return { status: unavailable, body: "" };
         return { status: 200, body: JSON.stringify(report(count)) };
       }
       return { status: 200, body: "{}" };
@@ -99,21 +99,265 @@ it("shows incoming direct chat on both entry points until the server confirms it
     expect(historyReads).toBe(1);
     expect(reads).toBe(2);
 
-    unavailable = true;
+    unavailable = 503;
     subscriptions.get("/chat/user-tracking-state/42")!({ channel_id: 7 }, 12);
     await tick(8100);
     expect(dots()).toBe(2);
-    unavailable = false;
+    unavailable = null;
     count = 0;
     subscriptions.get("/chat/bulk-user-tracking-state/42")!({}, 13);
     await tick(61_000);
     expect(dots()).toBe(0);
     expect(reads).toBe(4);
+    const reconnect = () => window.dispatchEvent(new Event("online"));
+    for (const status of [0, 429]) {
+      unavailable = status;
+      subscriptions.get("/chat/user-tracking-state/42")!({}, 15);
+      await tick(8100);
+      const afterFailure = reads;
+      unavailable = null;
+      reconnect(); reconnect();
+      await tick(1200);
+      expect(reads).toBe(afterFailure + (status === 0 ? 1 : 0));
+    }
+    expect(reads).toBe(7);
   } finally {
     await act(async () => root.unmount());
     expect(subscriptions.has("/chat/7/new-messages")).toBe(false);
     el.remove();
     subscribe.mockRestore();
+    clearMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps chat inside the Messages split, preserves drafts, switches to a single pane on narrow windows, and live-syncs open room without MessageBus", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("innerWidth", 1240);
+  const history: Array<{ path: string; bg: boolean }> = [];
+  let finishSend!: () => void;
+  let sends = 0;
+  let serverMessages: any[] = [{
+    id: 50,
+    chat_channel_id: 7,
+    user: { username: "peer" },
+    created_at: "2026-12-15T12:00:00Z",
+    message: "首条消息",
+  }];
+  let unreadNotifications = 0;
+  mockWindows("main");
+  mockIPC((command, args: any) => {
+    if (command === "bootstrap_state") return { platform: "macos", isAuthorized: true,
+      state: { currentUser: { userId: 42, username: "reader" } } };
+    if (command !== "site_request") return {};
+    const path = new URL(args.url).pathname;
+    if (path === "/session/current.json") {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          current_user: {
+            id: 42,
+            username: "reader",
+            unread_notifications: unreadNotifications,
+            all_unread_notifications_count: unreadNotifications,
+          },
+        }),
+      };
+    }
+    if (path === "/chat/api/me/channels") return { status: 200, body: JSON.stringify(report(0)) };
+    if (path.endsWith("/messages")) {
+      history.push({ path, bg: args.headers?.["Discourse-Background"] === "true" });
+      return { status: 200, body: JSON.stringify({ messages: serverMessages }) };
+    }
+    if (path === "/chat/7.json" && args.method === "POST") {
+      sends++;
+      return new Promise(resolve => {
+        finishSend = () => resolve({ status: 200, body: '{"message_id":100}' });
+      });
+    }
+    return { status: 200, body: "{}" };
+  }, { shouldMockEvents: true });
+  const el = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(el);
+  const click = (name: string) => act(async () => {
+    const button = Array.from(el.querySelectorAll("button")).find(b =>
+      b.textContent === name || b.getAttribute("aria-label") === name);
+    expect(button, name).toBeTruthy();
+    button!.click();
+  });
+  const field = () => el.querySelector<HTMLTextAreaElement>('[data-pane="right"] .chat-edit textarea')!;
+  const resize = (width: number) => act(async () => {
+    vi.stubGlobal("innerWidth", width);
+    window.dispatchEvent(new Event("resize"));
+  });
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    await click("消息");
+    await click("私信");
+    await click("聊天");
+    expect(document.querySelector("dialog.lindo-chat")).toBeNull();
+    const left = el.querySelector('[data-pane="left"]')!;
+    const right = el.querySelector('[data-pane="right"]')!;
+    expect(left.querySelector('button[aria-pressed=true]')?.textContent).toBe("聊天");
+    expect(left.querySelectorAll(".chat-room")).toHaveLength(2);
+    expect(right.textContent).toContain("选择一个会话");
+    expect(history).toEqual([]);
+    await act(async () => left.querySelector<HTMLButtonElement>(".chat-room")!.click());
+    expect(right.querySelector(".chat-history")?.textContent).toContain("会话 7");
+    expect(right.querySelector(".chat-log")?.textContent).toContain("首条消息");
+
+    // 1. Live background fallback poll pulls incoming message without manual refresh and updates left list preview
+    serverMessages = [
+      ...serverMessages,
+      {
+        id: 51,
+        chat_channel_id: 7,
+        user: { username: "peer" },
+        created_at: "2026-12-15T12:00:15Z",
+        message: "后台实时同步的新消息",
+      },
+    ];
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_200); });
+    expect(right.querySelector(".chat-log")?.textContent).toContain("后台实时同步的新消息");
+    expect(left.querySelector(".chat-room")?.textContent).toContain("后台实时同步的新消息");
+    expect(history).toEqual([
+      { path: "/chat/api/channels/7/messages", bg: false },
+      { path: "/chat/api/channels/7/messages", bg: true },
+    ]);
+
+    // 2. Advance past the 30s focus-sync dedupe window (two more 15s active room ticks -> t ~ 46.8s, 1.6s after last room tick so focus alone < 12s won't poll),
+    // then let global notification sync detect a new unread notification -> open room immediately reconciles in 1.7s!
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_200); });
+    serverMessages = [
+      ...serverMessages,
+      {
+        id: 52,
+        chat_channel_id: 7,
+        user: { username: "peer" },
+        created_at: "2026-12-15T12:00:45Z",
+        message: "通知触发即时同步消息",
+      },
+    ];
+    unreadNotifications = 1;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(1700);
+    });
+    expect(right.querySelector(".chat-log")?.textContent).toContain("通知触发即时同步消息");
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(field(), "保留的草稿");
+      field().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("收起会话列表");
+    expect(left.getAttribute("data-collapsed")).toBe("true");
+    await click("展开会话列表");
+    await click("收起右侧阅读栏");
+    expect(right.hasAttribute("inert")).toBe(true);
+    await act(async () => left.querySelector<HTMLButtonElement>(".chat-room")!.click());
+    expect(right.hasAttribute("inert")).toBe(false);
+    await resize(720);
+    expect(left.hasAttribute("inert")).toBe(true);
+    expect(field().value).toBe("保留的草稿");
+    await click("返回会话列表");
+    expect(left.hasAttribute("inert")).toBe(false);
+    expect(right.querySelector(".chat-history")).toBeNull();
+    await resize(1240);
+    await act(async () => left.querySelector<HTMLButtonElement>(".chat-room")!.click());
+    await click("私信");
+    expect(left.textContent).toContain("收件箱");
+    expect(right.querySelector(".chat-history")).toBeNull();
+    await click("聊天");
+    expect(field().value).toBe("保留的草稿");
+    await click("发送");
+    await click("通知");
+    await act(async () => finishSend());
+    await click("聊天");
+    expect(field().value).toBe("");
+    expect(sends).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
+    clearMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("never locks chat list as failed on post-verify localCooldown and loads immediately in foreground when entering Chat tab", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("innerWidth", 1240);
+  const channelCalls: Array<{ bg: boolean }> = [];
+  mockWindows("main");
+  mockIPC((command, args: any) => {
+    if (command === "bootstrap_state") {
+      return {
+        platform: "macos",
+        isAuthorized: true,
+        state: { currentUser: { userId: 42, username: "reader" } },
+      };
+    }
+    if (command !== "site_request") return {};
+    const path = new URL(args.url).pathname;
+    if (path === "/chat/api/me/channels") {
+      const isBg = args.headers?.["Discourse-Background"] === "true";
+      channelCalls.push({ bg: isBg });
+      if (isBg) {
+        // Simulate bridge post_verify_bg_quiet_until returning localCooldown 429
+        return {
+          status: 429,
+          body: '{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}',
+          isChallenge: false,
+          isUnauthenticated: false,
+          rateLimitedMs: 18_000,
+          diag: { localCooldown: true },
+        };
+      }
+      return { status: 200, body: JSON.stringify(report(1)) };
+    }
+    return { status: 200, body: "{}" };
+  }, { shouldMockEvents: true });
+
+  const el = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(el);
+  const click = (name: string) => act(async () => {
+    const button = Array.from(el.querySelectorAll("button")).find(b =>
+      b.textContent === name || b.getAttribute("aria-label") === name);
+    expect(button, name).toBeTruthy();
+    button!.click();
+  });
+
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    // Background initial read hit localCooldown 429
+    expect(channelCalls).toEqual([{ bg: true }]);
+
+    // User immediately opens Messages -> Chat within the 20s post-verify window:
+    // list must NOT be stuck empty or failed, and must load immediately via foreground lane!
+    await click("消息");
+    await click("聊天");
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(channelCalls).toEqual([{ bg: true }, { bg: false }]);
+    const left = el.querySelector('[data-pane="left"]')!;
+    expect(left.textContent).not.toContain("暂时无法加载会话");
+    expect(left.querySelectorAll(".chat-room")).toHaveLength(2);
+    expect(left.querySelector('button[aria-label="刷新聊天"]')).toBeTruthy();
+
+    // Tapping top-right refresh button triggers another foreground refresh immediately
+    await click("刷新聊天");
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(channelCalls).toEqual([{ bg: true }, { bg: false }, { bg: false }]);
+  } finally {
+    await act(async () => root.unmount());
+    el.remove();
     clearMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();

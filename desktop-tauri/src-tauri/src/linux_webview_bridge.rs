@@ -391,6 +391,13 @@ fn install_linux_webview_hooks(wv: &WebviewWindow, app: &AppHandle, is_bridge_ho
                 LoadEvent::Started => {
                     DOCUMENT_PENDING.store(true, Ordering::Release);
                     CHALLENGE.begin_document();
+                    if web_view
+                        .uri()
+                        .and_then(|s| Url::parse(&s).ok())
+                        .is_some_and(|u| crate::platform_bridge::is_cloudflare_challenge_nav_url(&u))
+                    {
+                        CHALLENGE.observe();
+                    }
                     MAIN_STATUS.store(0, Ordering::Release);
                     BRIDGE_ORIGIN_404.store(false, Ordering::Relaxed);
                     BRIDGE_LOADING.store(true, Ordering::Relaxed);
@@ -433,10 +440,18 @@ fn install_linux_webview_hooks(wv: &WebviewWindow, app: &AppHandle, is_bridge_ho
 
             let app_fail = app_for_events.clone();
             inner.connect_load_failed(move |web_view, _event, failing_uri, err| {
-                if err.matches(webkit2gtk::NetworkError::Cancelled) ||
-                    web_view.uri().is_some_and(|u| u.as_str() != failing_uri) {
+                let is_superseded = web_view.uri().is_some_and(|u| u.as_str() != failing_uri);
+                if err.matches(webkit2gtk::NetworkError::Cancelled) {
+                    if !is_superseded {
+                        DOCUMENT_PENDING.store(false, Ordering::Release);
+                        BRIDGE_LOADING.store(false, Ordering::Relaxed);
+                    }
                     return false;
                 }
+                if is_superseded {
+                    return false;
+                }
+                DOCUMENT_PENDING.store(false, Ordering::Release);
                 BRIDGE_LOADING.store(false, Ordering::Relaxed);
                 set_bridge_last_error(&format!("WebKitGTK 导航失败 ({:?})", err.domain()));
                 if let Some(eng) =

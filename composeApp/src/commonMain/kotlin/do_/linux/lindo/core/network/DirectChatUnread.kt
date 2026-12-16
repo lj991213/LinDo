@@ -15,30 +15,89 @@ internal data class ChatChannel(
     val threadUnread: Int = 0, val cursor: Long? = null, val memberRead: Long? = null
 )
 internal data class ChatQuote(val id: Long, val author: String, val text: String)
-internal data class ChatAttachment(val id: Long, val name: String, val url: String) {
-    val image get() = url.substringBefore('?').substringAfterLast('.').lowercase() in
-        setOf("png", "jpg", "jpeg", "webp", "gif", "avif")
+private val chatImageExtensions = setOf("png", "jpg", "jpeg", "webp", "gif", "avif")
+
+internal data class ChatAttachment(
+    val id: Long,
+    val name: String,
+    val url: String,
+    val thumbnailUrl: String? = null,
+    val isImageHint: Boolean = false
+) {
+    val image: Boolean
+        get() = isImageHint ||
+            url.substringBefore('?').substringAfterLast('.', "").lowercase() in chatImageExtensions ||
+            name.substringAfterLast('.', "").lowercase() in chatImageExtensions
+    val previewUrl: String get() = thumbnailUrl ?: url
 }
 
 // Only load files from the forum upload namespace. Message text is never an image source.
-private val chatUploadUrl = Regex("""https://(?:linux\.do|cdn\d*\.ldstatic\.com)/(?:uploads|original|optimized|secure-uploads)/[^\s\\#]+""")
-internal fun chatAttachment(id: Long?, filename: String, rawUrl: String): ChatAttachment? {
-    if (id == null || id <= 0) return null
+private val chatUploadUrl = Regex("""https://(?:linux\.do|(?:[a-z0-9-]+\.)*ldstatic\.com)/(?:uploads|original|optimized|secure-uploads)/[^\s\\#]+""")
+
+private fun normalizeChatUploadUrl(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
     val url = when {
-        rawUrl.startsWith("//") -> "https:$rawUrl"
-        rawUrl.startsWith("/") -> "https://linux.do$rawUrl"
-        else -> rawUrl
+        trimmed.startsWith("upload://", ignoreCase = true) -> {
+            val token = trimmed.substring("upload://".length).trimStart('/')
+            if (token.isEmpty()) return null
+            "https://linux.do/uploads/short-url/$token"
+        }
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("/") -> "https://linux.do$trimmed"
+        else -> trimmed
     }
     if (!chatUploadUrl.matches(url)) return null
     val path = runCatching { java.net.URI(url).path }.getOrNull() ?: return null
     if ('\\' in path || path.split('/').any { it == ".." || it == "." }) return null
-    return ChatAttachment(id, filename.take(160).ifBlank { "附件" }, url)
+    return url
+}
+
+internal fun chatAttachment(
+    id: Long?,
+    filename: String,
+    rawUrl: String,
+    thumbnailUrl: String? = null,
+    extension: String? = null,
+    width: Int = 0,
+    height: Int = 0,
+    isImageHint: Boolean = false
+): ChatAttachment? {
+    if (id == null || id <= 0) return null
+    val url = normalizeChatUploadUrl(rawUrl) ?: return null
+    val thumb = thumbnailUrl?.let(::normalizeChatUploadUrl)
+    val extImage = extension?.trim()?.trimStart('.')?.lowercase() in chatImageExtensions
+    val imageHint = isImageHint || extImage || (width > 0 && height > 0)
+    return ChatAttachment(id, filename.take(160).ifBlank { "附件" }, url, thumb, imageHint)
 }
 
 private fun JsonObject.attachments() = (this["uploads"] as? JsonArray)?.mapNotNull { element ->
     val file = element as? JsonObject ?: return@mapNotNull null
-    chatAttachment(file.string("id").toLongOrNull(), file.string("original_filename"), file.string("url"))
+    val rawUrl = file.string("url").ifBlank { file.string("short_path") }.ifBlank { file.string("short_url") }
+    val thumb = (file["thumbnail"] as? JsonObject)?.string("url")
+    val ext = file.string("extension")
+    val width = (file["width"] as? JsonPrimitive)?.intOrNull ?: 0
+    val height = (file["height"] as? JsonPrimitive)?.intOrNull ?: 0
+    chatAttachment(
+        id = file.string("id").toLongOrNull(),
+        filename = file.string("original_filename"),
+        rawUrl = rawUrl,
+        thumbnailUrl = thumb,
+        extension = ext,
+        width = width,
+        height = height
+    )
 }.orEmpty().distinctBy { it.id }
+
+internal fun mergeChatArrival(existing: List<ChatMessage>, incoming: ChatMessage): List<ChatMessage>? {
+    val index = existing.indexOfFirst { it.id == incoming.id }
+    if (index >= 0) {
+        return existing.toMutableList().apply { this[index] = incoming }
+    }
+    val oldest = existing.firstOrNull()?.id
+    if (oldest != null && incoming.id < oldest) return null
+    return (existing + incoming).sortedBy { it.id }
+}
 
 internal data class ChatMessage(
     val id: Long, val author: String, val text: String, val date: String,
@@ -49,7 +108,7 @@ internal data class ChatMessage(
 }
 
 // Don't turn an untrusted message field into an arbitrary image request.
-private val chatAvatarPath = Regex("""(?:(?:https:)?//(?:linux\.do|cdn\d*\.ldstatic\.com))?/(?:user_avatar/linux\.do|letter_avatar|letter_avatar_proxy)/[^\\\s]+|https://avatars\.discourse-cdn\.com/[^\\\s]+""")
+private val chatAvatarPath = Regex("""(?:(?:https:)?//(?:linux\.do|(?:[a-z0-9-]+\.)*ldstatic\.com))?/(?:user_avatar/linux\.do|letter_avatar|letter_avatar_proxy)/[^\\\s]+|https://avatars\.discourse-cdn\.com/[^\\\s]+""")
 private fun JsonObject.avatar() = string("avatar_template").trim().takeIf(chatAvatarPath::matches)
 internal data class DirectChatSnapshot(val unread: Boolean, val cursors: Map<String, Long>, val channels: List<ChatChannel>)
 
@@ -165,13 +224,37 @@ internal fun chatEventMessage(channel: Int, data: JsonElement?): ChatMessage? {
 internal fun directChatUnreadUpdates(
     fetch: suspend () -> DirectChatSnapshot?,
     bus: DiscourseMessageBusClient = discourseMessageBus,
-    onMessage: (Int, Long, ChatMessage?) -> Unit = { _, _, _ -> }
+    onMessage: (Int, Long, ChatMessage?) -> Unit = { _, _, _ -> },
+    initialSnapshot: DirectChatSnapshot? = null,
+    bindWake: ((() -> Unit)?) -> Unit = {}
 ) = flow {
     val changes = Channel<Unit>(Channel.CONFLATED)
     val alreadyUnread = AtomicBoolean(false)
     val subscriptions = mutableMapOf<String, () -> Unit>()
+    bindWake { changes.trySend(Unit) }
+    fun applySnapshot(snapshot: DirectChatSnapshot) {
+        (subscriptions.keys - snapshot.cursors.keys).forEach { subscriptions.remove(it)?.invoke() }
+        snapshot.cursors.forEach { (channel, cursor) ->
+            subscriptions.getOrPut(channel) {
+                val incoming = channel.endsWith("/new-messages")
+                val id = if (incoming) channel.removePrefix("/chat/").substringBefore("/").toIntOrNull() else null
+                bus.subscribe(channel, cursor) { data, seq ->
+                    if (id != null) onMessage(id, seq, chatEventMessage(id, data))
+                    if (!incoming || !alreadyUnread.get()) changes.trySend(Unit)
+                }
+            }
+        }
+        alreadyUnread.set(snapshot.unread)
+    }
     try {
-        delay(1500)
+        if (initialSnapshot != null) {
+            applySnapshot(initialSnapshot)
+            emit(initialSnapshot.unread)
+            delay(8_000L)
+            withTimeoutOrNull(180_000L) { changes.receive() }
+        } else {
+            delay(1500)
+        }
         while (true) {
             alreadyUnread.set(false)
             val snapshot = try {
@@ -182,18 +265,7 @@ internal fun directChatUnreadUpdates(
                 null
             }
             if (snapshot != null) {
-                (subscriptions.keys - snapshot.cursors.keys).forEach { subscriptions.remove(it)?.invoke() }
-                snapshot.cursors.forEach { (channel, cursor) ->
-                    subscriptions.getOrPut(channel) {
-                        val incoming = channel.endsWith("/new-messages")
-                        val id = if (incoming) channel.removePrefix("/chat/").substringBefore("/").toIntOrNull() else null
-                        bus.subscribe(channel, cursor) { data, seq ->
-                            if (id != null) onMessage(id, seq, chatEventMessage(id, data))
-                            if (!incoming || !alreadyUnread.get()) changes.trySend(Unit)
-                        }
-                    }
-                }
-                alreadyUnread.set(snapshot.unread)
+                applySnapshot(snapshot)
                 emit(snapshot.unread)
             }
             // In-flight events stay conflated until the next permitted read.
@@ -201,6 +273,7 @@ internal fun directChatUnreadUpdates(
             withTimeoutOrNull(180_000L) { changes.receive() }
         }
     } finally {
+        bindWake(null)
         subscriptions.values.forEach { it() }
         changes.close()
     }

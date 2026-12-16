@@ -1,6 +1,7 @@
+import { DiagnosticTimeRange } from "./DiagnosticTimeRange";
 import React from "react";
 import {
-  buildDiagReport,
+  type DiagnosticHours,
   DESKTOP_APP_VERSION,
   exportDiagLogToFile,
   getEffectiveDesktopAppVersion,
@@ -11,7 +12,7 @@ import {
 interface AppErrorBoundaryProps {
   children?: React.ReactNode;
   onReload?: () => void;
-  onExportDiag?: () => Promise<string>;
+  onExportDiag?: (hours: DiagnosticHours) => Promise<string>;
 }
 
 interface AppErrorBoundaryState {
@@ -19,6 +20,7 @@ interface AppErrorBoundaryState {
   errorMessage: string;
   exportStatus: string | null;
   exportBusy: boolean;
+  hours: DiagnosticHours;
 }
 
 export class AppErrorBoundary extends React.Component<
@@ -32,6 +34,7 @@ export class AppErrorBoundary extends React.Component<
       errorMessage: "",
       exportStatus: null,
       exportBusy: false,
+      hours: 0,
     };
   }
 
@@ -57,33 +60,21 @@ export class AppErrorBoundary extends React.Component<
     }
   };
 
+  private readonly exportDialog = React.createRef<HTMLDialogElement>();
+
   private handleExportDiag = async (): Promise<void> => {
     if (this.state.exportBusy) return;
     this.setState({ exportBusy: true, exportStatus: null });
     try {
       const version = getEffectiveDesktopAppVersion(DESKTOP_APP_VERSION);
       const savedPath = this.props.onExportDiag
-        ? await this.props.onExportDiag()
-        : await exportDiagLogToFile(version, false, "ALL");
+        ? await this.props.onExportDiag(this.state.hours)
+        : await exportDiagLogToFile(version, false, "ALL", undefined, this.state.hours);
       this.setState({
         exportBusy: false,
         exportStatus: savedPath ? `已导出诊断日志：${savedPath}` : "已导出诊断日志",
       });
     } catch {
-      try {
-        const version = getEffectiveDesktopAppVersion(DESKTOP_APP_VERSION);
-        const report = buildDiagReport(version, false, "ALL");
-        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(report);
-          this.setState({
-            exportBusy: false,
-            exportStatus: "导出文件失败，已将诊断报告复制到剪贴板",
-          });
-          return;
-        }
-      } catch {
-        // ignore clipboard failure
-      }
       this.setState({
         exportBusy: false,
         exportStatus: "导出失败，请重新加载后在「设置 → 诊断日志」中导出",
@@ -148,7 +139,7 @@ export class AppErrorBoundary extends React.Component<
               type="button"
               data-testid="app-error-boundary-export"
               disabled={this.state.exportBusy}
-              onClick={() => void this.handleExportDiag()}
+              onClick={() => this.setState({hours: 0}, () => this.exportDialog.current?.showModal?.())}
               className="flex-1 rounded-xl px-4 py-2 text-[13px] font-medium cursor-pointer disabled:opacity-55"
               style={{
                 backgroundColor: "var(--subtle-surface, rgba(255,255,255,0.08))",
@@ -159,6 +150,19 @@ export class AppErrorBoundary extends React.Component<
               {this.state.exportBusy ? "正在导出…" : "导出诊断日志"}
             </button>
           </div>
+          <dialog ref={this.exportDialog} tabIndex={-1} aria-label="导出日志？"
+            className="lindo-settings-confirm">
+            <div className="lindo-settings-confirm-body">
+              <strong className="block text-[15.5px] font-semibold">导出诊断日志</strong>
+              <p className="mt-1 mb-3 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>已自动过滤 Cookie、Token 与隐私字段</p>
+              <DiagnosticTimeRange hours={this.state.hours} onChange={hours => this.setState({hours})}/>
+              <div className="lindo-settings-actions">
+                <button type="button" className="lindo-settings-button" onClick={() => this.exportDialog.current?.close?.()}>取消</button>
+                <button type="button" data-testid="crash-export-confirm" className="lindo-settings-button is-primary"
+                  onClick={() => { this.exportDialog.current?.close?.(); void this.handleExportDiag(); }}>导出</button>
+              </div>
+            </div>
+          </dialog>
           {this.state.exportStatus && (
             <p
               data-testid="app-error-boundary-status"

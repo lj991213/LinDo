@@ -45,9 +45,9 @@ class LightweightThemeAndMascotTest {
         assertTrue(liteLight.isLightweight)
         assertEquals(Color(0xFFFFFFFF), liteLight.canvas)
         assertEquals(Color(0xFFFAFAFB), liteLight.feedSurface)
-        assertEquals(Color(0xFF111827), liteLight.accent)
-        assertEquals(Color(0xFFF3F4F6), liteLight.successContainer)
-        assertEquals(Color(0xFF111827), liteLight.onSuccessContainer)
+        assertEquals(BrandThemeOption.WARM_ORANGE.lightChipText, liteLight.accent)
+        assertEquals(Color(0xFFE6F5ED), liteLight.successContainer)
+        assertEquals(Color(0xFF166343), liteLight.onSuccessContainer)
 
         val liteDark = buildLinDoPalette(
             isDark = true,
@@ -57,9 +57,18 @@ class LightweightThemeAndMascotTest {
         assertTrue(liteDark.isLightweight)
         assertEquals(Color(0xFF111214), liteDark.canvas)
         assertEquals(Color(0xFF141619), liteDark.feedSurface)
-        assertEquals(Color(0xFFECEEF2), liteDark.accent)
-        assertEquals(Color(0xFF1A1D22), liteDark.successContainer)
-        assertEquals(Color(0xFFECEEF2), liteDark.onSuccessContainer)
+        assertEquals(BrandThemeOption.WARM_ORANGE.darkChipText, liteDark.accent)
+        assertEquals(Color(0xFF15352D), liteDark.successContainer)
+        assertEquals(Color(0xFF77DAB1), liteDark.onSuccessContainer)
+        for (dark in listOf(false, true)) {
+            for (theme in BrandThemeOption.entries) {
+                val p = buildLinDoPalette(dark, theme, LinDoVisualStyle.LIGHTWEIGHT)
+                assertEquals(if (dark) theme.darkChipText else theme.lightChipText, p.accent)
+                assertEquals(p.accent, p.tabIndicatorColor)
+                assertTrue(p.activeChipText != p.inkPrimary)
+                assertTrue(p.onSuccessContainer.green > p.onSuccessContainer.red)
+            }
+        }
     }
 
     @Test

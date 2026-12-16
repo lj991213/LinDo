@@ -303,9 +303,10 @@ describe("P0-2: Real clear_local_caches command & ProfileSettingsView UI wiring"
     act(() => {
       rowBtn!.click();
     });
-    expect(el.textContent).toContain("清理缓存？");
+    const clearDialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="清理缓存？"]')!;
+    expect(clearDialog.textContent).toContain("清理缓存？");
 
-    const confirmBtn = Array.from(el.querySelectorAll("button")).find(
+    const confirmBtn = Array.from(clearDialog.querySelectorAll("button")).find(
       (btn) => (btn.textContent || "").trim() === "清理"
     );
     expect(confirmBtn).toBeTruthy();
@@ -609,6 +610,7 @@ describe("P0-1: PublicUserCardModal full tabbed profile, safety guards, follow r
       findButtonByText(guestEl, "发私信")!.click();
     });
     expect(onRequestGuestLogin).toHaveBeenCalledTimes(2);
+    expect(onRequestGuestLogin).toHaveBeenLastCalledWith("登录后发送私信", expect.any(String), {kind:"pm",recipient:"alice"});
     expect(onStartPm).not.toHaveBeenCalled();
     unmountActive();
 

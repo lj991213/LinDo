@@ -1,8 +1,9 @@
+import { redactLegacyHost } from "./featureRoutes";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion as getTauriAppVersion } from "@tauri-apps/api/app";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.61";
+export const DESKTOP_APP_VERSION = "1.1.64";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";
@@ -96,7 +97,7 @@ export function normalizeApiPathForDiag(rawUrl: string): string {
 
 export function redactDiagText(raw: string): string {
   if (!raw) return "";
-  let out = raw;
+  let out = redactLegacyHost(raw);
   out = out.replace(/lindo:\/\/\/?qr-login\?[^\s"']+/gi, (match) =>
     match.replace(/([?&](?:k|o)=)([^&#\s"']+)/gi, "$1<REDACTED>")
   );
@@ -361,6 +362,53 @@ export function resetBreadcrumbsCacheForTest(): void {
   breadcrumbsLoaded = false;
 }
 
+let perfLongTaskCount = 0;
+let perfLongTaskMaxMs = 0;
+let perfLongTaskTotalMs = 0;
+
+/**
+ * Observes main-thread long tasks (>= 50ms) so exported diagnostic logs surface UI/typing jank
+ * alongside native host CPU seconds and active animated avatar / halo DOM counts.
+ */
+export function observeRuntimePerf(): () => void {
+  if (typeof PerformanceObserver === "undefined") {
+    return () => {};
+  }
+  const supported = (PerformanceObserver as unknown as { supportedEntryTypes?: string[] })
+    .supportedEntryTypes;
+  if (Array.isArray(supported) && !supported.includes("longtask")) {
+    return () => {};
+  }
+  try {
+    const observer = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        const dur = Number(entry.duration) || 0;
+        if (dur >= 50) {
+          perfLongTaskCount += 1;
+          perfLongTaskTotalMs += dur;
+          if (dur > perfLongTaskMaxMs) perfLongTaskMaxMs = dur;
+        }
+      }
+    });
+    observer.observe({ type: "longtask", buffered: true } as PerformanceObserverInit);
+    return () => {
+      try {
+        observer.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export function resetRuntimePerfStatsForTest(): void {
+  perfLongTaskCount = 0;
+  perfLongTaskMaxMs = 0;
+  perfLongTaskTotalMs = 0;
+}
+
 export function registerDiagMemoryCollector(
   name: string,
   collector: () => Record<string, number>
@@ -383,8 +431,13 @@ export function collectClientMemorySummary(): string {
     const domNodes = document.getElementsByTagName("*").length;
     const imgs = document.getElementsByTagName("img").length;
     const videos = document.getElementsByTagName("video").length;
-    parts.push(`dom=${domNodes}(imgs=${imgs},videos=${videos})`);
+    const animAvatars = document.querySelectorAll(".lindo-avatar-anim").length;
+    const halos = document.querySelectorAll(".lindo-avatar-halo").length;
+    parts.push(`dom=${domNodes}(imgs=${imgs},videos=${videos},animAvatars=${animAvatars},halos=${halos})`);
   }
+  parts.push(
+    `longTasks=${perfLongTaskCount}(max=${Math.round(perfLongTaskMaxMs)}ms,total=${Math.round(perfLongTaskTotalMs)}ms)`
+  );
   for (const [name, fn] of memoryCollectors.entries()) {
     try {
       const metrics = fn();
@@ -496,13 +549,16 @@ export function diagLog(
   const list = ensureLoaded();
   const nowMs = Date.now();
   const safeSummary = redactDiagText(summary).slice(0, 360);
+  const safeDetail = detail ? redactDiagText(detail).slice(0, 4000) : undefined;
   const foldKey = `${level}|${category}|${tag}|${normalizeSummaryForFoldKey(safeSummary)}`;
   if (
     lastFoldMeta &&
     lastFoldMeta.key === foldKey &&
     nowMs - lastFoldMeta.windowStartMs <= DUPLICATE_FOLD_WINDOW_MS &&
     list.length > 0 &&
-    list[0].id === lastFoldMeta.entryId
+    list[0].id === lastFoldMeta.entryId &&
+    // Keep distinct response evidence (ray, route, request stage) during a burst.
+    ((tag !== "SiteWindow" && ![403, 429].includes(meta?.status ?? 0)) || list[0].detail === safeDetail)
   ) {
     lastFoldMeta.count += 1;
     list[0] = {
@@ -520,7 +576,7 @@ export function diagLog(
     category,
     tag,
     summary: safeSummary,
-    detail: detail ? redactDiagText(detail).slice(0, 4000) : undefined,
+    detail: safeDetail,
     ...(meta?.method ? { method: meta.method.toUpperCase() } : {}),
     ...(meta?.path ? { path: redactDiagText(meta.path).slice(0, 260) } : {}),
     ...(typeof meta?.status === "number" ? { status: meta.status } : {}),
@@ -589,14 +645,24 @@ export async function fetchDiagRuntimeSnapshot(): Promise<DiagRuntimeSnapshot | 
   }
 }
 
+export const DIAGNOSTIC_RANGES = [
+  [0, "全部时间"], [1, "近 1 小时"], [6, "近 6 小时"], [24, "近 24 小时"],
+  [168, "近 7 天"], [720, "近 30 天"],
+] as const;
+export type DiagnosticHours = typeof DIAGNOSTIC_RANGES[number][0];
+
 export function buildDiagReport(
   appVersion: string,
   isAuthorized: boolean,
   category?: DiagCategory | "ALL",
   snapshot?: DiagRuntimeSnapshot | null,
-  username?: string | null
+  username?: string | null,
+  hours: DiagnosticHours = 0
 ): string {
-  const entries = getDiagEntries(category);
+  const now = Date.now();
+  const from = now - hours * 3_600_000;
+  const inRange = (ts: number | null) => !hours || (ts != null && ts >= from && ts <= now);
+  const entries = getDiagEntries(category).filter(e => inRange(Date.parse(e.timestampIso)));
   const warnCount = entries.filter((e) => e.level === "WARN").length;
   const errCount = entries.filter((e) => e.level === "ERROR").length;
   const sessionLabel = isAuthorized
@@ -662,6 +728,7 @@ export function buildDiagReport(
     headerLines.push(`Traffic(60s) : ${trafficSummary}`);
   }
   headerLines.push(
+    `Time range   : ${hours ? "last " + hours + "h" : "all retained"}`,
     `Entries      : ${entries.length} (filter=${category || "ALL"}, errors=${errCount}, warns=${warnCount})`,
     `Privacy      : All tokens, cookies, CSRF headers, emails, usernames, search queries and OTP payloads are automatically redacted.`,
     `========================================`,
@@ -669,7 +736,9 @@ export function buildDiagReport(
   );
 
   if (snapshot?.startupLog && (!category || category === "ALL" || category === "SYSTEM")) {
-    headerLines.push("Native startup", snapshot.startupLog.trimEnd(), "");
+    const startup = hours ? snapshot.startupLog.split(/\r?\n/)
+      .filter(line => inRange(Date.parse(line.split(" ", 1)[0]))).join("\n") : snapshot.startupLog.trimEnd();
+    if (startup) headerLines.push("Native startup", redactDiagText(startup), "");
   }
   if (snapshot?.nativeDiagRing && snapshot.nativeDiagRing.length > 0 && (!category || category === "ALL" || category === "SYSTEM" || category === "NETWORK")) {
     const mirroredKeys = new Set<string>();
@@ -680,6 +749,7 @@ export function buildDiagReport(
     const uniqueNativeLines = snapshot.nativeDiagRing.filter((rawLine) => {
       const safeLine = redactDiagText(rawLine);
       const parsed = parseNativeRingLine(safeLine);
+      if (!inRange(parsed?.tsMs ?? null)) return false;
       if (!parsed) return true;
       const key = `${parsed.level}|${parsed.category}|${parsed.tag}|${normalizeSummaryForFoldKey(parsed.summary)}`;
       return !mirroredKeys.has(key);
@@ -692,7 +762,7 @@ export function buildDiagReport(
       );
     }
   }
-  const breadcrumbs = ensureBreadcrumbsLoaded();
+  const breadcrumbs = ensureBreadcrumbsLoaded().filter(b => inRange(Date.parse(b.tsIso)));
   if (breadcrumbs.length > 0 && (!category || category === "ALL" || category === "SYSTEM")) {
     headerLines.push(
       `--- Recent Breadcrumbs (last ${breadcrumbs.length}) ---`,
@@ -712,15 +782,20 @@ export function buildDiagReport(
     })
     .join("\n\n");
 
-  return headerLines.join("\n") + (body || "(暂无运行日志记录)\n");
+  return redactLegacyHost(headerLines.join("\n") + (body || "(暂无运行日志记录)\n"));
 }
 
 export async function exportDiagLogToFile(
   appVersion: string,
   isAuthorized: boolean,
-  category?: DiagCategory | "ALL",
-  username?: string | null
+  _legacyCategory?: DiagCategory | "ALL",
+  username?: string | null,
+  hours: DiagnosticHours = 0
 ): Promise<string> {
+  return (await saveDiagnostics(appVersion, isAuthorized, username, hours)).path;
+}
+
+export async function saveDiagnostics(appVersion: string, isAuthorized: boolean, username?: string | null, hours: DiagnosticHours = 0) {
   await resolveRuntimeAppVersion();
   const snapshot = await fetchDiagRuntimeSnapshot();
   const now = new Date();
@@ -729,8 +804,9 @@ export async function exportDiagLogToFile(
     now.getHours()
   )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const fileName = `lindo-desktop-diagnostics-${stamp}.log`;
-  const content = buildDiagReport(appVersion, isAuthorized, category, snapshot, username);
-  return invoke<string>("export_diagnostic_log", { fileName, content });
+  const content = buildDiagReport(appVersion, isAuthorized, "ALL", snapshot, username, hours);
+  const path = await invoke<string>("export_diagnostic_log", { fileName, content });
+  return { path, content, fileName, generation: snapshot?.sessionGeneration };
 }
 
 export function recordErrorBoundaryCrash(

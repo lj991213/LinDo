@@ -407,6 +407,8 @@ async function main() {
   try {
     await send("Page.enable");
     await send("Runtime.enable");
+    await send("Network.enable");
+    await send("Network.setBlockedURLs", { urls: ["https://*"] });
     await send("Emulation.setDeviceMetricsOverride", {
       width: 1280,
       height: 820,
@@ -456,29 +458,53 @@ async function main() {
     await sleep(350);
     await savePng(send, "desktop-composer-image-and-attachment-buttons.png");
 
-    // Also capture a tight Retina crop around the composer toolbar so icons are crystal clear.
-    const toolbarRect = await evalJs(
-      send,
-      `(() => {
-        const imgBtn = document.querySelector('button[aria-label="上传图片"]');
-        const attBtn = document.querySelector('button[aria-label="上传附件"]');
-        if (!imgBtn || !attBtn) return null;
-        const bar = imgBtn.parentElement;
-        const r = bar.getBoundingClientRect();
-        const padX = 16, padY = 14;
-        return {
-          x: Math.max(0, Math.floor(r.left - padX)),
-          y: Math.max(0, Math.floor(r.top - padY)),
-          width: Math.min(1280, Math.ceil(r.width + padX * 2)),
-          height: Math.min(820, Math.ceil(r.height + padY * 2)),
-        };
-      })()`
-    );
-    if (toolbarRect && toolbarRect.width > 100 && toolbarRect.height > 20) {
-      await savePng(send, "desktop-composer-toolbar-crop.png", toolbarRect);
-    }
+    // A button can exist in the DOM but be unreachable without scrolling.
+    const checkTools = async (label) => {
+      const rect = await evalJs(send, `(() => {
+        const insert = document.querySelector('[role="group"][aria-label="插入内容"]');
+        const format = document.querySelector('[role="group"][aria-label="设置格式"]');
+        const image = insert?.querySelector('button[aria-label="上传图片"]');
+        const attachment = insert?.querySelector('button[aria-label="上传附件"]');
+        if (!image || !attachment || image.nextElementSibling !== attachment || !format) return null;
+        const first = insert.getBoundingClientRect();
+        const second = format.getBoundingClientRect();
+        if (first.bottom > second.top || !first.height || !second.height ||
+            [insert, format].some(row => row.scrollWidth > row.clientWidth + 1)) return null;
+        const r = insert.parentElement.getBoundingClientRect();
+        return { x: Math.floor(r.left), y: Math.floor(r.top),
+          width: Math.ceil(r.width), height: Math.ceil(r.height) };
+      })()`);
+      if (!rect || rect.width <= 100 || rect.height <= 20) {
+        throw new Error(label + " must show two rows with adjacent image and attachment controls");
+      }
+      return rect;
+    };
+    await savePng(send, "desktop-composer-toolbar-crop.png", await checkTools("Reply"));
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 320, height: 720, deviceScaleFactor: 2, mobile: false,
+    });
+    await waitForSelector(send, "innerWidth === 320", "narrow reply viewport");
+    // Let the bottom sheet finish reflowing after the reply snippet wraps.
+    await sleep(350);
+    await savePng(send, "desktop-composer-narrow.png", await checkTools("Narrow reply"));
 
-    // 3. Render Connect flip-card fixture with real LINUX_CONNECT_WEBKIT_FIX_CSS from platform_bridge.rs.
+    // Open the real PM editor in a fresh mocked session. Do not send anything.
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 1120, height: 780, deviceScaleFactor: 1, mobile: false,
+    });
+    await send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html` });
+    await waitForSelector(send, `!document.querySelector('[data-composer-sheet]')`, "reset composer");
+    for (const label of ["消息", "私信", "写私信"]) {
+      const button = `[...document.querySelectorAll('button')].find(b =>
+        b.textContent.trim() === '${label}' || b.getAttribute('aria-label') === '${label}')`;
+      await waitForSelector(send, button, label);
+      await evalJs(send, button + ".click()");
+    }
+    await waitForSelector(send, `document.querySelector('button[aria-label="上传附件"]')`, "PM attachments");
+    await checkTools("Private message");
+    await savePng(send, "desktop-pm.png");
+
+    // 4. Render Connect flip-card fixture with real LINUX_CONNECT_WEBKIT_FIX_CSS from platform_bridge.rs.
     await send("Emulation.setDeviceMetricsOverride", {
       width: 960,
       height: 240,

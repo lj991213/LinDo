@@ -1,5 +1,7 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.BARE_FEATURE
+import do_.linux.lindo.core.links.resolveFeature
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,7 +12,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.input.*
@@ -23,6 +26,7 @@ import do_.linux.lindo.core.compose.expandForumTemplate
 import do_.linux.lindo.core.network.*
 import do_.linux.lindo.core.render.PostBlockNode
 import do_.linux.lindo.ui.components.LinDoIcons
+import kotlinx.coroutines.launch
 
 internal fun TextFieldValue.chatInsert(text: String, end: String = "", placeholder: String = ""): TextFieldValue {
     val start = selection.min
@@ -37,7 +41,7 @@ internal fun TextFieldValue.chatInsert(text: String, end: String = "", placehold
     return TextFieldValue(this.text.replaceRange(start, stop, text + content + end), TextRange(index, index + content.length))
 }
 
-private val marks = Regex("""\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*[^*\n]+\*(?!\*)|\[[^\]\n]+\]\(https?://[^\s()]+\)""")
+private val marks = Regex("""\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|(?<!\*)\*[^*\n]+\*(?!\*)|\[[^\]\n]+\]\((?:https?://|#lindo-go-|lindo://go/)[^\s()]+\)|$BARE_FEATURE""")
 
 private val dateTag = Regex("""\[date=(\d{4}-\d\d-\d\d)(?: time=(\d\d:\d\d):00)? timezone="([^"]{1,80})"\]""")
 internal fun chatDisplay(raw: String, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): AnnotatedString {
@@ -73,22 +77,36 @@ internal object ChatRichText : VisualTransformation {
         }
         for (match in marks.findAll(raw)) {
             val token = match.value
-            val inset = if (token.startsWith("**") || token.startsWith("~~")) 2 else 1
+            val bare = token.startsWith("lindo://go/")
+            val href = when {
+                bare -> token
+                token.startsWith("[") -> token.substringAfter("](").dropLast(1)
+                else -> null
+            }
+            val link = href?.let { resolveFeature(it)?.anchor ?: it.takeIf { value ->
+                value.startsWith("https://") || value.startsWith("http://")
+            } }
+            if (href != null && link == null) continue
+            val inset = when {
+                bare -> 0
+                token.startsWith("**") || token.startsWith("~~") -> 2
+                else -> 1
+            }
             val end = match.range.last + 1
             val style = when {
                 token.startsWith("**") -> SpanStyle(fontWeight = FontWeight.Bold)
                 token.startsWith("~~") -> SpanStyle(textDecoration = TextDecoration.LineThrough)
                 token.startsWith("`") -> SpanStyle(fontFamily = FontFamily.Monospace)
-                token.startsWith("[") -> SpanStyle(textDecoration = TextDecoration.Underline)
+                link != null -> SpanStyle(textDecoration = TextDecoration.Underline)
                 else -> SpanStyle(fontStyle = FontStyle.Italic)
             }
             consume(match.range.first, true)
             consume(match.range.first + inset, false)
-            if (token.startsWith("[")) result.pushLink(LinkAnnotation.Url(token.substringAfter("](").dropLast(1)))
+            if (link != null) result.pushLink(LinkAnnotation.Url(link))
             result.pushStyle(style)
             consume(if (token.startsWith("[")) match.range.first + token.indexOf(']') else end - inset, true)
             result.pop()
-            if (token.startsWith("[")) result.pop()
+            if (link != null) result.pop()
             consume(end, false)
         }
         consume(raw.length, true)
@@ -123,11 +141,11 @@ internal fun ChatFormatBar(value: TextFieldValue, enabled: Boolean, edit: (TextF
     }
 }
 
-internal enum class ChatTool { MENU, DATE, TEMPLATE }
+internal enum class ChatTool { MENU, DATE, TEMPLATE, FEATURE }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> Unit, insert: (String) -> Unit) {
+internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, selected: String = "", pick: () -> Unit, insert: (String) -> Unit) {
     val state = timeline.state
     val p = LocalPalette.current
     val id = timeline.id
@@ -143,6 +161,7 @@ internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> U
             Text(when (tool) {
                 ChatTool.MENU -> "聊天工具"
                 ChatTool.DATE -> "插入日期/时间"
+                ChatTool.FEATURE -> "插入功能链接"
                 ChatTool.TEMPLATE -> "插入模板"
             }, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             IconButton(onClick = close) { Icon(LinDoIcons.Close, "关闭聊天工具", Modifier.size(18.dp)) }
@@ -159,11 +178,13 @@ internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> U
                 }
                 entry("附加文件", LinDoIcons.Paperclip, !state.paused && !timeline.uploading && state.attachments[id] == null) { close(); pick() }
                 entry("插入日期/时间", LinDoIcons.Calendar) { timeline.tool = ChatTool.DATE }
+                entry("插入功能链接", LinDoIcons.Link) { timeline.tool = ChatTool.FEATURE }
                 entry("插入模板", LinDoIcons.FileText, !state.paused || state.chatTemplates != null) { timeline.tool = ChatTool.TEMPLATE }
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), .5.dp, p.hairline)
                 SettingsToggleRow(LinDoIcons.Edit, "富文本", state.chatRich) { state.chatRich = it }
                 SettingsToggleRow(LinDoIcons.Sliders, "格式工具栏", state.chatBar) { state.chatBar = it }
             }
+            ChatTool.FEATURE -> FeaturePicker(selected, insert)
             ChatTool.DATE -> Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
                 ForumInsertionPanel(WorkbenchSubPanel.DATE_TIME, "", context, {}, { date, _ -> insert(date) })
             }
@@ -185,36 +206,124 @@ internal fun ChatToolSheet(timeline: ChatTimeline, tool: ChatTool, pick: () -> U
 }
 
 @Composable
-internal fun ChatUploadStrip(timeline: ChatTimeline) {
+internal fun ChatUploadStrip(timeline: ChatTimeline, onVerify: () -> Unit = {}) {
     val file = timeline.state.attachments[timeline.id]
     val problem = timeline.uploadError
-    if (!timeline.uploading && file == null && problem == null) return
+    val pending = timeline.pendingUpload
+    if (!timeline.uploading && file == null && problem == null && pending == null) return
     val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
+    val needsVerify = timeline.uploadVerifyRequired || NetworkPolicyEngine.verifyAttentionNeeded
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (timeline.uploading) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp, color = p.brandGold)
         else Icon(LinDoIcons.Paperclip, null, Modifier.size(17.dp), p.inkSecondary)
-        Text(problem ?: file?.name ?: "正在上传…", modifier = Modifier.weight(1f).padding(vertical = 12.dp),
-            color = p.inkSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(problem ?: file?.name ?: pending?.name ?: "正在上传…", modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+            color = p.inkSecondary, fontSize = 13.sp, maxLines = if (problem != null) 4 else 1, overflow = TextOverflow.Ellipsis)
+        if (!timeline.uploading && problem != null && needsVerify) {
+            TextButton(onClick = onVerify) {
+                Text("去验证", color = p.accent, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        if (!timeline.uploading && pending != null && !needsVerify) {
+            TextButton(
+                enabled = !timeline.state.paused && !timeline.state.writing,
+                onClick = { scope.launch { timeline.retryPendingUpload() } }
+            ) {
+                Text("重试上传", color = p.accent, fontWeight = FontWeight.SemiBold)
+            }
+        }
         if (!timeline.uploading) IconButton(enabled = !timeline.state.writing, onClick = {
             timeline.uploadError = null
+            timeline.uploadVerifyRequired = false
+            timeline.pendingUpload = null
             timeline.state.attachments.remove(timeline.id)
         }) { Icon(LinDoIcons.Close, if (file != null) "移除附件" else "关闭上传提示", Modifier.size(16.dp), p.inkSecondary) }
     }
 }
 
 @Composable
-internal fun ChatFile(file: ChatAttachment) {
+internal fun ChatFile(file: ChatAttachment, openUrl: (String) -> Unit) {
     val p = LocalPalette.current
-    val handler = LocalUriHandler.current
+    val shape = RoundedCornerShape(if (p.isLightweight) 4.dp else 8.dp)
     var show by remember(file) { mutableStateOf(false) }
-    val open = { url: String -> runCatching { handler.openUri(url) }; Unit }
-    Column(Modifier.clip(RoundedCornerShape(8.dp)).clickable { if (file.image) show = true else open(file.url) }) {
-        if (file.image) AsyncImage(file.url, "预览图片", Modifier.widthIn(max = 184.dp).heightIn(max = 168.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(LinDoIcons.Paperclip, null, Modifier.size(14.dp), p.inkSecondary)
-            Text(file.name, Modifier.padding(5.dp), color = p.inkSecondary, maxLines = 1, fontSize = 13.sp, overflow = TextOverflow.Ellipsis)
+    if (file.image) {
+        ChatImageAttachment(file, shape, onPreview = { show = true })
+    } else {
+        Row(
+            modifier = Modifier
+                .clip(shape)
+                .background(p.inkPrimary.copy(alpha = .05f))
+                .border(0.5.dp, p.hairline, shape)
+                .clickable(onClickLabel = "打开附件 ${file.name}") { openUrl(file.url) }
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(LinDoIcons.Paperclip, null, Modifier.size(15.dp), p.accent)
+            Text(file.name, color = p.inkPrimary, maxLines = 1, fontSize = 13.sp, overflow = TextOverflow.Ellipsis)
         }
     }
-    if (show) PostImageLightboxDialog(PostBlockNode.ImageGallery(listOf(file.url)), 0, open) { show = false }
+    if (show) PostImageLightboxDialog(PostBlockNode.ImageGallery(listOf(file.url)), 0, openUrl) { show = false }
+}
+
+@Composable
+private fun ChatImageAttachment(file: ChatAttachment, shape: RoundedCornerShape, onPreview: () -> Unit) {
+    val p = LocalPalette.current
+    var loaded by remember(file.previewUrl) { mutableStateOf(false) }
+    var failed by remember(file.previewUrl) { mutableStateOf(false) }
+    var retryTick by remember(file.previewUrl) { mutableIntStateOf(0) }
+    Column(
+        modifier = Modifier
+            .clip(shape)
+            .background(p.subtleSurface)
+            .border(0.5.dp, p.hairline, shape)
+            .clickable(onClickLabel = if (failed) "重试加载图片" else "预览图片") {
+                if (failed) {
+                    failed = false
+                    loaded = false
+                    retryTick++
+                } else {
+                    onPreview()
+                }
+            }
+    ) {
+        Box(
+            modifier = Modifier.widthIn(min = 128.dp, max = 216.dp).heightIn(min = 96.dp, max = 188.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!loaded && !failed && !LocalInspectionMode.current) {
+                Icon(LinDoIcons.Paperclip, null, Modifier.size(20.dp), p.inkTertiary)
+            }
+            if (!failed) {
+                key(retryTick) {
+                    AsyncImage(
+                        model = file.previewUrl,
+                        contentDescription = "预览图片",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.widthIn(min = 128.dp, max = 216.dp).heightIn(min = 96.dp, max = 188.dp),
+                        onSuccess = { loaded = true; failed = false },
+                        onError = { failed = true }
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(LinDoIcons.Refresh, null, Modifier.size(18.dp), p.inkSecondary)
+                    Text("图片加载失败，点击重试", color = p.inkSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(LinDoIcons.Paperclip, null, Modifier.size(13.dp), p.inkSecondary)
+            Text(file.name, color = p.inkSecondary, maxLines = 1, fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }

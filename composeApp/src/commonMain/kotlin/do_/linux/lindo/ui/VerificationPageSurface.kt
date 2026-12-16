@@ -59,6 +59,7 @@ internal object VerificationModalTestTags {
     const val HIDE_KEYBOARD_BUTTON = "verify_modal_hide_keyboard_button"
     const val RECOVERY_FOOTER = "verify_modal_recovery_footer"
     const val RECOVERY_RELOAD_BUTTON = "verify_modal_recovery_reload_button"
+    const val RECOVERY_SWITCH_NETWORK_BUTTON = "verify_modal_recovery_switch_network_button"
     const val ERROR_OVERLAY = "verify_modal_error_overlay"
     const val CIRCUIT_BREAKER_DEEP_RESET_DIALOG = "verify_modal_deep_reset_dialog"
 }
@@ -220,8 +221,10 @@ internal fun VerificationPageSurface(
                 .widthIn(max = VERIFICATION_CARD_MAX_WIDTH_DP.dp)
                 .fillMaxWidth()
                 .height(cardHeight)
+                // Use 0.01f instead of 0f so Android HWUI does not cull AwContents.onDraw
+                // and stall Cloudflare Turnstile's WebGL/Canvas PoW during the first 1,200ms.
                 .then(if (expandPending == null) Modifier.testTag(VerificationModalTestTags.CARD)
-                      else Modifier.alpha(0f).clearAndSetSemantics {})
+                      else Modifier.alpha(0.01f).clearAndSetSemantics {})
                 .then(
                     if (cornerRadius > 0.dp) {
                         Modifier.shadow(
@@ -293,6 +296,9 @@ internal fun VerificationModalScaffold(
     onOpenExternal: (() -> Unit)? = null,
     expandPending: (() -> Unit)? = null,
     showRecoveryHint: Boolean = false,
+    echDirectActive: Boolean = false,
+    vpnActive: Boolean = false,
+    onSwitchToSystemNetwork: (() -> Unit)? = null,
     errorMessage: String? = null,
     errorPrimaryLabel: String = "重新加载",
     onErrorPrimaryAction: (() -> Unit)? = null,
@@ -300,6 +306,7 @@ internal fun VerificationModalScaffold(
     onErrorSecondaryAction: (() -> Unit)? = null,
     onReload: () -> Unit,
     onDismiss: () -> Unit,
+    reloadEnabled: Boolean = true,
     topBarAction: (@Composable RowScope.() -> Unit)? = null,
     headerExtraContent: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable () -> Unit
@@ -331,6 +338,7 @@ internal fun VerificationModalScaffold(
                 onOpenExternal = onOpenExternal,
                 onReload = onReload,
                 onDismiss = onDismiss,
+                reloadEnabled = reloadEnabled,
                 extraAction = topBarAction
             )
             if (!verifying) {
@@ -408,7 +416,12 @@ internal fun VerificationModalScaffold(
                 enter = if (animations) expandVertically(expandFrom = Alignment.Bottom) + fadeIn() else EnterTransition.None,
                 exit = if (animations) shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut() else ExitTransition.None
             ) {
-                VerificationRecoveryFooter(onReload = onReload)
+                VerificationRecoveryFooter(
+                    onReload = onReload,
+                    echDirectActive = echDirectActive,
+                    vpnActive = vpnActive,
+                    onSwitchToSystemNetwork = onSwitchToSystemNetwork
+                )
             }
         }
     }
@@ -425,6 +438,7 @@ internal fun WebModalTopBar(
     onOpenExternal: (() -> Unit)? = null,
     onReload: () -> Unit,
     onDismiss: () -> Unit,
+    reloadEnabled: Boolean = true,
     extraAction: (@Composable RowScope.() -> Unit)? = null
 ) {
     val palette = LocalPalette.current
@@ -475,6 +489,7 @@ internal fun WebModalTopBar(
             }
             IconButton(
                 onClick = onReload,
+                enabled = reloadEnabled,
                 modifier = Modifier
                     .size(44.dp)
                     .testTag(VerificationModalTestTags.REFRESH_BUTTON)
@@ -483,7 +498,7 @@ internal fun WebModalTopBar(
                     imageVector = LinDoIcons.Refresh,
                     contentDescription = "重新加载",
                     modifier = Modifier.size(17.dp),
-                    tint = palette.inkSecondary
+                    tint = if (reloadEnabled) palette.inkSecondary else palette.inkSecondary.copy(alpha = .38f)
                 )
             }
             IconButton(
@@ -585,10 +600,21 @@ internal fun WebModalTopBar(
 @Composable
 internal fun VerificationRecoveryFooter(
     onReload: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    echDirectActive: Boolean = false,
+    vpnActive: Boolean = false,
+    onSwitchToSystemNetwork: (() -> Unit)? = null
 ) {
     val palette = LocalPalette.current
     val footerBg = if (palette.isDark) palette.tonalPill.copy(alpha = 0.55f) else palette.subtleSurface
+    // Only expose "切换系统网络" when a VPN or upstream Fake-IP/proxy tunnel is actually present;
+    // without a tunnel, switching to system_default shuts down ECH+DoH and blackholes domestic users.
+    val canSwitchSystem = echDirectActive && vpnActive && onSwitchToSystemNetwork != null
+    val hintText = when {
+        canSwitchSystem -> "加载较慢？可切换系统网络或重试"
+        vpnActive -> "验证无响应？请确认 linux.do 与 challenges.cloudflare.com 走同一节点"
+        else -> "加载较慢？可重试验证"
+    }
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
         Row(
@@ -601,13 +627,30 @@ internal fun VerificationRecoveryFooter(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "加载较慢？可重试验证",
+                text = hintText,
                 fontSize = 12.sp,
                 color = palette.inkSecondary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            if (canSwitchSystem) {
+                TextButton(
+                    onClick = onSwitchToSystemNetwork!!,
+                    modifier = Modifier
+                        .heightIn(min = 38.dp)
+                        .testTag(VerificationModalTestTags.RECOVERY_SWITCH_NETWORK_BUTTON),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "切换系统网络",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.brandGold,
+                        maxLines = 1
+                    )
+                }
+            }
             TextButton(
                 onClick = onReload,
                 modifier = Modifier

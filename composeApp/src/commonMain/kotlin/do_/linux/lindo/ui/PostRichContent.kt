@@ -1,5 +1,6 @@
 package do_.linux.lindo.ui
 
+import do_.linux.lindo.core.links.resolveFeature
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -125,6 +126,11 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
     val inQuote = LocalInQuoteBlock.current
     val findQuery = LocalInTopicFindQuery.current
     val onOpenFootnote = LocalOnOpenFootnote.current
+    val readerStyle = LocalImmersiveReaderStyle.current
+    val resolvedBodyFontFamily = readerStyle.resolvedFontFamily
+    val sizeDelta = readerStyle.fontSizeDeltaSp
+    val resolvedFontSize = ((if (heading) 17f else 16f) + sizeDelta).coerceIn(12f, 28f).sp
+    val resolvedLineHeight = (25f + sizeDelta * 1.55f).coerceIn(19f, 44f).sp
     val highlightBg = if (palette.isDark) Color(0x66FBBF24) else Color(0xAAFEF08A)
     val highlightFg = if (palette.isDark) Color(0xFFFFFFFF) else Color(0xFF1C1917)
     val baseTextColor = when {
@@ -148,8 +154,9 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
             Text(
                 plain.text,
                 color = baseTextColor,
-                fontSize = if (heading) 17.sp else 16.sp,
-                lineHeight = 25.sp,
+                fontSize = resolvedFontSize,
+                lineHeight = resolvedLineHeight,
+                fontFamily = resolvedBodyFontFamily,
                 letterSpacing = bodyLetterSpacing,
                 fontWeight = if (heading) FontWeight.SemiBold else null,
                 onTextLayout = { plainLayoutResult = it }
@@ -160,7 +167,8 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
     val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val clipboard = LocalClipboardManager.current
     var unavailableMailLink by remember { mutableStateOf<String?>(null) }
-    val baseAnnotated = remember(rich, palette, inQuote, onOpenLink, uriHandler, onOpenFootnote) {
+    val featureOpen = LocalFeatureOpen.current
+    val baseAnnotated = remember(rich, palette, inQuote, onOpenLink, uriHandler, onOpenFootnote, featureOpen) {
         buildAnnotatedString {
             for ((index, run) in rich.runs.withIndex()) {
                 val customFgColor = run.colorHex?.let { hex ->
@@ -187,7 +195,9 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
                 if (run.href != null) pushLink(LinkAnnotation.Clickable(run.href,
                     TextLinkStyles(SpanStyle(color = if (customFgColor != Color.Unspecified) customFgColor else palette.activeChipText, textDecoration = TextDecoration.Underline)),
                     linkInteractionListener = {
+                        val target = resolveFeature(run.href)
                         when {
+                            target != null -> featureOpen(target)
                             run.href.startsWith("#") -> {
                                 onOpenFootnote?.invoke(run.href)
                             }
@@ -242,8 +252,9 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
             annotated,
             inlineContent = inlineImages,
             color = baseTextColor,
-            fontSize = if (heading) 17.sp else 16.sp,
-            lineHeight = 25.sp,
+            fontSize = resolvedFontSize,
+            lineHeight = resolvedLineHeight,
+            fontFamily = resolvedBodyFontFamily,
             letterSpacing = bodyLetterSpacing,
             onTextLayout = { richLayoutResult = it }
         )
@@ -665,7 +676,7 @@ private fun PostRichContentBody(
                                                 expandingFull = true
                                                 quoteScope.launch {
                                                     val fullPost = runCatching {
-                                                        LinuxDoRepository.fetchPostByNumber(node.topicId!!, quoteFloorNum!!)
+                                                        LinuxDoRepository.fetchPostByNumber(node.topicId!!, quoteFloorNum!!, background = false)
                                                     }.getOrNull()
                                                     if (fullPost != null && fullPost.cookedHtml.isNotBlank()) {
                                                         expandedFullNodes = DiscourseAstParser.parseOrGetCached(fullPost.id, fullPost.cookedHtml)
@@ -1349,7 +1360,7 @@ private fun PostRichContentBody(
                     }
                 }
                 val calloutShape = if (palette.isLightweight) RectangleShape else RoundedCornerShape(10.dp)
-                val effectiveCalloutAccent = if (palette.isLightweight) palette.inkPrimary else accentColor
+                val effectiveCalloutAccent = accentColor
                 val effectiveCalloutBg = if (palette.isLightweight) palette.feedSurface else accentColor.copy(alpha = if (palette.isDark) 0.08f else 0.06f)
                 val effectiveCalloutBorder = if (palette.isLightweight) palette.hairline else accentColor.copy(alpha = 0.35f)
                 Column(

@@ -31,9 +31,11 @@ object CfClearanceAuthority {
     var incumbent: String? = null
         private set
 
-    @Volatile
-    var challenged: String? = null
-        private set
+    private val challengedValues = LinkedHashSet<String>()
+    private val hardChallengedValues = LinkedHashSet<String>()
+
+    val challenged: String?
+        @Synchronized get() = challengedValues.lastOrNull()
 
     @Volatile
     var updatedAtEpochMs: Long = 0L
@@ -53,13 +55,13 @@ object CfClearanceAuthority {
     fun isChallenged(value: String?): Boolean {
         val clean = value?.trim().orEmpty()
         if (clean.isEmpty()) return false
-        return clean == challenged
+        return clean in challengedValues
     }
 
     @Synchronized
     fun hasHealthyIncumbent(): Boolean {
         val inc = incumbent?.trim().orEmpty()
-        return inc.isNotEmpty() && inc != challenged
+        return inc.isNotEmpty() && inc !in challengedValues
     }
 
     @Synchronized
@@ -116,7 +118,7 @@ object CfClearanceAuthority {
     }
 
     @Synchronized
-    fun noteChallenged(carriedValue: String? = null) {
+    fun noteChallenged(carriedValue: String? = null, soft429: Boolean = false) {
         val target = carriedValue?.trim()?.takeIf { it.isNotEmpty() } ?: incumbent
         if (!target.isNullOrEmpty()) {
             if (incumbent == target) {
@@ -126,8 +128,44 @@ object CfClearanceAuthority {
                 lastVerifyRotatedValue = null
                 lastVerifyRotatedAtEpochMs = 0L
             }
-            challenged = target
+            // Keep a small bounded active-round set (max 4 variants, cleared completely on verified
+            // rotation or reset) so dual host-only / domain cf_clearance variants don't overwrite each other.
+            challengedValues.remove(target)
+            challengedValues.add(target)
+            if (!soft429) {
+                hardChallengedValues.remove(target)
+                hardChallengedValues.add(target)
+            }
+            while (challengedValues.size > 4) {
+                val oldest = challengedValues.firstOrNull() ?: break
+                challengedValues.remove(oldest)
+                hardChallengedValues.remove(oldest)
+            }
         }
+    }
+
+    /**
+     * Rehabilitates clearances that were ONLY soft-marked by repeated challenge-429 hits once the
+     * exact challenged foreground read (or a foreground write) genuinely succeeds with 2xx.
+     * Never clears any hard 403/503 challenged clearance.
+     */
+    @Synchronized
+    fun rehabilitateSoft429IfConfirmed(
+        healthyValue: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val clean = healthyValue?.trim().orEmpty()
+        if (hardChallengedValues.isNotEmpty() || (clean.isNotEmpty() && clean in hardChallengedValues)) {
+            return false
+        }
+        val removedAny = challengedValues.isNotEmpty()
+        if (removedAny) {
+            challengedValues.clear()
+        }
+        if (clean.isNotEmpty()) {
+            confirmHealthy(clean, nowMs)
+        }
+        return removedAny
     }
 
     /**
@@ -194,11 +232,12 @@ object CfClearanceAuthority {
         if (verified && cleaned.isNotEmpty()) {
             val rotated = unchallenged.lastOrNull { it != incumbent }
                 ?: unchallenged.lastOrNull()
-                ?: cleaned.lastOrNull { it != challenged }
+                ?: cleaned.lastOrNull { it !in challengedValues }
             if (rotated != null) {
                 if (incumbent != rotated) totalRotations += 1
                 incumbent = rotated
-                challenged = null
+                challengedValues.clear()
+                hardChallengedValues.clear()
                 updatedAtEpochMs = nowMs
                 return rotated
             }
@@ -241,7 +280,8 @@ object CfClearanceAuthority {
     @Synchronized
     fun reset() {
         incumbent = null
-        challenged = null
+        challengedValues.clear()
+        hardChallengedValues.clear()
         updatedAtEpochMs = 0L
         totalRotations = 0
         lastVerifyRotatedValue = null

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const { listeners, invokeMock } = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
@@ -26,7 +26,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 
 import { App } from "../App";
 import { HomeFeedPane } from "../components/HomeFeedPane";
-import { MessagesView } from "../components/SecondaryScreens";
+import { MessagesView, NetworkRoutingSetting } from "../components/SecondaryScreens";
 import { TopicReaderPane } from "../components/TopicReaderPane";
 import { clearTopicDetailCache, fetchPostReplies, fetchTopicDetail, fetchTopicFeed, markManualRetryIntent, SiteError, testForumConnection } from "../lib/api";
 import { shouldOfferManualVerifyEscape } from "../lib/verificationStatus";
@@ -35,7 +35,7 @@ import type { PostItemModel, TopicDetailModel, TopicSummary, UserProfile } from 
 it("tests the selected route with one foreground read and reports the HTTP result without opening verification", async () => {
   invokeMock.mockReset();
   invokeMock.mockResolvedValue({ status: 403, isChallenge: true, body: "challenge" });
-  await expect(testForumConnection()).resolves.toBe("站点已响应 · HTTP 403 · 当前请求需要验证");
+  await expect(testForumConnection()).resolves.toEqual({status:403,challenge:true,deferred:false});
   expect(invokeMock).toHaveBeenCalledTimes(1);
   expect(invokeMock).toHaveBeenCalledWith("site_request", expect.objectContaining({
     url: "https://linux.do/about.json",
@@ -172,6 +172,38 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
     }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("keeps route feedback local and never clears memory without confirmation", async () => {
+    let finish!: (v: unknown) => void;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_ech_status") return { mode: "smart_auto", statusSubtitle: "旧的状态说明" };
+      if (cmd === "site_request") return new Promise(resolve => { finish = resolve; });
+    });
+    const host = mount(React.createElement(NetworkRoutingSetting, { mode:"smart_auto", onSelect:vi.fn(), initiallyOpen:true }));
+    await flushMicrotasks();
+    expect(host.textContent).not.toContain("网络设置");
+    expect(invokeMock.mock.calls.filter(([s]) => s === "site_request")).toHaveLength(0);
+    expect(host.textContent).not.toContain("旧的状态说明");
+    expect(host.textContent).not.toContain("24 小时");
+    expect(host.querySelectorAll("[role=radio]")).toHaveLength(2);
+    const probe = host.querySelector<HTMLButtonElement>(".lindo-route-test")!;
+    const clear = host.querySelector<HTMLButtonElement>(".lindo-route-clear")!;
+    act(() => {probe.click(); probe.click();});
+    await flushMicrotasks();
+    expect(probe.textContent).toBe("测试中");
+    expect(clear.disabled).toBe(true);
+    expect(invokeMock.mock.calls.filter(([s])=>s==="site_request")).toHaveLength(1);
+    await act(async () => finish({status:429,body:"{}",isChallenge:true}));
+    expect(probe.textContent).toBe("需要验证");
+    act(()=>clear.click());
+    expect(invokeMock).not.toHaveBeenCalledWith("clear_network_memory");
+    act(()=>probe.click());
+    expect(probe.textContent).toBe("测试连接");
+    act(()=>clear.click());
+    await act(async()=>clear.click());
+    expect(probe.textContent).toBe("已清除记忆");
+    expect(invokeMock.mock.calls.filter(([s])=>s==="clear_network_memory")).toHaveLength(1);
   });
 
   it("classifies HTML challenge-429 without Retry-After as verifiable escape while keeping Discourse JSON 429 pure rate-limit", async () => {
@@ -401,6 +433,56 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
     );
     expect(feedButtons).toContain("去验证");
     expect(feedButtons).toContain("重试");
+  });
+
+  it.each([true, false])("returns a guest to the requested floor after login only if the same post exists (%s)", async exists => {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    // jsdom does not implement scrolling. Only the targeted floor and editor are asserted here.
+    if (!HTMLElement.prototype.scrollIntoView) {
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {value: vi.fn(), configurable:true});
+      onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype,"scrollIntoView"); });
+    }
+    let authorized = false;
+    const topicId = exists ? 908126 : 908127;
+    const calls: string[] = [];
+    const topic = { id: topicId, title:"登录后回到本楼", posts_count:5 };
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "bootstrap_state") return {platform:"windows",isAuthorized:authorized,state:{currentUser:authorized ? CURRENT_USER : null}};
+      if (cmd === "site_verify") { authorized = true; return true; }
+      if (cmd !== "site_request") return {};
+      calls.push(args.method+" "+args.url);
+      const path = new URL(args.url).pathname;
+      const posts = [1,5].map(floor => ({
+        id: (authorized && !exists && floor===5 ? 300 : 100) + floor, post_number:floor, username:"author",
+        cooked:"<p>测试回复</p>",created_at:"2026-12-04T00:00:00Z",
+      }));
+      const data = path === "/latest.json" ? {topic_list:{topics:[topic]}} :
+        path.startsWith("/t/"+topicId) ? {...topic,post_stream:{stream:posts.map(p=>p.id),posts}} : {};
+      return {status:200,body:JSON.stringify(data)};
+    });
+    const node = mount(React.createElement(App));
+    await flushMicrotasks(6);
+    const button = (text:string) => Array.from(node.querySelectorAll("button")).find(b=>b.textContent?.trim()===text)!;
+    await act(async () => button("先逛逛").click());
+    await flushMicrotasks(6);
+    await act(async () => node.querySelector<HTMLElement>(`[data-topic-id="${topicId}"]`)!.click());
+    await flushMicrotasks(6);
+    const reply = () => node.querySelector<HTMLButtonElement>('button[title="回复 #5 楼"]')!;
+    await act(async () => reply().click());
+    expect(node.textContent).toContain("登录后回复 5 楼");
+    await act(async () => button("继续以游客浏览").click());
+    expect(reply()).toBeTruthy();
+    expect(calls.some(c=>c.includes("track_visit=true"))).toBe(false);
+    await act(async () => reply().click());
+    await act(async () => button("使用 Linuxdo 登录").click());
+    await flushMicrotasks(8);
+    const editor = node.querySelector("textarea");
+    expect(Boolean(editor)).toBe(exists);
+    if (!exists) expect(node.textContent).toContain("暂时无法回复原楼层");
+    await act(async () => listeners.get("lindo://state-updated")?.({payload:null}));
+    await flushMicrotasks(5);
+    expect(node.querySelector("textarea")).toBe(editor);
+    expect(calls.some(c=>/^POST .*\/posts/.test(c))).toBe(false);
   });
 
   it("keeps the open reply, its local slot and pending attachments when retargeting another floor", async () => {

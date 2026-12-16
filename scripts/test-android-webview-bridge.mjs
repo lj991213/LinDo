@@ -322,3 +322,124 @@ test('Cloudflare 403 challenge on /session/csrf.json never poisons foreground Li
   assert.equal(env.results[1].status, 403);
   assert.equal(env.results[1].cfMitigated, 'challenge');
 });
+
+for (const blockedAt of ['csrf', 'target']) {
+  test('multipart challenge identifies ' + blockedAt + ' without replaying the upload', async () => {
+    const source = readFileSync(
+      new URL('../composeApp/src/androidMain/kotlin/do_/linux/lindo/MainActivity.kt', import.meta.url), 'utf8'
+    );
+    const js = source.split('private suspend fun uploadOnce(')[1].split('val jsCode = """')[1]
+      .split('""".trimIndent()')[0]
+      .replaceAll('$reqIdQuoted', '"test-id"')
+      .replaceAll('$uploadTypeQuoted', '"composer"')
+      .replaceAll('$hasBrowserSessionCookie', 'true')
+      .replace(/\$\{JSONObject.quote\((\w+)\)\}/g, (_, key) => JSON.stringify({
+        fileName: 'test.txt', mimeType: 'text/plain', initialCachedCsrf: '', currentCsrfOwner: 'test'
+      }[key]));
+    const paths = [];
+    const results = [];
+    const env = vm.createContext({
+      AbortController, Blob, FormData, atob, setTimeout, clearTimeout,
+      location: { origin: 'https://linux.do' }, document: { querySelector: () => null },
+      LinDoJsBridge: {
+        getUploadByteLength: () => 1, readUploadChunkBase64: () => 'AA==',
+        onHttpResultDiag: (...args) => results.push(args),
+        onHttpResultWithRetryAfter: (...args) => results.push(args)
+      },
+      fetch: async (url) => {
+        paths.push(new URL(url).pathname);
+        if (paths.length === 1 && blockedAt === 'target') return Response.json({ csrf: 'fixture' });
+        return new Response('<html>Just a moment...</html>', {
+          status: 429, headers: { 'cf-mitigated': 'challenge', 'cf-ray': 'fixture-ray', server: 'cloudflare', 'X-RateLimit-Reset': '17' }
+        });
+      }
+    });
+    env.window = env;
+    await vm.runInContext(js, env);
+    assert.deepEqual(paths, blockedAt === 'csrf' ? ['/session/csrf.json'] : ['/session/csrf.json', '/uploads.json']);
+    assert.equal(results.length, 1);
+    assert.equal(results[0][1], 429);
+    assert.equal(results[0][3], 'challenge');
+    assert.equal(results[0][9], blockedAt);
+    assert.equal(results[0][10], blockedAt === 'target');
+    assert.equal(results[0][6], 'fixture-ray');
+    assert.equal(results[0][11], '17');
+  });
+}
+
+for (const status of [429, 403]) {
+  test("concurrent writes share a single failed CSRF request, HTTP " + status, async () => {
+    const env = createBridgeEnv({fetchImpl: async () => new Response("blocked", {
+      status, headers: status === 429 ? { "Retry-After":"8" } : {"cf-mitigated":"challenge"}
+    })});
+    const calls = [];
+    env.context.LinDoJsBridge.onHttpResultDiag = (...args) => calls.push(args);
+    for (const reqId of ["one","two","three"]) {
+      env.dispatch({reqId, method:"POST", url:"https://linux.do/chat/7.json"});
+    }
+    await env.advanceTime(100);
+    assert.equal(env.fetchCalls.length,1);
+    assert.equal(calls.length,3);
+    assert.equal(calls.filter(c=>c[8]==="shared").length,2);
+    for (const result of calls) {
+      assert.equal(result[1],status);
+      assert.equal(result[9],"csrf");
+      assert.equal(result[10],false);
+      assert.equal(result[status === 429 ? 4 : 3], status === 429 ? "8" : "challenge");
+    }
+  });
+}
+
+test("shared CSRF success dispatches each distinct operation once", async () => {
+  const env = createBridgeEnv({fetchImpl: async url =>
+    Response.json(url.endsWith("/session/csrf.json") ? {csrf:"fixture"} : {message_id:5})});
+  for (const id of [7,8]) {
+    env.dispatch({reqId:String(id), method:"POST", url:"https://linux.do/chat/"+id+".json"});
+  }
+  await env.advanceTime(100);
+  assert.deepEqual(env.fetchCalls.map(c=>new URL(c.url).pathname).sort(),
+    ["/chat/7.json","/chat/8.json","/session/csrf.json"]);
+  assert.deepEqual(env.results.map(c=>c.status),[200,200]);
+});
+
+test("a late CSRF refresh from a previous owner cannot dispatch or replace the current owner's token", async () => {
+  let finish;
+  const old = new Promise(resolve => {finish=resolve;});
+  let reads=0;
+  const env = createBridgeEnv({fetchImpl: async url => {
+    if (url.endsWith("/session/csrf.json")) return ++reads===1 ? old : Response.json({csrf:"fresh"});
+    return Response.json({message_id:5});
+  }});
+  env.dispatch({reqId:"a",csrfOwner:"old",method:"POST",url:"https://linux.do/chat/7.json"});
+  env.dispatch({reqId:"b",csrfOwner:"new",method:"POST",url:"https://linux.do/chat/8.json"});
+  await env.advanceTime(50);
+  finish(Response.json({csrf:"obsolete"}));
+  await env.advanceTime(50);
+  assert.deepEqual(env.csrfUpdates,["fresh"]);
+  assert.deepEqual(env.fetchCalls.filter(c=>c.opts.method==="POST").map(c=>c.url),["https://linux.do/chat/8.json"]);
+  assert.equal(env.results.find(r=>r.reqId==="a").status,0);
+});
+
+test("transitioning from empty guest csrfOwner to authenticated csrfOwner invalidates cached guest CSRF", async () => {
+  let csrfFetches = 0;
+  const env = createBridgeEnv({
+    fetchImpl: async (url) => {
+      if (url.endsWith("/session/csrf.json")) {
+        csrfFetches += 1;
+        return Response.json({ csrf: "authed_csrf" });
+      }
+      return Response.json({ ok: true });
+    }
+  });
+  // 1. Guest read establishes `window.__lindoCsrfCookieOwner = ""` and suppose a guest CSRF was cached:
+  env.dispatch({ reqId: "guest_get", csrfOwner: "", method: "GET", url: "https://linux.do/latest.json" });
+  await env.advanceTime(50);
+  env.context.__lindoCsrf = "stale_guest_csrf";
+  // 2. First authenticated POST after WebLogin (`csrfOwner: "authed_owner"`) MUST discard `stale_guest_csrf` and fetch `authed_csrf`!
+  env.dispatch({ reqId: "authed_post", csrfOwner: "authed_owner", method: "POST", url: "https://linux.do/topics/timings" });
+  await env.advanceTime(50);
+  assert.equal(csrfFetches, 1);
+  const postCall = env.fetchCalls.find((c) => c.url.endsWith("/topics/timings"));
+  assert.ok(postCall);
+  assert.equal(postCall.opts.headers["X-CSRF-Token"], "authed_csrf");
+});

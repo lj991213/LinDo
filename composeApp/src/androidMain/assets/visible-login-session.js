@@ -1,14 +1,37 @@
-(function(owner, inspectForumDocument, localOnly) {
+(function(owner, inspectForumDocument, localOnly, settleLogin) {
     if (location.origin !== 'https://linux.do') return JSON.stringify({state:'idle'});
     var path = location.pathname || '';
     if (/^\/(login|user-api-key|session\/otp|session\/sso|auth)(\/|$)/.test(path))
-        return JSON.stringify({state:'login'});
+        // Preserve the login state. Report a visible challenge marker without polling
+        // the session endpoint, transferring the page URL or replaying an OTP.
+        return JSON.stringify({state:'login', challengePage:inspectForumDocument(document, true, false, true).challenge === true});
     var page = inspectForumDocument(document);
     if (page.challenge) return JSON.stringify({state:'challenge'});
     if (document.readyState === 'loading') return JSON.stringify({state:'idle'});
     var csrf = page.csrf;
     function valid(u) { return u && Number(u.id) > 0 && typeof u.username === 'string' && u.username.trim() && u.username !== 'linuxdo_user'; }
-    function ready(u) { return JSON.stringify({state:'ready', user:u, csrf:csrf}); }
+    function splashVisible() {
+        var splash = document.getElementById('d-splash');
+        if (!splash) return false;
+        try {
+            var sc = getComputedStyle(splash);
+            return sc.display !== 'none' && sc.visibility !== 'hidden' && sc.opacity !== '0';
+        } catch (_) { return false; }
+    }
+    function ready(u) {
+        // On Android, returning ready destroys this WebView. Let the forum finish its
+        // own bootstrap first. Never poll the server or require an optional cookie.
+        if (settleLogin && (document.readyState !== 'complete' || splashVisible())) {
+            var seen = window.__lindoLoginHandoff;
+            if (!seen || seen.owner !== owner || seen.id !== u.id || seen.username !== u.username) {
+                seen = {owner:owner, id:u.id, username:u.username, since:Date.now()};
+                window.__lindoLoginHandoff = seen;
+            }
+            // A slow image must not prevent sign-in. Every poll still requires a live identity.
+            if (Date.now() - seen.since < 2000) return JSON.stringify({state:'settling'});
+        }
+        return JSON.stringify({state:'ready', user:u, csrf:csrf});
+    }
     if (valid(page.current_user)) return ready(page.current_user);
     if (document.querySelector('form#login-form, .login-modal form, input[autocomplete="one-time-code"]'))
         return JSON.stringify({state:'login'});
@@ -36,15 +59,7 @@
         return JSON.stringify({state:'idle'});
     // Give Discourse's initial #d-splash boot screen a short grace window before concluding guest
     // (common right after passing multi-round Cloudflare Turnstile on Linux WebKitGTK).
-    var splash = document.getElementById('d-splash');
-    var splashVisible = false;
-    if (splash) {
-        try {
-            var sc = getComputedStyle(splash);
-            splashVisible = sc.display !== 'none' && sc.visibility !== 'hidden' && sc.opacity !== '0';
-        } catch (_) {}
-    }
-    if (splashVisible && probe.attempts === 0) {
+    if (splashVisible() && probe.attempts === 0) {
         if (!probe.splashSince) probe.splashSince = Date.now();
         if (Date.now() - probe.splashSince < 2500) {
             return JSON.stringify({state:'idle'});
@@ -62,10 +77,37 @@
             if (response.headers.get('cf-mitigated') === 'challenge') { probe.state='lookupChallenge'; return; }
             if (response.status === 403) { probe.state='denied'; return; }
             if (response.status === 429) {
-                var retry = response.headers.get('Retry-After') || '';
-                var wait = retry.trim() && isFinite(Number(retry)) ? Number(retry)*1000 : Date.parse(retry)-Date.now();
-                if (!isFinite(wait) || wait <= 0) wait=2000;
-                probe.retryAfter=retry; probe.rateLimitAttempt=probe.attempts;
+                var retry = (response.headers.get('Retry-After') || '').trim();
+                var reset = (response.headers.get('X-RateLimit-Reset') || response.headers.get('RateLimit-Reset') ||
+                    response.headers.get('X-Rate-Limit-Reset') || '').trim();
+                var nowSec = Math.floor(Date.now()/1000);
+                var seconds = /^\d+$/.test(retry) ? Number(retry) :
+                    (/[a-z]/i.test(retry) ? Math.floor(Date.parse(retry)/1000)-nowSec : 0);
+                var source = 'retry-after';
+                if (!(seconds > 0) && /^\d+$/.test(reset)) {
+                    seconds = Number(reset);
+                    if (seconds > 1000000000) seconds -= nowSec;
+                    source = 'rate-limit-reset';
+                }
+                if (!(seconds > 0) && typeof response.json === 'function') {
+                    try {
+                        var data = await response.json();
+                        var extras = data && (data.extras || data);
+                        for (var key of ['wait_seconds','time_left']) {
+                            var value = extras && extras[key];
+                            if (typeof value !== 'number' && typeof value !== 'string') continue;
+                            var hint = Number(value);
+                            if (isFinite(hint) && hint > 0) {
+                                seconds = Math.ceil(hint);
+                                source = 'body';
+                                break;
+                            }
+                        }
+                    } catch (_) {}
+                }
+                if (!(seconds > 0)) { seconds = 2; source = 'local'; }
+                var wait = Math.min(seconds,604800)*1000;
+                probe.waitSource=source; probe.waitMs=wait; probe.rateLimitAttempt=probe.attempts;
                 probe.nextAt=Date.now()+wait;
                 probe.state=probe.attempts < 2 && wait <= 10000 ? 'waiting' : 'error';
                 return;

@@ -172,7 +172,7 @@ pub struct UserPreferences {
     pub compact_feed: bool,
     #[serde(default = "default_true")]
     pub default_search_expanded: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_animations: bool,
     #[serde(default)]
     pub show_home_motto: bool,
@@ -191,6 +191,28 @@ pub struct UserPreferences {
     #[serde(default = "default_true")]
     pub compact_adjacent_reply_quote: bool,
     #[serde(default)]
+    pub flat_post_stream_layout: bool,
+    #[serde(default)]
+    pub quick_silent_bookmark: bool,
+    #[serde(default = "default_true")]
+    pub show_post_signatures: bool,
+    #[serde(default = "default_true")]
+    pub play_animated_signatures: bool,
+    #[serde(default)]
+    pub mouse_side_button_toggle_feed: bool,
+    #[serde(default)]
+    pub multi_tab_browser_click_mode: bool,
+    #[serde(default)]
+    pub pending_feed_new_topics_only: bool,
+    #[serde(default = "default_reader_font_family")]
+    pub reader_font_family: String,
+    #[serde(default)]
+    pub reader_font_step: i32,
+    #[serde(default = "default_reader_width_mode")]
+    pub reader_width_mode: String,
+    #[serde(default = "default_reader_paper_mode")]
+    pub reader_paper_mode: String,
+    #[serde(default)]
     pub floating_refresh_button: bool,
     #[serde(default = "default_floating_refresh_edge")]
     pub floating_refresh_edge: String,
@@ -200,7 +222,7 @@ pub struct UserPreferences {
     pub nav_order: Vec<String>,
     #[serde(default = "default_discover_section_order")]
     pub discover_section_order: Vec<String>,
-    /// "smart_auto" | "ech_priority" | "system_default"
+    /// "smart_auto" or "system_default". Legacy direct-only strings load as smart mode.
     #[serde(default = "default_ech_routing_mode")]
     pub ech_routing_mode: String,
 }
@@ -270,6 +292,15 @@ fn default_floating_refresh_y_ratio() -> f32 {
 fn default_ech_routing_mode() -> String {
     "smart_auto".to_string()
 }
+fn default_reader_font_family() -> String {
+    "sans".to_string()
+}
+fn default_reader_width_mode() -> String {
+    "standard".to_string()
+}
+fn default_reader_paper_mode() -> String {
+    "theme".to_string()
+}
 
 impl Default for UserPreferences {
     fn default() -> Self {
@@ -281,7 +312,7 @@ impl Default for UserPreferences {
             split_fraction: default_split_fraction(),
             compact_feed: true,
             default_search_expanded: true,
-            enable_animations: true,
+            enable_animations: false,
             show_home_motto: false,
             auto_open_first_topic: false,
             keep_open_topics: false,
@@ -290,6 +321,17 @@ impl Default for UserPreferences {
             expand_floor_replies_by_default: false,
             show_exact_post_time: false,
             compact_adjacent_reply_quote: true,
+            flat_post_stream_layout: false,
+            quick_silent_bookmark: false,
+            show_post_signatures: true,
+            play_animated_signatures: true,
+            mouse_side_button_toggle_feed: false,
+            multi_tab_browser_click_mode: false,
+            pending_feed_new_topics_only: false,
+            reader_font_family: default_reader_font_family(),
+            reader_font_step: 0,
+            reader_width_mode: default_reader_width_mode(),
+            reader_paper_mode: default_reader_paper_mode(),
             floating_refresh_button: false,
             floating_refresh_edge: default_floating_refresh_edge(),
             floating_refresh_y_ratio: default_floating_refresh_y_ratio(),

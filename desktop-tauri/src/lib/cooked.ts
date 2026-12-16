@@ -1,3 +1,4 @@
+import { bareFeaturePattern, resolveFeature } from "./featureRoutes";
 import DOMPurify from "dompurify";
 import { registerDiagMemoryCollector } from "./diagnostics";
 import {
@@ -1003,9 +1004,47 @@ export function sanitizeForumExcerpt(html: string): string {
   return doc.body.innerHTML;
 }
 
+// Map only known presentation links to in-document anchors before sanitizing.
+// A bare URI pasted through another client can survive Discourse as plain text.
+function localizeFeatureLinks(doc: Document, raw: string) {
+  if (!raw.includes("lindo://go/") && !raw.includes("lindo-go") && !raw.includes("/LinDo/go/")) return;
+  for (const a of doc.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href")!;
+    const target = resolveFeature(href);
+    if (!target) continue;
+    a.setAttribute("href", target.anchor);
+    if (a.textContent?.trim() === href && !a.children.length) a.textContent = "LinDo · " + target.path;
+  }
+  if (!raw.includes("lindo://go/")) return;
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    if (node.data.includes("lindo://go/") && !node.parentElement?.closest("a,code,pre,kbd,script,style,textarea,svg,math"))
+      nodes.push(node);
+  }
+  for (const node of nodes) {
+    const fragment = doc.createDocumentFragment();
+    let start = 0;
+    for (const match of node.data.matchAll(bareFeaturePattern)) {
+      const target = resolveFeature(match[0]);
+      if (!target) continue;
+      const link = doc.createElement("a");
+      link.setAttribute("href", target.anchor);
+      link.textContent = "LinDo · " + target.path;
+      fragment.append(node.data.slice(start, match.index), link);
+      start = match.index + match[0].length;
+    }
+    if (start) {
+      fragment.append(node.data.slice(start));
+      node.replaceWith(fragment);
+    }
+  }
+}
+
 export function prepareCookedHtml(
   rawHtml: string,
-  opts?: { stripPolls?: boolean; currentTopicId?: number; localPreviewUrls?: string[] }
+  opts?: { stripPolls?: boolean; currentTopicId?: number; localPreviewUrls?: string[]; inlineReply?: boolean }
 ): string {
   if (!rawHtml) return "";
   const parser = new DOMParser();
@@ -1062,6 +1101,7 @@ export function prepareCookedHtml(
       if (src.startsWith("blob:") && allowed.has(src)) localImages.set(image, src);
     }
   }
+  localizeFeatureLinks(doc, rawHtml);
   normalizeCookedSvgIcons(doc);
   DOMPurify.sanitize(doc.body, {
     IN_PLACE: true,
@@ -1169,7 +1209,8 @@ export function prepareCookedHtml(
     // Normalize uploaded `<video>`, `<audio>`, and `<source>` elements so native playback works with auth cookies
     if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {
       el.setAttribute("controls", "");
-      el.setAttribute("preload", "metadata");
+      el.setAttribute("preload", opts?.inlineReply ? "none" : "metadata");
+      if (opts?.inlineReply) el.removeAttribute("autoplay");
       if (el.tagName === "VIDEO") {
         el.setAttribute("playsinline", "");
         const rawPoster = (el.getAttribute("poster") || "").trim();
@@ -1546,15 +1587,27 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
   const clone = doc.body.cloneNode(true) as HTMLElement;
   clone.querySelectorAll("script, style, .meta, .quote-controls").forEach((el) => el.remove());
 
+  clone.querySelectorAll("[hidden], .spoiler, .spoilered, [data-spoiler], details").forEach(el => {
+    el.replaceWith(doc.createTextNode(el.hasAttribute("hidden") ? "" : "［折叠内容］"));
+  });
   const cloneWithoutQuotes = clone.cloneNode(true) as HTMLElement;
   cloneWithoutQuotes.querySelectorAll("aside.quote").forEach((q) => q.remove());
 
   const targetRoot =
     (cloneWithoutQuotes.textContent || "").trim().length > 0 ||
-    cloneWithoutQuotes.querySelectorAll("img:not(.emoji):not(.avatar), pre, .poll, table").length > 0
+    cloneWithoutQuotes.querySelectorAll("img:not(.emoji):not(.avatar), pre, .poll, table, video, audio, [data-video-src], iframe, embed, object").length > 0
       ? cloneWithoutQuotes
       : clone;
 
+  const mediaTags = new Set<string>();
+  targetRoot.querySelectorAll("video, audio, iframe, object, embed, [data-video-src]").forEach(el => {
+    if (!targetRoot.contains(el)) return;
+    mediaTags.add(el.matches("video, [data-video-src]") ? "视频" : el.matches("audio") ? "音频" : "嵌入内容");
+    el.remove();
+  });
+  targetRoot.querySelectorAll("a.attachment, a[download]").forEach(el => {
+    if (!el.textContent?.trim()) mediaTags.add("附件");
+  });
   let imageCount = 0;
   let firstImageUrl: string | null = null;
   let firstImageFullUrl: string | null = null;
@@ -1599,7 +1652,7 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
   });
 
   const cleanText = (targetRoot.textContent || "").replace(/\s+/g, " ").trim();
-  const tags: string[] = [];
+  const tags = [...mediaTags].map(label => "[" + label + "]");
   if (hasPoll) tags.push("[投票]");
   if (hasCode) tags.push("[代码块]");
   if (hasTable) tags.push("[表格]");
@@ -1610,7 +1663,7 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
   const combined = `${prefix}${cleanText}`.trim();
   const snippet = combined.slice(0, 240);
   const isLongOrRich =
-    cleanText.length > 108 || imageCount > 0 || hasCode || hasPoll || hasTable;
+    cleanText.length > 108 || mediaTags.size > 0 || imageCount > 0 || hasCode || hasPoll || hasTable;
 
   const meta: PostReplyPreviewMeta = {
     snippet,

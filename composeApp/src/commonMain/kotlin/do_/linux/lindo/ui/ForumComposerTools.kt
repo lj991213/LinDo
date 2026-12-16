@@ -101,6 +101,7 @@ internal fun ForumInsertionPanel(panel: WorkbenchSubPanel, selected: String, con
                                 onTemplate: (ForumTemplate) -> Unit, onInsert: (String, Boolean) -> Unit) {
     val insert by rememberUpdatedState(onInsert)
     when (panel) {
+        WorkbenchSubPanel.FEATURE -> FeaturePicker(selected) { insert(it, true) }
         WorkbenchSubPanel.TEMPLATES -> ForumTemplatePicker(onTemplate)
         WorkbenchSubPanel.QUOTE_POST -> {
             var attempt by remember { mutableIntStateOf(0) }

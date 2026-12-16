@@ -1,5 +1,5 @@
 import { clearTopicPositions } from "./topicResume";
-import { messageRows, optionValues, type Options } from "./communityTools";
+import { chatFile, messageRows, optionValues, type Options } from "./communityTools";
 import { siteEmojiGroup } from "./siteEmojiPacks";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -16,6 +16,7 @@ import type {
   ConnectMetricItem,
   ConnectTrustLevelReport,
   CustomEmojiItem,
+  CustomTopOrder,
   DesktopUpdateInfo,
   EchDesktopSnapshot,
   FlairInfo,
@@ -40,6 +41,9 @@ import type {
   TagChoiceOption,
   TagChoiceResult,
   TopicDetailModel,
+  TopicMapInfo,
+  TopicMapLink,
+  TopicMapParticipant,
   TopicPoster,
   TopicSummary,
   UserAccountPreferencesSnapshot,
@@ -48,7 +52,7 @@ import type {
   UserProfile,
 } from "./types";
 import { clearCookedMemoryCaches, parseInternalTopicLink } from "./cooked";
-import { extractUsernameFromAvatarUrl, resolveForumAssetUrl } from "./palette";
+import { extractUsernameFromAvatarUrl, resolveAvatarUrl, resolveForumAssetUrl } from "./palette";
 import {
   diagLog,
   formatLast10sApiTraffic,
@@ -79,6 +83,9 @@ export class SiteError extends Error {
   readonly isVerification: boolean;
   readonly isChallenge429: boolean;
   readonly isAuthRequired: boolean;
+  readonly isCancelled: boolean;
+  readonly isLocalCooldown: boolean;
+  readonly localCooldownMs: number;
   readonly status: number;
   readonly retryAfterMs: number;
 
@@ -88,6 +95,9 @@ export class SiteError extends Error {
       isVerification?: boolean;
       isChallenge429?: boolean;
       isAuthRequired?: boolean;
+      isCancelled?: boolean;
+      isLocalCooldown?: boolean;
+      localCooldownMs?: number;
       status?: number;
       retryAfterMs?: number;
     } = {}
@@ -97,6 +107,9 @@ export class SiteError extends Error {
     this.isVerification = Boolean(opts.isVerification);
     this.isChallenge429 = Boolean(opts.isChallenge429);
     this.isAuthRequired = Boolean(opts.isAuthRequired);
+    this.isCancelled = Boolean(opts.isCancelled);
+    this.isLocalCooldown = Boolean(opts.isLocalCooldown);
+    this.localCooldownMs = opts.localCooldownMs ?? 0;
     this.status = opts.status ?? 0;
     this.retryAfterMs = opts.retryAfterMs ?? 0;
   }
@@ -120,7 +133,7 @@ const inflightGetRequests = new Map<string, Promise<SiteHttpResponse>>();
 export function markManualRetryIntent(): void {
   forceNextRetryUntilMs = Date.now() + 2000;
   shortFeedCache.clear();
-  shortNotifCache = null;
+  invalidateNotificationShortCache();
 }
 
 /** A server deadline only changes what the user can do. Timers never send requests. */
@@ -147,13 +160,17 @@ export async function bootstrapApp(): Promise<BootstrapPayload> {
   return invoke<BootstrapPayload>("bootstrap_state");
 }
 
-function extractDiagPath(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    return `${u.pathname}${u.search}` || "/";
-  } catch {
-    return rawUrl.replace(/^https?:\/\/[^/]+/i, "") || rawUrl;
-  }
+function responseEndpoint(method: string, url: string, res: SiteHttpResponse) {
+  if (res.diag?.responseSource === "csrf") return { method: "GET", path: "/session/csrf.json" };
+  return { method, path: normalizeApiPathForDiag(url) };
+}
+
+function isLocalResponse(res: SiteHttpResponse): boolean {
+  return Boolean(res.diag?.localCooldown || res.diag?.responseSource === "local");
+}
+
+function hasChallengeHeader(res: SiteHttpResponse): boolean {
+  return res.diag?.cfMitigated?.trim().toLowerCase() === "challenge";
 }
 
 function summarizeDiagBody(rawBody: string, maxLen = 680): string {
@@ -180,14 +197,18 @@ function formatHttpDiagDetail(
   includeBody = true
 ): string {
   const d = res.diag;
+  const endpoint = responseEndpoint(method, url, res);
+  const local = isLocalResponse(res);
   const lines: string[] = [
-    `url: ${url}`,
-    `meta: method=${method} status=${res.status} duration=${ms}ms lane=${bgKey} bodyBytes=${d?.bodyBytes ?? (res.body ? res.body.length : 0)}`,
+    `url: ${endpoint.path}`,
+    `meta: method=${endpoint.method} status=${res.status} duration=${ms}ms lane=${bgKey} bodyBytes=${d?.bodyBytes ?? new TextEncoder().encode(res.body ?? "").length}`,
   ];
+  if (d?.responseSource === "csrf") lines.push(`operation=${method} ${normalizeApiPathForDiag(url)}`);
   const hdrParts: string[] = [];
   if (d?.cfMitigated) hdrParts.push(`cf-mitigated=${d.cfMitigated}`);
   if (d?.cfRay) hdrParts.push(`cf-ray=${d.cfRay}`);
   if (d?.retryAfter) hdrParts.push(`retry-after=${d.retryAfter}`);
+  if (d?.rateLimitReset) hdrParts.push(`rate-limit-reset=${d.rateLimitReset}`);
   if (d?.contentType) hdrParts.push(`content-type=${d.contentType}`);
   if (d?.requestId) hdrParts.push(`x-request-id=${d.requestId}`);
   if (hdrParts.length > 0) {
@@ -195,8 +216,14 @@ function formatHttpDiagDetail(
   }
   const bridgeParts: string[] = [];
   if (d?.localCooldown) bridgeParts.push("localCooldown=true");
+  if (d?.responseSource) bridgeParts.push(`source=${d.responseSource}`);
+  if (d?.sharedCsrf) bridgeParts.push("sharedCsrf=true");
+  if (d?.targetDispatched != null) bridgeParts.push(`targetDispatched=${d.targetDispatched}`);
+  if (!local && hasChallengeHeader(res)) bridgeParts.push("challengeSource=header");
+  else if (!local && res.isChallenge) bridgeParts.push("challengeSource=client");
   if (d?.isChallenge429) bridgeParts.push("challenge429=true");
-  if (res.rateLimitedMs) bridgeParts.push(`cooldownSet=${res.rateLimitedMs}ms`);
+  if (!local && res.status === 429) bridgeParts.push(`waitSource=${d?.waitSource ?? "unknown"}`);
+  if (res.rateLimitedMs != null) bridgeParts.push(`${local ? "localRemainingMs" : "waitHintMs"}=${res.rateLimitedMs}`);
   if (d?.cooldownWaitMs) bridgeParts.push(`cooldownWait=${d.cooldownWaitMs}ms`);
   if (d?.paceWaitMs) bridgeParts.push(`paceWait=${d.paceWaitMs}ms`);
   if (d?.retried) bridgeParts.push("retried=true");
@@ -210,7 +237,11 @@ function formatHttpDiagDetail(
   if (bridgeParts.length > 0) {
     lines.push(`bridge: ${bridgeParts.join(" | ")}`);
   }
-  if (includeBody && res.body) {
+  if (d?.routeStart) lines.push(`routeStart: ${d.routeStart}`);
+  if (d?.routeEnd) lines.push(`routeEnd: ${d.routeEnd}`);
+  const sensitive = res.isChallenge || res.isUnauthenticated || [401, 403, 429].includes(res.status)
+    || endpoint.path.startsWith("/session/") || endpoint.path.startsWith("/uploads");
+  if (includeBody && !sensitive && res.body) {
     const snippet = summarizeDiagBody(res.body);
     if (snippet) {
       lines.push(`body: ${snippet}`);
@@ -219,25 +250,26 @@ function formatHttpDiagDetail(
   return lines.join("\n");
 }
 
-export async function testForumConnection(): Promise<string> {
+export async function testForumConnection() {
   const response = await siteRequest("https://linux.do/about.json", "GET", undefined, {
     "Cache-Control": "no-cache",
     "X-LinDo-Connection-Probe": "1",
   });
-  if (response.diag?.localCooldown) {
-    return "请求暂缓，请在冷却结束后再试";
-  }
-  if (!response.status) return "站点连接未完成，请检查当前网络";
-  const challenge = response.isChallenge ? " · 当前请求需要验证" : "";
-  return `站点已响应 · HTTP ${response.status}${challenge}`;
+  return {
+    status: response.status,
+    challenge: !!response.isChallenge,
+    deferred: !!response.diag?.localCooldown,
+  };
 }
+
+type ExpectedSession = { username: string; generation: number };
 
 export async function siteRequest(
   url: string,
   method: "GET" | "POST" | "PUT" | "DELETE" = "GET",
   form?: Record<string, string>,
   headers?: Record<string, string>,
-  opts?: { silentDiag?: boolean; readOwner?: string }
+  opts?: { silentDiag?: boolean; readOwner?: string; expectedSession?: ExpectedSession }
 ): Promise<SiteHttpResponse> {
   const isGet = method === "GET";
   const isWrite = method === "POST" || method === "PUT" || method === "DELETE";
@@ -245,7 +277,7 @@ export async function siteRequest(
   const bgKey = headers?.["Discourse-Background"] === "true" ? "bg" : "fg";
   // A manual read skips stale cache entries, but simultaneous taps share one live request.
   const dedupeKey = isGet ? `${opts?.readOwner ?? ""}:${bgKey}:${isForceRetry ? "manual" : "auto"}:${url}` : null;
-  const diagPath = extractDiagPath(url);
+  const diagPath = normalizeApiPathForDiag(url);
 
   if (dedupeKey) {
     const existing = inflightGetRequests.get(dedupeKey);
@@ -256,76 +288,73 @@ export async function siteRequest(
     const t0 = performance.now();
     const silent = Boolean(opts?.silentDiag);
     try {
-      const res = await invoke<SiteHttpResponse>("site_request", { url, method, form, headers });
+      const res = await invoke<SiteHttpResponse>("site_request", {
+        url, method, form, headers, ...(opts?.expectedSession && { expectedSession: opts.expectedSession })
+      });
       const ms = Math.round(performance.now() - t0);
-      if (res.isChallenge || res.isUnauthenticated || res.status === 429) recoveryEpoch++;
-      recordApiTraffic(method, url, res.status, ms, bgKey, Boolean(res.isChallenge));
+      // A poll skipped by the native bridge is neither a network response nor
+      // a new failure of the visible reader's recovery.
+      const localPause = isLocalResponse(res);
+      const endpoint = responseEndpoint(method, url, res);
+      const label = `${endpoint.method} ${endpoint.path}`;
+      const reportFailure = !silent || (!localPause && (res.status === 403 || res.status === 429));
+      if (res.isUnauthenticated || ((bgKey === "fg" || !localPause) && (res.isChallenge || res.status === 429))) {
+        recoveryEpoch++;
+      }
+      if (!localPause && !res.diag?.sharedCsrf) recordApiTraffic(endpoint.method, endpoint.path, res.status, ms, bgKey, Boolean(res.isChallenge));
       const withTrafficTrail = (baseDetail: string): string => {
         const trail = formatLast10sApiTraffic();
         return trail ? `${baseDetail}\nlast10s_requests: ${trail}` : baseDetail;
       };
       if (res.isChallenge) {
-        const isLocalGuardShortCircuit =
-          Boolean(res.diag?.localCooldown) ||
-          (typeof res.body === "string" &&
-            (res.body.startsWith("<!--lindo-cf-challenge-->verifying") ||
-              res.body.startsWith("<!--lindo-cf-challenge-->cooldown")));
-        if (!silent && !isLocalGuardShortCircuit) {
+        if (reportFailure && !localPause) {
           diagLog(
             "WARN",
             "NETWORK",
-            "Cloudflare",
-            `${method} ${url} -> HTTP ${res.status} (站点验证挑战, ${ms}ms)`,
+            hasChallengeHeader(res) ? "Cloudflare" : "Challenge",
+            `${label} -> HTTP ${res.status} (站点验证挑战, ${ms}ms)`,
             withTrafficTrail(formatHttpDiagDetail(url, method, res, ms, bgKey, true)),
-            { method, path: diagPath, status: res.status, durationMs: ms, note: "需站点验证挑战" }
+            { ...endpoint, status: res.status, durationMs: ms, note: "需站点验证挑战" }
           );
         }
       } else if (res.isUnauthenticated) {
-        if (!silent) {
+        if (reportFailure) {
           diagLog(
             "WARN",
             "AUTH",
             "Session",
-            `${method} ${url} -> HTTP ${res.status} (未授权或登录态失效, ${ms}ms)`,
+            `${label} -> HTTP ${res.status} (未授权或登录态失效, ${ms}ms)`,
             formatHttpDiagDetail(url, method, res, ms, bgKey, true),
-            { method, path: diagPath, status: res.status, durationMs: ms, note: "未授权或登录态失效" }
+            { ...endpoint, status: res.status, durationMs: ms, note: "未授权或登录态失效" }
           );
         }
       } else if (res.status === 429) {
-        const isLocalCooldown =
-          Boolean(res.diag?.localCooldown) ||
-          (typeof res.body === "string" && res.body.includes('"localCooldown":true'));
-        const isActionOnly429 =
-          isWrite &&
-          !res.diag?.isChallenge429 &&
-          !isLocalCooldown &&
-          !(res.body || "").trimStart().startsWith("<");
         const wait = res.rateLimitedMs ? ` · 等待 ${Math.ceil(res.rateLimitedMs / 1000)} 秒` : "";
-        if (!silent && (!isLocalCooldown || (isWrite && bgKey === "fg"))) {
-          const source = isLocalCooldown ? "本地冷却" : isActionOnly429 ? "站点操作限流" : "站点限流";
+        if (reportFailure && (!localPause || (isWrite && bgKey === "fg"))) {
+          const source = localPause ? "本地冷却" : res.diag?.sharedCsrf ? "复用会话检查结果" : "收到限流响应";
           const sourceNote = source + wait;
           diagLog(
             "WARN",
             "NETWORK",
-            isLocalCooldown ? "LocalCooldown" : isActionOnly429 ? "ActionRateLimit" : "RateLimit",
-            `${method} ${url} -> HTTP 429 (${sourceNote}, ${ms}ms)`,
+            localPause ? "LocalCooldown" : "RateLimit",
+            `${label} -> ${localPause ? "本地暂停" : "HTTP 429"} (${sourceNote}, ${ms}ms)`,
             withTrafficTrail(formatHttpDiagDetail(url, method, res, ms, bgKey, true)),
-            { method, path: diagPath, status: 429, durationMs: ms, note: sourceNote }
+            { ...endpoint, status: localPause ? undefined : 429, durationMs: ms, note: sourceNote }
           );
         }
-      } else if ((res.status < 200 || res.status >= 300) && !silent) {
-        const errHint = extractDiscourseError(safeJson(res.body));
+      } else if ((res.status < 200 || res.status >= 300) && reportFailure) {
+        const errHint = [401, 403].includes(res.status) || endpoint.path.startsWith("/session/")
+          ? undefined : extractDiscourseError(safeJson(res.body));
         const rawDetail = formatHttpDiagDetail(url, method, res, ms, bgKey, true);
         diagLog(
           res.status >= 500 ? "ERROR" : "WARN",
           "NETWORK",
           "HttpStatus",
-          `${method} ${url} -> HTTP ${res.status} (${ms}ms)`,
+          `${label} -> ${localPause ? "本地暂停" : `HTTP ${res.status}`} (${ms}ms)`,
           res.status >= 500 || res.status === 403 ? withTrafficTrail(rawDetail) : rawDetail,
           {
-            method,
-            path: diagPath,
-            status: res.status,
+            ...endpoint,
+            status: localPause ? undefined : res.status,
             durationMs: ms,
             note: errHint || undefined,
           }
@@ -367,7 +396,7 @@ export async function siteRequest(
             "WARN",
             "NETWORK",
             "SlowRequest",
-            `${method} ${url} -> HTTP ${res.status} (慢请求 ${ms}ms)`,
+            `${method} ${diagPath} -> HTTP ${res.status} (慢请求 ${ms}ms)`,
             formatHttpDiagDetail(url, method, res, ms, bgKey, false),
             {
               method,
@@ -382,16 +411,16 @@ export async function siteRequest(
       return res;
     } catch (err: any) {
       const ms = Math.round(performance.now() - t0);
-      recordApiTraffic(method, url, 0, ms, bgKey, false);
       if (err === FORUM_CONNECTION_PENDING) throw new SiteError(FORUM_CONNECTION_PENDING);
+      recordApiTraffic(method, url, 0, ms, bgKey, false);
       if (!silent) {
-        const errMsg = String(err?.message || err || "未知异常");
+        const errMsg = String(err?.message || err || "未知异常").replaceAll(url, diagPath);
         diagLog(
           "ERROR",
           "NETWORK",
           "BridgeIPC",
-          `${method} ${url} 调用异常 (${ms}ms)`,
-          `url: ${url}\nmeta: method=${method} lane=${bgKey} duration=${ms}ms\nerror: ${errMsg}`,
+          `${method} ${diagPath} 调用异常 (${ms}ms)`,
+          `url: ${diagPath}\nmeta: method=${method} lane=${bgKey} duration=${ms}ms\nerror: ${errMsg}`,
           { method, path: diagPath, durationMs: ms, note: errMsg }
         );
       }
@@ -472,7 +501,7 @@ export async function siteVerify(
   if (ok) {
     if (login) { cardReads.clear(); inflightGetRequests.clear(); recoveryEpoch++; }
     shortFeedCache.clear();
-    shortNotifCache = null;
+    invalidateNotificationShortCache();
   }
   diagLog(
     ok ? "INFO" : "WARN",
@@ -696,7 +725,7 @@ export function isSiteAttachmentUrl(rawUrl: string): boolean {
 export interface SiteAttachmentDownloadOutcome {
   ok: boolean;
   status: number;
-  errorKind?: "challenge" | "auth_required" | "not_found" | "too_large" | "invalid_url" | "error" | string | null;
+  errorKind?: "challenge" | "auth_required" | "cancelled" | "not_found" | "too_large" | "invalid_url" | "error" | string | null;
   errorMessage?: string | null;
   fileName?: string | null;
   savedPath?: string | null;
@@ -716,7 +745,8 @@ export interface DownloadedSiteAttachment {
 const inflightSiteAttachmentDownloads = new Map<string, Promise<DownloadedSiteAttachment>>();
 
 export async function downloadAndOpenSiteAttachment(
-  rawUrl: string
+  rawUrl: string,
+  suggestedFileName?: string
 ): Promise<DownloadedSiteAttachment> {
   const normalizedUrl = normalizeSiteAttachmentUrl(rawUrl);
   if (!normalizedUrl) {
@@ -727,22 +757,28 @@ export async function downloadAndOpenSiteAttachment(
 
   const run = (async (): Promise<DownloadedSiteAttachment> => {
     const t0 = performance.now();
-    const diagPath = extractDiagPath(normalizedUrl);
+    const diagPath = normalizeApiPathForDiag(normalizedUrl);
     try {
+      const payload: { url: string; suggestedFileName?: string } = { url: normalizedUrl };
+      const cleanSuggested = (suggestedFileName || "").trim();
+      if (cleanSuggested) payload.suggestedFileName = cleanSuggested;
       const res = await invoke<SiteAttachmentDownloadOutcome>(
         "download_and_open_site_attachment",
-        { url: normalizedUrl }
+        payload
       );
       const ms = Math.round(performance.now() - t0);
       if (!res?.ok) {
         const kind = res?.errorKind || "error";
         const msg = res?.errorMessage || "附件下载失败，请稍后重试";
+        if (kind === "cancelled") {
+          throw new SiteError(msg || "已取消保存", { isCancelled: true, status: 0 });
+        }
         diagLog(
           "WARN",
           kind === "auth_required" ? "AUTH" : "NETWORK",
           "AttachmentDownload",
           `GET ${diagPath} -> ${kind} (HTTP ${res?.status ?? 0}, ${ms}ms)`,
-          `url: ${normalizedUrl}\nerrorKind: ${kind}\nmessage: ${msg}`,
+          `path: ${diagPath}\nerrorKind: ${kind}\nmessage: ${msg}`,
           { method: "GET", path: diagPath, status: res?.status ?? 0, durationMs: ms, note: msg }
         );
         if (kind === "challenge") {
@@ -760,8 +796,8 @@ export async function downloadAndOpenSiteAttachment(
         "INFO",
         "NETWORK",
         "AttachmentDownload",
-        `附件已下载：${fileName} (${Math.max(1, Math.round((res.bytes || 0) / 1024))}KB, ${ms}ms)`,
-        `path: ${normalizeApiPathForDiag(normalizedUrl)}\nsavedFile: ${safeBasename}\nopened: ${Boolean(res.opened)}`,
+        `附件已保存：${fileName} (${Math.max(1, Math.round((res.bytes || 0) / 1024))}KB, ${ms}ms)`,
+        `path: ${diagPath}\nsavedFile: ${safeBasename}\nopened: false`,
         { method: "GET", path: diagPath, status: res.status || 200, durationMs: ms, note: fileName }
       );
       return {
@@ -769,7 +805,7 @@ export async function downloadAndOpenSiteAttachment(
         savedPath,
         contentType: String(res.contentType || ""),
         bytes: Number(res.bytes || 0),
-        opened: Boolean(res.opened),
+        opened: false,
       };
     } catch (err) {
       if (err instanceof SiteError) throw err;
@@ -786,6 +822,21 @@ export async function downloadAndOpenSiteAttachment(
       inflightSiteAttachmentDownloads.delete(normalizedUrl);
     }
   }
+}
+
+export async function saveBinaryFileInRust(
+  fileName: string,
+  dataBase64: string
+): Promise<string | null> {
+  const saved = await invoke<string | null>("save_binary_file", {
+    fileName,
+    dataBase64,
+  });
+  return saved ? String(saved) : null;
+}
+
+export async function printMainWebviewInRust(): Promise<void> {
+  await invoke("print_main_webview");
 }
 
 export async function openInAppForumPanel(
@@ -833,6 +884,10 @@ export async function clearLocalCachesInRust(): Promise<ClearLocalCachesResult> 
   followFeedCursors.clear();
   cachedSiteCustomEmojis = null;
   recentLinkTopicsCache = null;
+  directoryUserSearchCache.clear();
+  mentionUserSearchCache.clear();
+  categoryAllowedTagCache.clear();
+  linkPickerSearchCache.clear();
   const clearedBlobEntries = clearForumMediaBlobCache();
 
   try {
@@ -978,64 +1033,79 @@ export async function readDroppedFilesInRust(paths: string[]): Promise<Clipboard
   }
 }
 
+export async function cancelSiteUploadInRust(uploadId: string): Promise<void> {
+  if (!uploadId) return;
+  await invoke("cancel_site_upload", { uploadId }).catch(() => {});
+}
+
 export async function uploadMediaToSite(
   filename: string,
   mime: string,
-  dataBase64: string
+  dataBase64: string,
+  expectedSession?: ExpectedSession,
+  uploadType?: string,
+  uploadId?: string
 ): Promise<{ uploadId?: number; shortUrl: string; url: string; width: number; height: number; originalFilename: string }> {
   const t0 = performance.now();
   const approxBytes = Math.floor((dataBase64.length * 3) / 4);
-  const res = await invoke<SiteHttpResponse>("site_upload", { filename, mime, dataBase64 }).catch(err => {
+  const res = await invoke<SiteHttpResponse>("site_upload", {
+    filename,
+    mime,
+    dataBase64,
+    ...(expectedSession && { expectedSession }),
+    ...(uploadType && { uploadType }),
+    ...(uploadId && { uploadId }),
+  }).catch(err => {
     if (err === FORUM_CONNECTION_PENDING) throw new SiteError(FORUM_CONNECTION_PENDING);
     throw typeof err === "string" ? new SiteError(err) : err;
   });
   const durationMs = Math.round(performance.now() - t0);
-  if (res.status === 429) throw siteRateLimitError(res);
-  if (res.isChallenge) {
-    diagLog(
-      "WARN",
-      "NETWORK",
-      "Upload",
-      `POST /uploads.json 需要安全确认 (${filename}, ${durationMs}ms)`,
-      `filename: ${filename}\nmime: ${mime}\nsizeBytes: ${approxBytes}\nstatus: ${res.status}`,
-      { method: "POST", path: "/uploads.json", status: res.status, durationMs, note: "需要安全确认" }
-    );
-    throw buildChallengeSiteError(res, "需要完成安全确认");
-  }
-  if (res.isUnauthenticated) {
-    diagLog(
-      "WARN",
-      "AUTH",
-      "Upload",
-      `POST /uploads.json 未登录 (${filename}, ${durationMs}ms)`,
-      undefined,
-      { method: "POST", path: "/uploads.json", status: res.status, durationMs }
-    );
-    throw new SiteError("请先登录账号", { isAuthRequired: true, status: res.status });
-  }
   const parsed = safeJson(res.body);
-  if (res.status < 200 || res.status >= 300 || !parsed) {
-    const errMsg = extractDiscourseError(parsed) || `文件上传失败 (${res.status})`;
-    diagLog(
-      "WARN",
-      "NETWORK",
-      "Upload",
-      `POST /uploads.json -> HTTP ${res.status} (${filename}, ${durationMs}ms)`,
-      `filename: ${filename}\nmime: ${mime}\nsizeBytes: ${approxBytes}\nstatus: ${res.status}\nerror: ${errMsg}`,
-      { method: "POST", path: "/uploads.json", status: res.status, durationMs, note: errMsg }
-    );
-    throw new SiteError(errMsg, { status: res.status });
+  const endpoint = responseEndpoint("POST", "/uploads.json", res);
+  const local = isLocalResponse(res);
+  const failed = res.isChallenge || res.isUnauthenticated || res.status < 200 || res.status >= 300 || !parsed;
+  if (!local) recordApiTraffic(endpoint.method, endpoint.path, res.status, durationMs, "fg", Boolean(res.isChallenge));
+  const details = [`sizeBytesApprox=${approxBytes}`];
+  if (failed) {
+    details.push(formatHttpDiagDetail("/uploads.json", "POST", res, durationMs, "fg", false));
+    const trail = formatLast10sApiTraffic();
+    if (trail) details.push(`last10s_requests: ${trail}`);
   }
   diagLog(
-    "INFO",
-    "NETWORK",
+    failed ? "WARN" : "INFO",
+    res.isUnauthenticated ? "AUTH" : "NETWORK",
     "Upload",
-    `POST /uploads.json -> HTTP ${res.status} (${filename}, ${Math.max(1, Math.round(approxBytes / 1024))}KB, ${durationMs}ms)`,
-    undefined,
-    { method: "POST", path: "/uploads.json", status: res.status, durationMs, note: `${Math.max(1, Math.round(approxBytes / 1024))}KB` }
+    `${endpoint.method} ${endpoint.path} -> ${local ? "本地暂停" : `HTTP ${res.status}`} (${durationMs}ms)`,
+    details.join("\n"),
+    { ...endpoint, status: local ? undefined : res.status, durationMs }
   );
+  if (res.status === 429) throw siteRateLimitError(res);
+  if (res.isChallenge) throw buildChallengeSiteError(res, "需要完成安全确认");
+  if (res.isUnauthenticated) {
+    throw new SiteError("请先登录账号", { isAuthRequired: true, status: res.status });
+  }
+  if (res.status < 200 || res.status >= 300 || !parsed) {
+    const serverReason = extractDiscourseError(parsed);
+    const errMsg =
+      serverReason ||
+      (res.status === 413
+        ? "文件过大，超出社区上传大小限制（HTTP 413），请压缩或更换较小的文件"
+        : res.status === 415
+          ? "不支持该文件格式（HTTP 415），请更换社区允许的图片或附件类型"
+          : `文件上传失败 (HTTP ${res.status})`);
+    throw new SiteError(errMsg, { status: res.status });
+  }
   const shortUrl = String(parsed.short_url || parsed.url || "");
-  const url = String(parsed.url || parsed.short_url || "");
+  const shortPath = typeof parsed.short_path === "string" ? parsed.short_path.trim() : "";
+  const rawUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+  const url =
+    rawUrl && !/^upload:\/\//i.test(rawUrl)
+      ? rawUrl
+      : shortPath.startsWith("/")
+        ? shortPath
+        : /^upload:\/\//i.test(shortUrl)
+          ? "/uploads/short-url/" + shortUrl.slice("upload://".length).replace(/^\/+/, "")
+          : rawUrl || shortUrl;
   if (shortUrl.startsWith("upload://") && url && !url.includes("/uploads/short-url/")) {
     rememberUploadShortUrl(shortUrl, url);
   }
@@ -1157,18 +1227,31 @@ function safeJson(raw: string): any {
   }
 }
 
+function stripErrorHtml(raw: string): string {
+  return raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
 function extractDiscourseError(obj: any): string | null {
   if (!obj || typeof obj !== "object") return null;
   if (Array.isArray(obj.errors) && obj.errors.length > 0) {
-    return String(obj.errors[0]);
+    const joined = obj.errors
+      .map((item: unknown) => (typeof item === "string" ? stripErrorHtml(item) : String(item ?? "")))
+      .filter((item: string) => item.length > 0)
+      .join("；");
+    if (joined) return joined.slice(0, 400);
   }
-  if (typeof obj.error === "string" && obj.error) {
-    return obj.error;
+  if (typeof obj.error === "string" && obj.error.trim()) {
+    return stripErrorHtml(obj.error).slice(0, 400);
+  }
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    return stripErrorHtml(obj.message).slice(0, 400);
   }
   return null;
 }
 
 function siteRateLimitError(res: SiteHttpResponse): SiteError {
+  const isPureLocalCooldown = Boolean(res.diag?.localCooldown && !res.diag?.isChallenge429 && !res.isChallenge);
+  const localWaitMs = isPureLocalCooldown ? Math.max(0, res.rateLimitedMs ?? 0) : 0;
   const wait = res.diag?.localCooldown ? 0 : res.rateLimitedMs ?? 0;
   const serverErr = extractDiscourseError(safeJson(res.body));
   const localChallengeBackoff = res.diag?.localCooldown && res.diag.isChallenge429;
@@ -1176,7 +1259,13 @@ function siteRateLimitError(res: SiteHttpResponse): SiteError {
   const reason = res.isChallenge ? "站点安全检查返回 HTTP 429" : "请求过于频繁";
   const fallback = wait > 0 ? `${reason}，请在 ${Math.ceil(wait / 1000)} 秒后再试` : `${reason}，请稍后再试`;
   const message = isChallenge429 ? "站点安全检查返回 HTTP 429，可直接重试" : serverErr || fallback;
-  return new SiteError(message, { status: 429, retryAfterMs: wait, isChallenge429 });
+  return new SiteError(message, {
+    status: 429,
+    retryAfterMs: wait,
+    isChallenge429,
+    isLocalCooldown: isPureLocalCooldown,
+    localCooldownMs: localWaitMs,
+  });
 }
 
 async function getJsonOrThrow(
@@ -1220,9 +1309,10 @@ async function mutateJsonOrThrow(
   url: string,
   method: "POST" | "PUT" | "DELETE",
   form?: Record<string, string>,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  expectedSession?: ExpectedSession
 ): Promise<any> {
-  const res = await siteRequest(url, method, form, extraHeaders);
+  const res = await siteRequest(url, method, form, extraHeaders, { expectedSession });
   if (res.status === 429) throw siteRateLimitError(res);
   if (res.isChallenge) {
     throw buildChallengeSiteError(res, "需要完成安全确认");
@@ -1714,7 +1804,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
     const cachedUnread = overlayedCache.filter((item) => !item.read).length;
     if (rawUnread > cachedUnread) {
       // 服务端回报了新增未读通知：立即使短缓存失效，既不压低新角标，也保证点进「消息」直接看到新通知
-      shortNotifCache = null;
+      invalidateNotificationShortCache();
       unread = rawUnread;
     } else if (Date.now() - shortNotifCache.ts <= SHORT_LIST_CACHE_TTL_MS) {
       unread = resolveAuthoritativeUnreadCount(overlayedCache, rawUnread, 60);
@@ -2106,7 +2196,13 @@ export async function fetchTopicFeed(params: {
     usersMap.set(Number(u.id), u);
   }
 
-  const rawTopics: any[] = data?.topic_list?.topics ?? data?.topics ?? [];
+  // A 200 error envelope is not a successful empty ranking. Keep the previous
+  // list available for manual retry, but accept a real empty topics array.
+  const receivedTopics = data?.topic_list?.topics ?? data?.topics;
+  if (sort === "top" && !Array.isArray(receivedTopics)) {
+    throw new SiteError("热门话题响应不完整，请稍后重试");
+  }
+  const rawTopics: any[] = receivedTopics ?? [];
   const topics = rawTopics.map((t) => mapTopicListEntry(t, usersMap));
   const moreUrl = data?.topic_list?.more_topics_url;
   const result = {
@@ -2122,6 +2218,187 @@ export async function fetchTopicFeed(params: {
     }
     setBoundedMapEntry(shortFeedCache, url, { ts: nowMs, data: result }, MAX_SHORT_FEED_CACHE);
   }
+  return result;
+}
+
+export function buildCustomRangeTopSearchQuery(params: {
+  after?: string;
+  before?: string;
+  order?: CustomTopOrder;
+  categorySlug?: string | null;
+  categoryId?: number | null;
+  tag?: string | null;
+}): string {
+  const parts: string[] = ["in:first"];
+  const cleanAfter = (params.after || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanAfter)) {
+    parts.push(`after:${cleanAfter}`);
+  }
+  const cleanBefore = (params.before || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanBefore)) {
+    parts.push(`before:${cleanBefore}`);
+  }
+  let resolvedCatSlug = (params.categorySlug || "").trim().replace(/^#/, "");
+  if (!resolvedCatSlug && params.categoryId) {
+    const cat = findCategoryMeta(params.categoryId);
+    if (cat) {
+      resolvedCatSlug =
+        cat.hasServerParent && cat.parentSlug && !cat.slug.includes("/")
+          ? `${cat.parentSlug}:${cat.slug}`
+          : cat.slug.replace("/", ":");
+    }
+  }
+  if (resolvedCatSlug) {
+    parts.push(`category:${resolvedCatSlug}`);
+  }
+  const cleanTag = (params.tag || "").trim().replace(/^#/, "");
+  if (cleanTag) {
+    parts.push(`tags:${cleanTag}`);
+  }
+  const order: CustomTopOrder =
+    params.order === "views" || params.order === "posts" ? params.order : "likes";
+  parts.push(`order:${order}`);
+  return parts.join(" ");
+}
+
+export async function fetchCustomRangeTopTopics(params: {
+  after?: string;
+  before?: string;
+  order?: CustomTopOrder;
+  categorySlug?: string | null;
+  categoryId?: number | null;
+  tag?: string | null;
+  page?: number;
+  bypassShortCache?: boolean;
+}): Promise<{ topics: TopicSummary[]; hasMore: boolean }> {
+  const safePage = Math.max(1, Math.floor(params.page ?? 1));
+  const query = buildCustomRangeTopSearchQuery(params);
+  const url = `https://linux.do/search.json?q=${encodeURIComponent(query)}&page=${safePage}`;
+
+  const canUseShortCache =
+    safePage === 1 &&
+    !params.bypassShortCache &&
+    Date.now() >= forceNextRetryUntilMs;
+  if (canUseShortCache) {
+    const hit = shortFeedCache.get(url);
+    if (hit && Date.now() - hit.ts <= SHORT_LIST_CACHE_TTL_MS) {
+      return hit.data;
+    }
+  }
+
+  // Strictly background=true (`Discourse-Background: true`) so custom-range searches NEVER trigger foreground CF popups
+  const data = await getJsonOrThrow(url, true);
+
+  const topicsMap = new Map<number, any>();
+  for (const t of data?.topics ?? []) {
+    const tid = Number(t?.id || 0);
+    if (tid > 0) topicsMap.set(tid, t);
+  }
+  const usersMap = new Map<number, any>();
+  for (const u of data?.users ?? []) {
+    const uid = Number(u?.id || 0);
+    if (uid > 0) usersMap.set(uid, u);
+  }
+
+  const seenTopicIds = new Set<number>();
+  const topics: TopicSummary[] = [];
+
+  const mapSearchTopicAndPost = (t: any, p?: any): TopicSummary | null => {
+    const tid = Number(t?.id || p?.topic_id || 0);
+    if (!(tid > 0) || seenTopicIds.has(tid)) return null;
+    seenTopicIds.add(tid);
+
+    if (t && Array.isArray(t.posters) && t.posters.length > 0 && usersMap.size > 0) {
+      const mapped = mapTopicListEntry(t, usersMap);
+      if (p?.blurb && !mapped.excerpt) {
+        mapped.excerpt = stripHtmlTags(String(p.blurb)).slice(0, 180) || undefined;
+      }
+      if (p?.like_count != null && mapped.likeCount === 0) {
+        mapped.likeCount = Number(p.like_count || 0);
+      }
+      return mapped;
+    }
+
+    const catId = t?.category_id != null ? Number(t.category_id) : undefined;
+    const catMeta = findCategoryMeta(catId);
+    const fallbackCatName = catId ? CANONICAL_NAME_BY_ID.get(catId) : undefined;
+    const postsCount = Math.max(1, Number(t?.posts_count || 1));
+    const replyCount = Math.max(0, postsCount - 1, Number(t?.reply_count || 0));
+    const tags: string[] = Array.isArray(t?.tags)
+      ? t.tags
+          .map((tg: any) => (typeof tg === "string" ? tg : String(tg?.name || "")))
+          .filter(Boolean)
+      : [];
+    const opUsername = String(
+      p?.username || t?.last_poster_username || "linuxdo"
+    ).trim() || "linuxdo";
+    const opName = p?.name ? String(p.name).trim() || undefined : undefined;
+    const opAvatar = String(p?.avatar_template || "");
+    const rawTitle = String(
+      t?.title || t?.fancy_title || p?.topic_title_headline || `话题 #${tid}`
+    );
+
+    return {
+      id: tid,
+      title: stripHtmlTags(rawTitle) || `话题 #${tid}`,
+      slug: String(t?.slug || "topic"),
+      excerpt: stripHtmlTags(String(p?.blurb || t?.excerpt || "")).slice(0, 180) || undefined,
+      postsCount,
+      replyCount,
+      views: Number(t?.views || 0),
+      likeCount: Math.max(Number(t?.like_count || 0), Number(p?.like_count || 0)),
+      highestPostNumber: Number(t?.highest_post_number || postsCount),
+      lastReadPostNumber:
+        t?.last_read_post_number != null ? Number(t.last_read_post_number) : undefined,
+      unreadPosts: Number(t?.unread_posts || t?.unread || 0),
+      unseen: Boolean(t?.unseen),
+      pinned: Boolean(t?.pinned || t?.pinned_globally),
+      closed: Boolean(t?.closed),
+      archived: Boolean(t?.archived),
+      bookmarked: Boolean(t?.bookmarked),
+      hasAcceptedAnswer: Boolean(t?.has_accepted_answer),
+      categoryId: catId,
+      categoryName: catMeta?.displayName || fallbackCatName,
+      categoryColorHex: catMeta?.colorHex,
+      tags,
+      createdAt: String(t?.created_at || p?.created_at || ""),
+      lastPostedAt: String(t?.last_posted_at || t?.bumped_at || t?.created_at || p?.created_at || ""),
+      originalPoster: {
+        userId: Number(p?.user_id || 0),
+        username: opUsername,
+        name: opName,
+        avatarTemplate: opAvatar,
+        animatedAvatar: p?.animated_avatar ? String(p.animated_avatar) : null,
+        primaryGroupName: p?.primary_group_name ? String(p.primary_group_name) : null,
+        flair: p ? parseFlairFromObj(p) : null,
+      },
+    };
+  };
+
+  for (const p of data?.posts ?? []) {
+    const tid = Number(p?.topic_id || 0);
+    if (!(tid > 0)) continue;
+    const item = mapSearchTopicAndPost(topicsMap.get(tid), p);
+    if (item) topics.push(item);
+  }
+  for (const t of data?.topics ?? []) {
+    const item = mapSearchTopicAndPost(t, undefined);
+    if (item) topics.push(item);
+  }
+
+  const result = {
+    topics,
+    hasMore: Boolean(data?.grouped_search_result?.more_full_page_results),
+  };
+
+  if (safePage === 1 && topics.length > 0) {
+    const nowMs = Date.now();
+    for (const [k, v] of shortFeedCache.entries()) {
+      if (nowMs - v.ts > SHORT_LIST_CACHE_TTL_MS) shortFeedCache.delete(k);
+    }
+    setBoundedMapEntry(shortFeedCache, url, { ts: nowMs, data: result }, MAX_SHORT_FEED_CACHE);
+  }
+
   return result;
 }
 
@@ -2345,6 +2622,7 @@ export function parsePostModel(
     isDeletedTombstone,
     acceptedAnswer: Boolean(p.accepted_answer),
     canAcceptAnswer: Boolean(p.can_accept_answer),
+    userSignature: typeof p.user_signature === "string" && p.user_signature.trim() ? p.user_signature.trim() : null,
   };
 }
 
@@ -2356,6 +2634,7 @@ let lastTopicTrackVisitAtMs = 0;
 const SHORT_LIST_CACHE_TTL_MS = 12000;
 const shortFeedCache = new Map<string, { ts: number; data: { topics: TopicSummary[]; hasMore: boolean } }>();
 let shortNotifCache: { ts: number; items: NotificationItem[]; nextPageUrl: string | null } | null = null;
+let notifCacheEpoch = 0;
 
 const MAX_TRACKED_NOTIF_IDS = 1000;
 const MAX_PENDING_MARK_READ_IDS = 500;
@@ -2395,7 +2674,7 @@ function ensureNotificationOwner(username?: string | null): void {
     locallyReadNotifIds.clear();
     pendingMarkReadNotifIds.clear();
     confirmedTopicReadFloors.clear();
-    shortNotifCache = null;
+    invalidateNotificationShortCache();
   }
   notificationOwner = clean;
 }
@@ -2408,11 +2687,17 @@ export function resetNotificationReadState(): void {
   locallyReadNotifIds.clear();
   pendingMarkReadNotifIds.clear();
   confirmedTopicReadFloors.clear();
-  shortNotifCache = null;
+  invalidateNotificationShortCache();
 }
 
 export function invalidateNotificationShortCache(): void {
+  notifCacheEpoch += 1;
   shortNotifCache = null;
+  for (const key of inflightGetRequests.keys()) {
+    if (key.endsWith(":https://linux.do/notifications.json?limit=60&silent=true")) {
+      inflightGetRequests.delete(key);
+    }
+  }
 }
 
 export function resolveAuthoritativeUnreadCount(
@@ -2521,7 +2806,7 @@ export function clearTopicDetailCache(): void {
   cardReads.clear();
   topicDetailMemoryCache.clear();
   shortFeedCache.clear();
-  shortNotifCache = null;
+  invalidateNotificationShortCache();
 }
 
 export function getCachedTopicDetail(topicId: number): TopicDetailModel | null {
@@ -2803,8 +3088,49 @@ export async function fetchTopicDetail(
   const posts = rawPosts.map((p) =>
     parsePostModel(p, topicId, authorBadgesMap, lastReadPostNum)
   );
+  const rawTopicBookmarks: any[] = Array.isArray(data?.bookmarks) ? data.bookmarks : [];
+  let topicLevelBm: {
+    id: number;
+    name: string | null;
+    reminderAt: string | null;
+    bookmarkableId: number;
+    bookmarkableType: "Post" | "Topic";
+  } | null = null;
+  for (const bm of rawTopicBookmarks) {
+    const bmId = Number(bm?.id || 0);
+    const bmTargetId = Number(bm?.bookmarkable_id || 0);
+    const bmType = String(bm?.bookmarkable_type || "");
+    if (!(bmId > 0) || !(bmTargetId > 0)) continue;
+    const bmName = bm?.name ? String(bm.name).trim() || null : null;
+    const bmReminder = bm?.reminder_at ? String(bm.reminder_at).trim() || null : null;
+    if (bmType === "Post") {
+      const targetPost = posts.find((pt) => pt.id === bmTargetId);
+      if (targetPost) {
+        targetPost.bookmarked = true;
+        targetPost.bookmarkId = targetPost.bookmarkId || bmId;
+        targetPost.bookmarkName = targetPost.bookmarkName ?? bmName;
+        targetPost.bookmarkReminderAt = targetPost.bookmarkReminderAt ?? bmReminder;
+        if (targetPost.postNumber === 1 && !topicLevelBm) {
+          topicLevelBm = { id: bmId, name: bmName, reminderAt: bmReminder, bookmarkableId: bmTargetId, bookmarkableType: "Post" };
+        }
+      } else if (streamIds[0] === bmTargetId && !topicLevelBm) {
+        topicLevelBm = { id: bmId, name: bmName, reminderAt: bmReminder, bookmarkableId: bmTargetId, bookmarkableType: "Post" };
+      }
+    } else if (bmType === "Topic" && bmTargetId === Number(data.id || topicId)) {
+      topicLevelBm = { id: bmId, name: bmName, reminderAt: bmReminder, bookmarkableId: bmTargetId, bookmarkableType: "Topic" };
+    }
+  }
   const createdByObj = data?.details?.created_by;
   const opFloorPost = posts.find((p) => p.postNumber === 1);
+  if (!topicLevelBm && opFloorPost?.bookmarked && opFloorPost.bookmarkId) {
+    topicLevelBm = {
+      id: opFloorPost.bookmarkId,
+      name: opFloorPost.bookmarkName ?? null,
+      reminderAt: opFloorPost.bookmarkReminderAt ?? null,
+      bookmarkableId: opFloorPost.id,
+      bookmarkableType: "Post",
+    };
+  }
   const opUsername = String(createdByObj?.username || opFloorPost?.username || posts[0]?.username || "");
   const opDisplayName = String(
     createdByObj?.name || opFloorPost?.displayName || opUsername || ""
@@ -2848,6 +3174,69 @@ export async function fetchTopicDetail(
   const participantUsernames: string[] = rawParticipants
     .filter((p: any) => Boolean(p?.username) && Number(p?.post_count ?? 1) > 0)
     .map((p: any) => String(p.username).trim().toLowerCase());
+  const topicMapParticipants: TopicMapParticipant[] = rawParticipants
+    .filter((p: any) => Boolean(p?.username) && Number(p?.post_count ?? 1) > 0)
+    .map((p: any) => {
+      const username = String(p.username).trim();
+      const avatarTemplate = String(p.avatar_template || "");
+      return {
+        id: Number(p.id || 0),
+        username,
+        name: String(p.name || username).trim() || username,
+        avatarUrl: resolveAvatarUrl(avatarTemplate, 64),
+        avatarTemplate,
+        animatedAvatar: p.animated_avatar ? String(p.animated_avatar) : null,
+        primaryGroupName: p.primary_group_name ? String(p.primary_group_name) : null,
+        flair: parseFlairFromObj(p),
+        postCount: Math.max(1, Number(p.post_count ?? 1)),
+      };
+    });
+  const rawTopicLinks: any[] = Array.isArray(data?.details?.links)
+    ? data.details.links
+    : [];
+  const topicMapLinks: TopicMapLink[] = rawTopicLinks
+    .filter((l: any) => Boolean(l?.url) && !l?.reflection)
+    .map((l: any): TopicMapLink => {
+      const rawUrl = String(l.url || "").trim();
+      const normalizedUrl = rawUrl.startsWith("/")
+        ? `https://linux.do${rawUrl}`
+        : rawUrl.startsWith("//")
+          ? `https:${rawUrl}`
+          : rawUrl;
+      let domain = String(l.domain || l.root_domain || "").trim();
+      if (!domain) {
+        try {
+          domain = new URL(normalizedUrl, "https://linux.do").hostname;
+        } catch {
+          domain = "";
+        }
+      }
+      return {
+        url: normalizedUrl,
+        title: stripHtmlTags(String(l.title || "")).trim(),
+        domain,
+        clicks: Math.max(0, Number(l.clicks || 0)),
+        internal: Boolean(l.internal),
+        attachment: Boolean(l.attachment),
+      };
+    })
+    .sort((a, b) => b.clicks - a.clicks);
+  const topicMap: TopicMapInfo = {
+    createdAt: String(data.created_at || opFloorPost?.createdAt || ""),
+    lastPostedAt: String(
+      data.last_posted_at ||
+        posts[posts.length - 1]?.createdAt ||
+        data.created_at ||
+        opFloorPost?.createdAt ||
+        ""
+    ),
+    participantCount: Math.max(
+      Number(data.participant_count || 0),
+      topicMapParticipants.length
+    ),
+    participants: topicMapParticipants,
+    links: topicMapLinks,
+  };
   const replyCost = resolveTopicReplyCost(data.reply_cost, tags, opFloorPost?.cookedHtml);
   const viewerParticipated =
     Boolean(data?.posted) || posts.some((p) => Boolean(p.yours));
@@ -2863,7 +3252,12 @@ export async function fetchTopicDetail(
     views: Number(data.views || 0),
     postsCount: Number(data.posts_count || posts.length || 1),
     likeCount: Number(data.like_count || 0),
-    bookmarked: Boolean(data.bookmarked),
+    bookmarked: Boolean(data.bookmarked || topicLevelBm),
+    bookmarkId: topicLevelBm?.id ?? null,
+    bookmarkName: topicLevelBm?.name ?? null,
+    bookmarkReminderAt: topicLevelBm?.reminderAt ?? null,
+    bookmarkableId: topicLevelBm?.bookmarkableId ?? (opFloorPost?.id || streamIds[0] || null),
+    bookmarkableType: topicLevelBm?.bookmarkableType ?? ((opFloorPost?.id || streamIds[0]) ? "Post" : "Topic"),
     closed: Boolean(data.closed),
     archived: Boolean(data.archived),
     notificationLevel: Number(data?.details?.notification_level ?? 1),
@@ -2888,6 +3282,7 @@ export async function fetchTopicDetail(
     replyCost,
     viewerParticipated,
     participantUsernames,
+    topicMap,
   };
   if (lastReadPostNum != null && lastReadPostNum > 0) {
     recordConfirmedTopicFloorForNotifications(detail.id, lastReadPostNum);
@@ -3387,23 +3782,50 @@ export async function deleteBookmarkById(bookmarkId: number): Promise<void> {
   await mutateJsonOrThrow(`https://linux.do/bookmarks/${bookmarkId}.json`, "DELETE");
 }
 
+export async function removeTopicBookmarks(topicId: number): Promise<void> {
+  await mutateJsonOrThrow(`https://linux.do/t/${topicId}/remove_bookmarks.json`, "PUT");
+}
+
+export async function openOrCreateDirectMessageChannel(
+  targetUsername: string
+): Promise<{ id: number; rawChannel: any }> {
+  const clean = targetUsername.trim().replace(/^[@＠]+/, "").trim();
+  if (!clean) throw new SiteError("目标用户名无效");
+  const data = await mutateJsonOrThrow(
+    "https://linux.do/chat/api/direct-message-channels",
+    "POST",
+    { "target_usernames[]": clean }
+  );
+  const ch = data?.channel;
+  const id = Number(ch?.id || 0);
+  if (!(id > 0)) {
+    throw new SiteError("无法向该用户发起聊天");
+  }
+  return { id, rawChannel: ch };
+}
+
 export async function saveBookmarkWithDetails(params: {
   postId: number;
+  bookmarkableType?: "Post" | "Topic";
   existingBookmarkId?: number | null;
   name?: string;
   reminderAt?: string | null;
   autoDeletePreference?: number;
 }): Promise<{ id: number; name?: string | null; reminderAt?: string | null }> {
+  const isUpdate = Boolean(params.existingBookmarkId && params.existingBookmarkId > 0);
+  const cleanName = (params.name || "").trim();
   const form: Record<string, string> = {
     bookmarkable_id: String(params.postId),
-    bookmarkable_type: "Post",
-    name: (params.name || "").trim(),
+    bookmarkable_type: params.bookmarkableType === "Topic" ? "Topic" : "Post",
+    name: cleanName,
     auto_delete_preference: String(params.autoDeletePreference ?? 3),
   };
   if (params.reminderAt) {
     form.reminder_at = params.reminderAt;
+  } else if (isUpdate) {
+    form.reminder_at = "";
   }
-  if (params.existingBookmarkId) {
+  if (isUpdate && params.existingBookmarkId) {
     const res = await mutateJsonOrThrow(
       `https://linux.do/bookmarks/${params.existingBookmarkId}.json`,
       "PUT",
@@ -3411,14 +3833,14 @@ export async function saveBookmarkWithDetails(params: {
     );
     return {
       id: Number(res?.id || params.existingBookmarkId),
-      name: (params.name || "").trim() || null,
+      name: cleanName || null,
       reminderAt: params.reminderAt || null,
     };
   }
   const data = await mutateJsonOrThrow("https://linux.do/bookmarks.json", "POST", form);
   return {
     id: createdBookmarkId(data),
-    name: (params.name || "").trim() || null,
+    name: cleanName || null,
     reminderAt: params.reminderAt || null,
   };
 }
@@ -3568,6 +3990,9 @@ export async function sendTopicTimingsBatch(
 
 export const desktopScreenTrack = new ScreenTrackController({
   sendBatch: sendTopicTimingsBatch,
+  minSendIntervalMs: 15_000,
+  postVerifyQuietMs: 20_000,
+  startupQuietMs: 15_000,
   onConfirmed: (topicId, maxPostNum) => {
     recordConfirmedTopicFloorForNotifications(topicId, maxPostNum);
   },
@@ -3681,31 +4106,118 @@ export function normalizeNotificationsLoadMoreUrl(raw: unknown): string | null {
   return `https://linux.do/notifications.json?${query}`;
 }
 
-export async function fetchChatHistory(owner: string, channel: number, before?: number) {
+export async function fetchChatHistory(
+  owner: string,
+  channel: number,
+  before?: number,
+  opts?: { background?: boolean }
+) {
   const url = "https://linux.do/chat/api/channels/" + channel + "/messages?page_size=30&direction=past" +
     (before ? "&target_message_id=" + before : "");
-  return messageRows(await getJsonOrThrow(url, false, undefined, owner), channel);
+  return messageRows(
+    await getJsonOrThrow(url, Boolean(opts?.background), { Referer: "https://linux.do/chat/c/-/" + channel }, owner),
+    channel
+  );
 }
 
-export async function sendChatMessage(channel: number, message: string, replyTo?: number, uploadId?: number): Promise<number> {
+export const LINDO_AUTHOR_USERNAME = "jedilus";
+
+export class DiagnosticSendError extends Error {
+  readonly notice: string;
+  constructor(notice: string) {
+    super(notice);
+    this.name = "DiagnosticSendError";
+    this.notice = notice;
+  }
+}
+
+function classifyDiagnosticSendError(err: unknown, duringMessagePost: boolean): DiagnosticSendError {
+  if (err instanceof DiagnosticSendError) return err;
+  if (err instanceof Error && err.message.includes("账号已切换")) {
+    return new DiagnosticSendError("已导出，账号已切换");
+  }
+  if (err instanceof SiteError) {
+    if (err.isAuthRequired) return new DiagnosticSendError("已导出，账号已切换");
+    if (err.isVerification || err.isChallenge429) return new DiagnosticSendError("已导出，需完成站点验证后再发送");
+    if (err.status === 429) return new DiagnosticSendError("已导出，请求较频繁，未发送");
+    if (duringMessagePost && (err.status === 0 || err.status >= 500)) {
+      return new DiagnosticSendError("已导出，发送未确认，请查看聊天");
+    }
+    return new DiagnosticSendError("已导出，未发送");
+  }
+  return new DiagnosticSendError(duringMessagePost ? "已导出，发送未确认，请查看聊天" : "已导出，未发送");
+}
+
+export async function sendDiagnosticReport(
+  username: string,
+  report: { generation?: number; content: string; fileName: string }
+): Promise<number> {
+  if (!username.trim() || username === "linuxdo_user") {
+    throw new DiagnosticSendError("已导出，账号已切换");
+  }
+  const generation = report.generation;
+  if (!generation || !Number.isSafeInteger(generation) || generation < 1) {
+    throw new DiagnosticSendError("已导出，未发送");
+  }
+  const session = {username, generation};
+  let channelId = 0;
+  let fileId = 0;
+  try {
+    const {channel} = await mutateJsonOrThrow("https://linux.do/chat/api/direct-message-channels", "POST",
+      {"target_usernames[]": LINDO_AUTHOR_USERNAME}, undefined, session);
+    const chat = channel?.chatable;
+    if (channel?.chatable_type !== "DirectMessage" || !Number.isSafeInteger(channel.id) || channel.id <= 0 ||
+        chat?.group !== false || !Array.isArray(chat.users) || chat.users.length !== 1 ||
+        chat.users[0]?.username?.toLowerCase() !== LINDO_AUTHOR_USERNAME) {
+      throw new DiagnosticSendError("已导出，未发送");
+    }
+    channelId = channel.id;
+    const bytes = new TextEncoder().encode(report.content);
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += 0x4000) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x4000)));
+    }
+    const upload = await uploadMediaToSite(report.fileName.replace(/\.log$/, ".txt"), "text/plain",
+      btoa(chunks.join("")), session, "chat-composer");
+    const file = chatFile(upload.uploadId, upload.originalFilename, upload.url);
+    if (!file) throw new DiagnosticSendError("已导出，未发送");
+    fileId = file.id;
+  } catch (err) {
+    throw classifyDiagnosticSendError(err, false);
+  }
+  try {
+    await sendChatMessage(channelId, "Lindo 诊断日志", undefined, fileId, session);
+    return channelId;
+  } catch (err) {
+    throw classifyDiagnosticSendError(err, true);
+  }
+}
+
+export async function sendChatMessage(channel: number, message: string, replyTo?: number, uploadId?: number, expectedSession?: ExpectedSession): Promise<number> {
   if (uploadId != null && (!Number.isSafeInteger(uploadId) || uploadId <= 0)) throw new Error("附件无效");
   if (!message.trim() && !uploadId) throw new Error("请输入消息或附加文件");
   const form: Record<string, string> = { message };
   if (replyTo) form.in_reply_to_id = String(replyTo);
   if (uploadId) form["upload_ids[]"] = String(uploadId);
-  const data = await mutateJsonOrThrow("https://linux.do/chat/" + channel + ".json", "POST", form);
+  const data = await mutateJsonOrThrow(
+    "https://linux.do/chat/" + channel + ".json",
+    "POST",
+    form,
+    { Referer: "https://linux.do/chat/c/-/" + channel },
+    expectedSession
+  );
   if (!Number.isSafeInteger(data?.message_id) || data.message_id <= 0) throw new Error("未确认发送结果，请先刷新核对");
   return data.message_id;
 }
 
 export async function markChatRead(channel: number, messageId: number) {
   const result = await mutateJsonOrThrow("https://linux.do/chat/api/channels/" + channel + "/read", "PUT",
-    { message_id: String(messageId) }, { "Discourse-Background": "true" });
+    { message_id: String(messageId) }, { "Discourse-Background": "true", Referer: "https://linux.do/chat/c/-/" + channel });
   if (result.success !== true && result.success !== "OK") throw new Error("未能确认已读状态");
 }
 
-export function fetchChatChannels(owner: string): Promise<unknown> {
-  return getJsonOrThrow("https://linux.do/chat/api/me/channels", true, undefined, owner);
+export function fetchChatChannels(owner: string, foreground = false): Promise<unknown> {
+  return getJsonOrThrow("https://linux.do/chat/api/me/channels", !foreground, undefined, owner);
 }
 
 export async function fetchNotificationsPage(
@@ -3737,6 +4249,7 @@ export async function fetchNotificationsPage(
     }
     requestUrl = normalized;
   }
+  const requestEpoch = notifCacheEpoch;
   const data = await getJsonOrThrow(requestUrl);
   const list: any[] = Array.isArray(data?.notifications) ? data.notifications : [];
   const rawNextUrl = normalizeNotificationsLoadMoreUrl(data?.load_more_notifications);
@@ -3883,11 +4396,13 @@ export async function fetchNotificationsPage(
   const overlayed = overlayNotificationsWithLocalState(parsed);
 
   if (isFirstPage) {
-    shortNotifCache = { ts: Date.now(), items: overlayed, nextPageUrl: resolvedNextUrl };
-    const pageUnread = overlayed.filter((x) => !x.read).length;
-    if (overlayed.length < 60 || pageUnread < overlayed.length) {
-      const resolved = resolveAuthoritativeUnreadCount(overlayed, pageUnread, 60);
-      setUnreadBadgeInRust(resolved).catch(() => {});
+    if (requestEpoch === notifCacheEpoch) {
+      shortNotifCache = { ts: Date.now(), items: overlayed, nextPageUrl: resolvedNextUrl };
+      const pageUnread = overlayed.filter((x) => !x.read).length;
+      if (overlayed.length < 60 || pageUnread < overlayed.length) {
+        const resolved = resolveAuthoritativeUnreadCount(overlayed, pageUnread, 60);
+        setUnreadBadgeInRust(resolved).catch(() => {});
+      }
     }
     if (pendingMarkReadNotifIds.size > 0) {
       void drainPendingMarkReads();
@@ -4218,27 +4733,78 @@ export function mergeSearchUserHits(
   return merged.slice(0, Math.max(1, limit));
 }
 
+const directoryUserSearchCache = new Map<string, { expiresAt: number; items: CommunitySearchUserHit[] }>();
+const directoryUserSearchInFlight = new Map<string, Promise<CommunitySearchUserHit[]>>();
+const mentionUserSearchCache = new Map<string, { expiresAt: number; items: MentionUserCandidate[] }>();
+const mentionUserSearchInFlight = new Map<string, Promise<MentionUserCandidate[]>>();
+const categoryAllowedTagCache = new Map<string, { expiresAt: number; result: TagChoiceResult }>();
+const categoryAllowedTagInFlight = new Map<string, Promise<TagChoiceResult>>();
+const linkPickerSearchCache = new Map<string, { expiresAt: number; items: CommunitySearchHit[] }>();
+const linkPickerSearchInFlight = new Map<string, Promise<CommunitySearchHit[]>>();
+
+function putBoundedCache<T>(map: Map<string, T>, key: string, value: T, maxSize = 64): void {
+  map.delete(key);
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 export async function searchDirectoryUsers(
   term: string,
-  limit = 15
+  limit = 15,
+  background = true,
+  useCache = true
 ): Promise<CommunitySearchUserHit[]> {
   const clean = term.trim().replace(/^[@＠]/, "").trim();
   if (!clean) return [];
   const safeLimit = Math.max(1, Math.min(30, limit));
-  const data = await getJsonOrThrow(
-    `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=false&limit=${safeLimit}`
-  );
-  const rawUsers: CommunitySearchUserHit[] = Array.isArray(data?.users)
-    ? data.users
-        .filter((u: any) => Boolean(u?.username))
-        .map((u: any) => ({
-          username: String(u.username),
-          name: u.name ? String(u.name) : undefined,
-          avatarTemplate: String(u.avatar_template || ""),
-          trustLevel: u.trust_level != null ? Number(u.trust_level) : undefined,
-        }))
-    : [];
-  return mergeSearchUserHits(rawUsers, [], clean, safeLimit);
+  const cacheKey = `${clean.toLowerCase()}|${safeLimit}`;
+  if (useCache) {
+    const now = Date.now();
+    const cached = directoryUserSearchCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.items;
+    }
+  }
+  const inflight = directoryUserSearchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<CommunitySearchUserHit[]> => {
+    try {
+      const data = await getJsonOrThrow(
+        `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=false&limit=${safeLimit}`,
+        background
+      );
+      const rawUsers: CommunitySearchUserHit[] = Array.isArray(data?.users)
+        ? data.users
+            .filter((u: any) => Boolean(u?.username))
+            .map((u: any) => ({
+              username: String(u.username),
+              name: u.name ? String(u.name) : undefined,
+              avatarTemplate: String(u.avatar_template || ""),
+              trustLevel: u.trust_level != null ? Number(u.trust_level) : undefined,
+            }))
+        : [];
+      const merged = mergeSearchUserHits(rawUsers, [], clean, safeLimit);
+      if (useCache) {
+        putBoundedCache(directoryUserSearchCache, cacheKey, { expiresAt: Date.now() + 30_000, items: merged });
+      }
+      return merged;
+    } catch (err) {
+      if (background && err instanceof SiteError && (err.isVerification || err.status === 429)) {
+        return [];
+      }
+      throw err;
+    } finally {
+      directoryUserSearchInFlight.delete(cacheKey);
+    }
+  })();
+
+  directoryUserSearchInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function searchCommunity(
@@ -4260,7 +4826,7 @@ export async function searchCommunity(
     `https://linux.do/search.json?q=${encodeURIComponent(fullQ)}&page=${safePage}`
   );
   const userPromise = inlineUserTerm
-    ? searchDirectoryUsers(inlineUserTerm, 6).catch(() => [] as CommunitySearchUserHit[])
+    ? searchDirectoryUsers(inlineUserTerm, 6, true, false).catch(() => [] as CommunitySearchUserHit[])
     : Promise.resolve([] as CommunitySearchUserHit[]);
   const [data, directoryUsers] = await Promise.all([searchPromise, userPromise]);
   const parsed = parseSearchRoot(data);
@@ -4326,17 +4892,50 @@ export async function fetchRecentTopicsForLinkPicker(limit = 15): Promise<Commun
 export async function searchTopicsForLinkPicker(query: string): Promise<CommunitySearchHit[]> {
   const cleanQ = query.trim();
   if (!cleanQ) return [];
-  try {
-    const quick = await getJsonOrThrow(
-      `https://linux.do/search/query.json?term=${encodeURIComponent(cleanQ)}&include_blurbs=true`
-    );
-    const parsed = parseSearchRoot(quick);
-    if (parsed.posts.length > 0) return parsed.posts.slice(0, 12);
-  } catch (err) {
-    if (err instanceof SiteError && (err.isVerification || err.status === 429)) throw err;
+  const cacheKey = cleanQ.toLowerCase();
+  const now = Date.now();
+  const cached = linkPickerSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.items;
   }
-  const full = await searchCommunity(cleanQ, 1);
-  return full.posts.slice(0, 12);
+  const inflight = linkPickerSearchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<CommunitySearchHit[]> => {
+    try {
+      try {
+        const quick = await getJsonOrThrow(
+          `https://linux.do/search/query.json?term=${encodeURIComponent(cleanQ)}&include_blurbs=true`,
+          true
+        );
+        const parsed = parseSearchRoot(quick);
+        if (parsed.posts.length > 0) {
+          const items = parsed.posts.slice(0, 12);
+          putBoundedCache(linkPickerSearchCache, cacheKey, { expiresAt: Date.now() + 30_000, items });
+          return items;
+        }
+      } catch (err) {
+        if (err instanceof SiteError && (err.isVerification || err.status === 429)) return [];
+      }
+      try {
+        const fallback = await getJsonOrThrow(
+          `https://linux.do/search.json?q=${encodeURIComponent(cleanQ)}&page=1`,
+          true
+        );
+        const items = parseSearchRoot(fallback).posts.slice(0, 12);
+        putBoundedCache(linkPickerSearchCache, cacheKey, { expiresAt: Date.now() + 30_000, items });
+        return items;
+      } catch (err) {
+        if (err instanceof SiteError && (err.isVerification || err.status === 429)) return [];
+        throw err;
+      }
+    } finally {
+      linkPickerSearchInFlight.delete(cacheKey);
+    }
+  })();
+
+  linkPickerSearchInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function searchUsersForMention(
@@ -4345,21 +4944,46 @@ export async function searchUsersForMention(
 ): Promise<MentionUserCandidate[]> {
   const clean = term.trim().replace(/^[@＠]/, "");
   const topicParam = topicId && topicId > 0 ? `&topic_id=${topicId}` : "";
+  const cacheKey = `${clean.toLowerCase()}|${topicId ?? 0}`;
+  const now = Date.now();
+  const cached = mentionUserSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.items;
+  }
+  const inflight = mentionUserSearchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
   const url = `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=true&include_mentionable_groups=true&limit=8${topicParam}`;
-  const data = await getJsonOrThrow(url);
-  const users: MentionUserCandidate[] = (data?.users ?? []).map((u: any) => ({
-    username: String(u.username || ""),
-    name: u.name ? String(u.name) : undefined,
-    avatarTemplate: String(u.avatar_template || ""),
-    isGroup: false,
-  }));
-  const groups: MentionUserCandidate[] = (data?.groups ?? []).map((g: any) => ({
-    username: String(g.name || ""),
-    name: g.full_name ? String(g.full_name) : "群组",
-    avatarTemplate: "",
-    isGroup: true,
-  }));
-  return [...users, ...groups].filter((x) => Boolean(x.username));
+  const task = (async (): Promise<MentionUserCandidate[]> => {
+    try {
+      const data = await getJsonOrThrow(url, true);
+      const users: MentionUserCandidate[] = (data?.users ?? []).map((u: any) => ({
+        username: String(u.username || ""),
+        name: u.name ? String(u.name) : undefined,
+        avatarTemplate: String(u.avatar_template || ""),
+        isGroup: false,
+      }));
+      const groups: MentionUserCandidate[] = (data?.groups ?? []).map((g: any) => ({
+        username: String(g.name || ""),
+        name: g.full_name ? String(g.full_name) : "群组",
+        avatarTemplate: "",
+        isGroup: true,
+      }));
+      const items = [...users, ...groups].filter((x) => Boolean(x.username));
+      putBoundedCache(mentionUserSearchCache, cacheKey, { expiresAt: Date.now() + 45_000, items });
+      return items;
+    } catch (err) {
+      if (err instanceof SiteError && (err.isVerification || err.status === 429)) {
+        return [];
+      }
+      throw err;
+    } finally {
+      mentionUserSearchInFlight.delete(cacheKey);
+    }
+  })();
+
+  mentionUserSearchInFlight.set(cacheKey, task);
+  return task;
 }
 
 /* ==================== 7. 创作台版块可选标签查询 (1:1 对齐 fetchCategoryAllowedTags) ==================== */
@@ -4398,45 +5022,70 @@ export async function fetchCategoryAllowedTags(
     }
   }
 
-  // CRITICAL: Do NOT pass `limit=24`! Discourse raises 400 InvalidParameters if `limit > SiteSetting.max_tag_search_results`.
-  let data: any;
-  try {
-    data = await getJsonOrThrow(url);
-  } catch (err) {
-    if (err instanceof SiteError && (err.isVerification || err.status === 429 || err.isAuthRequired)) {
-      throw err;
+  const cacheKey = `${categoryId}|${cleanQ.toLowerCase()}|${cleanSelected.map((s) => s.toLowerCase()).sort().join(",")}|${resolvedIds.join(",")}`;
+  const now = Date.now();
+  const cached = categoryAllowedTagCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.result;
+  }
+  const inflight = categoryAllowedTagInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<TagChoiceResult> => {
+    try {
+      // CRITICAL: Do NOT pass `limit=24`! Discourse raises 400 InvalidParameters if `limit > SiteSetting.max_tag_search_results`.
+      let data: any;
+      try {
+        data = await getJsonOrThrow(url, true);
+      } catch (err) {
+        if (err instanceof SiteError && (err.isVerification || err.status === 429 || err.isAuthRequired)) {
+          return {
+            options: [],
+            requiredGroup: null,
+            forbiddenMessage: null,
+            canCreateTag: siteCanCreateTag,
+          };
+        }
+        data = await getJsonOrThrow(`${url}&limit=5`, true);
+      }
+
+      const seen = new Set<string>();
+      const options: TagChoiceOption[] = [];
+      for (const r of data?.results ?? []) {
+        if (!r || typeof r !== "object") continue;
+        const name = String(
+          r.name || r.text || (typeof r.id === "string" ? r.id : "") || ""
+        ).trim();
+        if (!name || seen.has(name.toLowerCase())) continue;
+        seen.add(name.toLowerCase());
+        options.push({
+          name,
+          id: typeof r.id === "number" ? r.id : null,
+          count: Number(r.count || 0),
+          disabled: Boolean(r.disabled),
+          reason: r.title ? String(r.title) : null,
+        });
+      }
+
+      const result: TagChoiceResult = {
+        options: options.slice(0, 100),
+        requiredGroup: data?.required_tag_group?.name ? String(data.required_tag_group.name) : null,
+        forbiddenMessage: data?.forbidden_message
+          ? String(data.forbidden_message)
+          : data?.forbidden
+            ? "该版块限制使用此标签"
+            : null,
+        canCreateTag: siteCanCreateTag,
+      };
+      putBoundedCache(categoryAllowedTagCache, cacheKey, { expiresAt: Date.now() + 30_000, result });
+      return result;
+    } finally {
+      categoryAllowedTagInFlight.delete(cacheKey);
     }
-    data = await getJsonOrThrow(`${url}&limit=5`);
-  }
+  })();
 
-  const seen = new Set<string>();
-  const options: TagChoiceOption[] = [];
-  for (const r of data?.results ?? []) {
-    if (!r || typeof r !== "object") continue;
-    const name = String(
-      r.name || r.text || (typeof r.id === "string" ? r.id : "") || ""
-    ).trim();
-    if (!name || seen.has(name.toLowerCase())) continue;
-    seen.add(name.toLowerCase());
-    options.push({
-      name,
-      id: typeof r.id === "number" ? r.id : null,
-      count: Number(r.count || 0),
-      disabled: Boolean(r.disabled),
-      reason: r.title ? String(r.title) : null,
-    });
-  }
-
-  return {
-    options: options.slice(0, 100),
-    requiredGroup: data?.required_tag_group?.name ? String(data.required_tag_group.name) : null,
-    forbiddenMessage: data?.forbidden_message
-      ? String(data.forbidden_message)
-      : data?.forbidden
-        ? "该版块限制使用此标签"
-        : null,
-    canCreateTag: siteCanCreateTag,
-  };
+  categoryAllowedTagInFlight.set(cacheKey, task);
+  return task;
 }
 
 export interface BrowseTagSuggestion {
@@ -5000,6 +5649,7 @@ export async function fetchPublicUserProfile(username: string): Promise<PublicUs
     badgeCount: Math.max(Number(u.badge_count ?? 0), mergedBadges.length),
     badges: mergedBadges,
     canFollow: u.can_follow !== false,
+    canChatUser: u.can_chat_user !== false,
     isFollowedHint:
       typeof u.is_followed === "boolean"
         ? u.is_followed
@@ -5250,7 +5900,7 @@ export async function fetchSiteCustomEmojis(forceRefresh = false): Promise<Custo
 
   const run = (async (): Promise<CustomEmojiItem[]> => {
     try {
-      const data = await getJsonOrThrow("https://linux.do/emojis.json");
+      const data = await getJsonOrThrow("https://linux.do/emojis.json", true);
       const out: CustomEmojiItem[] = [];
       const seen = new Set<string>();
 

@@ -217,6 +217,7 @@ describe("GuestLoginGuideModal & WelcomeLoginScreen clean 3-method login UX", ()
   });
 
   it("renders WelcomeLoginScreen cleanly without Passkey small print or manual paste inputs", () => {
+    const browse = vi.fn();
     const el = mountElement(
       React.createElement(WelcomeLoginScreen, {
         isDark: false,
@@ -225,7 +226,7 @@ describe("GuestLoginGuideModal & WelcomeLoginScreen clean 3-method login UX", ()
         onPrimaryWebLogin: vi.fn(),
         onBrowserOneClickAuth: vi.fn(),
         onOpenQrLogin: vi.fn(),
-        onGuestBrowse: vi.fn(),
+        onGuestBrowse: browse,
       })
     );
 
@@ -236,7 +237,15 @@ describe("GuestLoginGuideModal & WelcomeLoginScreen clean 3-method login UX", ()
     expect(el.textContent).not.toContain("Passkey");
     expect(el.textContent).not.toContain("粘贴回调链接");
     expect(el.textContent).not.toContain("_t");
-    expect(el.querySelector("input")).toBeNull();
+    expect(el.querySelector('input:not([type="checkbox"])')).toBeNull();
+    const check = el.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(check.checked).toBe(false);
+    expect(check.parentElement?.textContent).toContain("下次打开直接看帖");
+    act(() => check.click());
+    expect(browse).not.toHaveBeenCalled();
+    act(() => findButtonByText(el,"先逛逛")!.click());
+    expect(browse).toHaveBeenCalledOnce();
+    localStorage.removeItem("lindo.start.unauthed.v1");
   });
 });
 

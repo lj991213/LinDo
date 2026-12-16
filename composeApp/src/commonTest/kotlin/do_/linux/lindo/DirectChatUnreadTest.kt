@@ -81,4 +81,79 @@ class DirectChatUnreadTest {
         job.cancelAndJoin()
         assertTrue(bus.activeChannels().isEmpty())
     }
+
+    @Test fun initialSnapshotResumesSubscriptionsWithoutImmediateHttpBurst() = runTest {
+        var payload = "[]"
+        val bus = DiscourseMessageBusClient(
+            pollTransport = { _, _ -> 200 to payload }, isForegroundProvider = { true },
+            shouldPauseProvider = { false }, rateLimitRemainingMsProvider = { 0 },
+            initialDelayMs = 300_000, scope = backgroundScope
+        )
+        val cached = snapshot(0)
+        var reads = 0
+        val values = mutableListOf<Boolean>()
+        val job = launch {
+            directChatUnreadUpdates(
+                fetch = { reads++; snapshot(1) },
+                bus = bus,
+                initialSnapshot = cached
+            ).collect { values.add(it) }
+        }
+        advanceTimeBy(10_000)
+        assertEquals(0, reads, "Fresh cached snapshot must avoid firing GET /chat/api/me/channels on short resume")
+        assertEquals(listOf(false), values)
+        assertEquals(5L, bus.cursorFor("/chat/7/new-messages"))
+
+        payload = """[{"channel":"/chat/7/new-messages","message_id":6,"data":{}}]"""
+        bus.pollOnceInternal()
+        advanceTimeBy(8_001)
+        assertEquals(1, reads, "Incoming MessageBus event must still reconcile via HTTP")
+        assertEquals(listOf(false, true), values)
+        job.cancelAndJoin()
+    }
+
+    @Test fun chatAttachmentSupportsSubdomainsShortPathUploadSchemeAndImageHeuristics() {
+        val subdomain = chatAttachment(10L, "pic.webp", "https://assets.ldstatic.com/original/4X/a/b/c.webp")
+        assertNotNull(subdomain)
+        assertTrue(subdomain.image)
+
+        val shortUrl = chatAttachment(11L, "photo.png", "upload://hash123.png")
+        assertNotNull(shortUrl)
+        assertEquals("https://linux.do/uploads/short-url/hash123.png", shortUrl.url)
+        assertTrue(shortUrl.image)
+
+        val parsed = parseChatMessages(Json.parseToJsonElement("""
+            {"messages":[{"id":5,"message":"","user":{"username":"bob"},"created_at":"2026-01-01T00:00:00Z","uploads":[
+                {"id":21,"original_filename":"screen.png","short_path":"/uploads/short-url/abcNoExt","width":640,"height":480,"thumbnail":{"url":"https://img.ldstatic.com/optimized/1/thumb.webp"}},
+                {"id":22,"original_filename":"bad.png","url":"https://evil.example/uploads/a.png"},
+                {"id":23,"original_filename":"trav.txt","url":"https://linux.do/uploads/../secret.txt"}
+            ]}]}
+        """).jsonObject, 7).single()
+        val only = parsed.attachments.single()
+        assertEquals(21L, only.id)
+        assertEquals("https://linux.do/uploads/short-url/abcNoExt", only.url)
+        assertEquals("https://img.ldstatic.com/optimized/1/thumb.webp", only.previewUrl)
+        assertTrue(only.image, "Extensionless short_path with image filename/dimensions must be recognized as image")
+    }
+
+    @Test fun mergeChatArrivalHandlesLateMessagesAndServerEchoReconciliation() {
+        val file = ChatAttachment(71L, "demo.txt", "https://linux.do/uploads/default/original/1/demo.txt")
+        val m1 = ChatMessage(1L, "bob", "first", "2026-01-01T00:00:00Z")
+        val m3Local = ChatMessage(3L, "alice", "hello", "2026-01-01T00:00:02Z", attachments = listOf(file))
+        val m2Late = ChatMessage(2L, "bob", "late", "2026-01-01T00:00:01Z", attachments = listOf(file))
+        val m3ServerNoUpload = ChatMessage(3L, "alice", "hello", "2026-01-01T00:00:02Z", attachments = emptyList())
+
+        val withLate = assertNotNull(mergeChatArrival(listOf(m1, m3Local), m2Late))
+        assertEquals(listOf(1L, 2L, 3L), withLate.map { it.id })
+
+        val dedupedLate = assertNotNull(mergeChatArrival(withLate, m2Late))
+        assertEquals(listOf(1L, 2L, 3L), dedupedLate.map { it.id })
+
+        val reconciled = assertNotNull(mergeChatArrival(dedupedLate, m3ServerNoUpload))
+        assertEquals(listOf(1L, 2L, 3L), reconciled.map { it.id })
+        assertTrue(reconciled.last().attachments.isEmpty(), "Server echo without upload must replace local optimistic preview")
+
+        val tooOld = mergeChatArrival(listOf(m2Late, m3ServerNoUpload), m1)
+        assertNull(tooOld, "Message older than loaded window must not be spliced before earliest loaded message")
+    }
 }

@@ -41,7 +41,7 @@ internal object ApiWebViewRecyclePolicy {
         lastRebuildAtMs: Long,
         nowMs: Long
     ): Boolean {
-        if (reason != "network_changed_recycle") return false
+        if (reason != "network_changed_recycle" && reason != "long_resume_recycle") return false
         if (!hasReadyHealthyWebView) return false
         if (currentRouteSignature.isBlank() || currentRouteSignature != lastBuiltRouteSignature) return false
         return lastRebuildAtMs > 0L && (nowMs - lastRebuildAtMs) < SAME_ROUTE_RECYCLE_COALESCE_WINDOW_MS

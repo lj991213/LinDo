@@ -32,6 +32,7 @@ interface SideRailProps {
   onUnpinTopic?: (topicId: number) => void;
   onMovePinnedTopic?: (topicId: number, direction: "up" | "down") => void;
   onSelectTab: (tab: MainTab) => void;
+  onJumpToLatestMessage?: () => void;
   onOpenSearch?: () => void;
   onPublishClick: () => void;
   onToggleTheme: () => void;
@@ -57,6 +58,7 @@ export const SideRail: React.FC<SideRailProps> = ({
   onUnpinTopic,
   onMovePinnedTopic,
   onSelectTab,
+  onJumpToLatestMessage,
   onOpenSearch,
   onPublishClick,
   onToggleTheme,
@@ -159,8 +161,11 @@ export const SideRail: React.FC<SideRailProps> = ({
               ? isMacos
                 ? "搜索 (⌘K)"
                 : "搜索 (Ctrl+K)"
-              : undefined
+              : tab === "MESSAGES"
+                ? "消息（双击定位最新未读，无未读时回到顶部）"
+                : undefined
         }
+        onDoubleClick={tab === "MESSAGES" && selected ? onJumpToLatestMessage : undefined}
         onClick={() => tab === "SEARCH" ? onOpenSearch?.() : onSelectTab(tab)}
         className={`lindo-no-drag group relative flex ${
           isHomeMascot ? "h-[56px]" : "h-[52px]"
@@ -212,7 +217,7 @@ export const SideRail: React.FC<SideRailProps> = ({
                 role="img"
                 aria-label="有未读聊天"
                 className={`absolute -top-1 ${badgeText ? "-left-1" : "-right-1"} h-2 w-2 rounded-full ${lightweight ? "" : "bg-red-500"}`}
-                style={lightweight ? { backgroundColor: "var(--ink-primary)" } : undefined}
+                style={lightweight ? { backgroundColor: "var(--error-fg)" } : undefined}
               />
             )}
             {badgeText ? (
