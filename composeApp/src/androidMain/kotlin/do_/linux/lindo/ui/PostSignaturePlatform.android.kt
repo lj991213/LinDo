@@ -18,11 +18,36 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import coil3.gif.repeatCount
 import coil3.request.ImageRequest
 import java.io.ByteArrayInputStream
 
 private const val SIGNATURE_SAFE_HTTPS_BASE_URL = "https://appassets.androidplatform.net/"
+
+private fun applySignatureWebViewColorScheme(webView: WebView, isDark: Boolean) {
+    runCatching {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            // Keep algorithmic raster inversion OFF; `<meta name="color-scheme">` + CSS `color-scheme`
+            // drives `@media (prefers-color-scheme)` inside adaptive SVGs natively without mangling light PNGs.
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, false)
+        } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
+                @Suppress("DEPRECATION")
+                WebSettingsCompat.setForceDarkStrategy(
+                    webView.settings,
+                    WebSettingsCompat.DARK_STRATEGY_WEB_THEME_DARKENING_ONLY
+                )
+            }
+            @Suppress("DEPRECATION")
+            WebSettingsCompat.setForceDark(
+                webView.settings,
+                if (isDark) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+            )
+        }
+    }
+}
 
 internal actual fun ImageRequest.Builder.configureSignatureAnimation(
     allowAnimated: Boolean
@@ -108,6 +133,7 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                             cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
                             loadsImagesAutomatically = true
                         }
+                        applySignatureWebViewColorScheme(this, isDark)
                         fun degradeToFallback(targetView: WebView?) {
                             targetView?.post {
                                 runCatching { targetView.stopLoading() }
@@ -124,8 +150,9 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
                                 request: WebResourceRequest?
                             ): Boolean {
                                 val target = request?.url?.toString()?.trim().orEmpty()
-                                if (target.startsWith("https://", ignoreCase = true) ||
-                                    target.startsWith("http://", ignoreCase = true)
+                                if ((target.startsWith("https://", ignoreCase = true) ||
+                                        target.startsWith("http://", ignoreCase = true)) &&
+                                    !isDirectSignatureImageAssetHref(target)
                                 ) {
                                     latestOnOpenLink(target)
                                 }
@@ -232,6 +259,7 @@ internal actual fun PlatformAnimatedSvgSignatureBox(
             },
             update = { view ->
                 val wv = view as? WebView ?: return@AndroidView
+                applySignatureWebViewColorScheme(wv, isDark)
                 if (wv.tag != htmlDocument) {
                     wv.tag = htmlDocument
                     webViewReady = false

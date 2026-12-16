@@ -559,7 +559,33 @@ class V1165FeaturesUnitTest {
         assertEquals(SignatureRenderKind.STATIC_OR_RASTER, originSig.kind)
         val publicSvgSig = normalizeAndClassifySignature("""<img src="https://readme-typing-svg.demolab.com/?lines=Lindo" />""")
         assertEquals(SignatureRenderKind.ANIMATED_SVG, publicSvgSig.kind)
-        assertTrue(buildSignatureWebViewDocument(publicSvgSig.sanitizedHtml, isDark = true).contains("""name="referrer" content="no-referrer""""))
+        val darkWebDoc = buildSignatureWebViewDocument(publicSvgSig.sanitizedHtml, isDark = true)
+        assertTrue(darkWebDoc.contains("""name="referrer" content="no-referrer""""))
+        assertTrue(darkWebDoc.contains("""name="color-scheme" content="dark""""))
+        assertTrue(darkWebDoc.contains("color-scheme: dark;"))
+
+        val pictureSig = normalizeAndClassifySignature(
+            """<picture><source media="(prefers-color-scheme: dark)" srcset="//cards.example.com/sig-dark.svg"><img src="https://cards.example.com/sig-light.svg" alt="sig"></picture>"""
+        )
+        assertEquals(SignatureRenderKind.ANIMATED_SVG, pictureSig.kind)
+        assertEquals("https://cards.example.com/sig-dark.svg", pictureSig.resolveStaticImageUrl(isDark = true))
+        assertEquals("https://cards.example.com/sig-light.svg", pictureSig.resolveStaticImageUrl(isDark = false))
+        val pinnedDarkDoc = buildSignatureWebViewDocument(pictureSig.sanitizedHtml, isDark = true)
+        assertTrue(pinnedDarkDoc.contains("""media="all""""))
+        val pinnedLightDoc = buildSignatureWebViewDocument(pictureSig.sanitizedHtml, isDark = false)
+        assertTrue(pinnedLightDoc.contains("""media="not all""""))
+        assertTrue(pinnedLightDoc.contains("""name="color-scheme" content="light""""))
+
+        // Self-image / lightbox anchors on image-only signatures must stay inert (null primaryLinkUrl),
+        // while genuine webpage links remain clickable.
+        val selfLinkedImgSig = normalizeAndClassifySignature(
+            """<a class="lightbox" href="https://cards.example.com/bodada.svg"><img src="https://cards.example.com/bodada.svg" /></a>"""
+        )
+        assertNull(selfLinkedImgSig.primaryLinkUrl)
+        val webpageLinkedSig = normalizeAndClassifySignature(
+            """<a href="https://github.com/lucaslus"><img src="https://cards.example.com/bodada.svg" /></a>"""
+        )
+        assertEquals("https://github.com/lucaslus", webpageLinkedSig.primaryLinkUrl)
 
         // Print HTML export strips responsive `srcset`, `sizes`, `data-srcset`, and `<picture><source>` elements
         val posts = listOf(

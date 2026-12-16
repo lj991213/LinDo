@@ -608,6 +608,71 @@ describe("LD-023: Official Reader Mode Fusion (TopicMap, Linear Bidirectional Re
     expect(guideEl.textContent).toContain("Alt");
     expect(guideEl.textContent).toContain("鼠标中键");
   });
+
+  it("does not open an unrelated topic image in lightbox when clicking an unlinked post signature image", async () => {
+    const onOpenImageLightbox = vi.fn();
+    const onNavigateTopicLink = vi.fn();
+    const posts = [
+      makePost(1, {
+        cookedHtml:
+          '<p>一楼附图：<img src="https://cdn3.ldstatic.com/original/4X/first_post_photo.png" alt="photo1" /><img src="https://cdn3.ldstatic.com/original/4X/second_post_photo.png" alt="photo2" /></p>',
+      }),
+      makePost(2, {
+        cookedHtml: "<p>二楼普通文字回复</p>",
+        userSignature: "https://cards.example.com/bodada-sig.svg",
+      }),
+      makePost(3, {
+        cookedHtml: "<p>三楼带超链接的签名</p>",
+        userSignature:
+          '<a href="https://linux.do/t/topic/9988/3"><img src="https://cards.example.com/linked-sig.svg" alt="sig" /></a>',
+      }),
+    ];
+    const el = mount(
+      React.createElement(
+        TopicReaderPane,
+        baseReaderProps({
+          detail: makeDetail(posts),
+          showPostSignatures: true,
+          onOpenImageLightbox,
+          onNavigateTopicLink,
+        })
+      )
+    );
+    await flush(2);
+
+    const sigImgs = el.querySelectorAll<HTMLImageElement>("[data-post-signature] img");
+    expect(sigImgs.length).toBe(2);
+
+    // 1. Clicking unlinked signature image on #2 must be completely inert (never hijack #1's gallery images!)
+    await act(async () => {
+      sigImgs[0].click();
+    });
+    expect(onOpenImageLightbox).not.toHaveBeenCalled();
+
+    // 2. Clicking a signature image explicitly wrapped in a webpage/topic link still navigates to that link without opening lightbox
+    await act(async () => {
+      sigImgs[1].click();
+    });
+    expect(onOpenImageLightbox).not.toHaveBeenCalled();
+    expect(onNavigateTopicLink).toHaveBeenCalledWith(9988, 3, undefined, 3);
+
+    // 3. Clicking an actual post body image in `.lindo-cooked` still opens the lightbox normally
+    const bodyImg = el.querySelector<HTMLImageElement>(".lindo-cooked img")!;
+    await act(async () => {
+      bodyImg.click();
+    });
+    expect(onOpenImageLightbox).toHaveBeenCalledTimes(1);
+    expect(onOpenImageLightbox).toHaveBeenCalledWith(
+      "https://cdn3.ldstatic.com/original/4X/first_post_photo.png",
+      {
+        images: [
+          "https://cdn3.ldstatic.com/original/4X/first_post_photo.png",
+          "https://cdn3.ldstatic.com/original/4X/second_post_photo.png",
+        ],
+        index: 0,
+      }
+    );
+  });
 });
 
 /* ============================================================================

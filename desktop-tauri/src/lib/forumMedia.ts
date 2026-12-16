@@ -797,6 +797,32 @@ export function observeCookedForumImages(container: HTMLElement | null): () => v
     }
   }
 
+  // 1c. Hydrate `<picture><source media="..." data-lindo-srcset="...">` (e.g. dark/light adaptive uploads on linux.do)
+  const pendingSources = Array.from(
+    container.querySelectorAll<HTMLSourceElement>("picture > source[data-lindo-srcset]")
+  );
+  for (const sourceEl of pendingSources) {
+    const targetUrl = sourceEl.getAttribute("data-lindo-srcset");
+    if (!targetUrl) continue;
+    const syncHit = getCachedForumMediaBlobUrl(targetUrl);
+    if (syncHit) {
+      sourceEl.setAttribute("srcset", syncHit);
+      sourceEl.removeAttribute("data-lindo-srcset");
+    } else {
+      let cancelled = false;
+      cleanups.push(() => {
+        cancelled = true;
+      });
+      fetchForumMediaBlobUrl(targetUrl).then((blobUrl) => {
+        if (cancelled || !sourceEl.isConnected) return;
+        if (blobUrl && sourceEl.getAttribute("data-lindo-srcset") === targetUrl) {
+          sourceEl.setAttribute("srcset", blobUrl);
+          sourceEl.removeAttribute("data-lindo-srcset");
+        }
+      });
+    }
+  }
+
   // 2. Hydrate same-origin bridged images via IntersectionObserver + cache
   const pending = Array.from(
     container.querySelectorAll<HTMLImageElement>("img[data-lindo-src]")

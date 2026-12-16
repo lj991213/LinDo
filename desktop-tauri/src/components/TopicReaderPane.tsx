@@ -2139,6 +2139,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         !target.classList.contains("avatar") &&
         !target.classList.contains("site-icon")
       ) {
+        const isSignatureImg = Boolean(target.closest("[data-post-signature]"));
         const wrappingAnchor = target.closest<HTMLAnchorElement>("a[href]");
         const wrappingHref = (wrappingAnchor?.getAttribute("href") || "").trim();
         const isWebpageImageLink = Boolean(
@@ -2148,56 +2149,68 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             (wrappingAnchor.getAttribute("data-image-link") === "1" ||
               (wrappingHref && !isDirectImageAssetHref(wrappingHref)))
         );
-        const wrappingOnebox = target.closest<HTMLElement>("aside.onebox");
-        const isOneboxThumbnail = Boolean(
-          wrappingOnebox &&
-            (wrappingOnebox.hasAttribute("data-internal-onebox-href") ||
-              wrappingOnebox.hasAttribute("data-onebox-href"))
-        );
-
-        // Webpage-linked images (e.g. red-envelope cover posters `[![](img)](url)`) and
-        // Onebox thumbnails must navigate to their link rather than hijacking into the image lightbox.
-        // Holding Alt/Option still lets power users inspect the raw image in the lightbox.
-        if (e.altKey || (!isWebpageImageLink && !isOneboxThumbnail)) {
-          e.preventDefault();
-          const fullSrc =
-            target.getAttribute("data-full-src") ||
-            target.getAttribute("data-canonical-src") ||
-            target.src;
-          if (fullSrc) {
-            // Collect all gallery images from the current post (or entire loaded topic if post has only 1 image)
-            const postScope = target.closest<HTMLElement>("[data-floor]") || scrollContainerRef.current;
-            const collectFrom = (scope: HTMLElement | null) => {
-              if (!scope) return [] as string[];
-              const list: string[] = [];
-              scope
-                .querySelectorAll<HTMLImageElement>(
-                  ".lindo-cooked img:not(.emoji):not(.avatar):not(.site-icon)"
-                )
-                .forEach((im) => {
-                  if (im !== target && im.closest('a[data-image-link="1"], aside.onebox')) return;
-                  const s =
-                    im.getAttribute("data-full-src") ||
-                    im.getAttribute("data-canonical-src") ||
-                    im.src;
-                  if (s && !list.includes(s)) list.push(s);
-                });
-              return list;
-            };
-            let galleryImages = collectFrom(postScope);
-            if (galleryImages.length <= 1 && scrollContainerRef.current) {
-              const topicImages = collectFrom(scrollContainerRef.current);
-              if (topicImages.length > galleryImages.length) {
-                galleryImages = topicImages;
-              }
-            }
-            const idx = Math.max(0, galleryImages.indexOf(fullSrc));
-            openLightbox(
-              fullSrc,
-              galleryImages.length > 1 ? { images: galleryImages, index: idx } : undefined
-            );
+        // Official Discourse `discourse-signatures` never opens post image lightboxes on signatures:
+        // unlinked signature images are inert on click, while webpage-linked signature badges fall through to `<a>` routing.
+        if (isSignatureImg) {
+          if (!isWebpageImageLink) {
+            return;
           }
-          return;
+        } else {
+          const wrappingOnebox = target.closest<HTMLElement>("aside.onebox");
+          const isOneboxThumbnail = Boolean(
+            wrappingOnebox &&
+              (wrappingOnebox.hasAttribute("data-internal-onebox-href") ||
+                wrappingOnebox.hasAttribute("data-onebox-href"))
+          );
+
+          // Webpage-linked images (e.g. red-envelope cover posters `[![](img)](url)`) and
+          // Onebox thumbnails must navigate to their link rather than hijacking into the image lightbox.
+          // Holding Alt/Option still lets power users inspect the raw image in the lightbox.
+          if (e.altKey || (!isWebpageImageLink && !isOneboxThumbnail)) {
+            e.preventDefault();
+            const fullSrc =
+              target.getAttribute("data-full-src") ||
+              target.getAttribute("data-canonical-src") ||
+              target.src;
+            if (fullSrc) {
+              // Collect all gallery images from the current post (or entire loaded topic if post has only 1 image)
+              const postScope = target.closest<HTMLElement>("[data-floor]") || scrollContainerRef.current;
+              const collectFrom = (scope: HTMLElement | null) => {
+                if (!scope) return [] as string[];
+                const list: string[] = [];
+                scope
+                  .querySelectorAll<HTMLImageElement>(
+                    ".lindo-cooked img:not(.emoji):not(.avatar):not(.site-icon)"
+                  )
+                  .forEach((im) => {
+                    if (im !== target && im.closest('a[data-image-link="1"], aside.onebox')) return;
+                    const s =
+                      im.getAttribute("data-full-src") ||
+                      im.getAttribute("data-canonical-src") ||
+                      im.src;
+                    if (s && !list.includes(s)) list.push(s);
+                  });
+                return list;
+              };
+              let galleryImages = collectFrom(postScope);
+              if (galleryImages.length <= 1 && scrollContainerRef.current) {
+                const topicImages = collectFrom(scrollContainerRef.current);
+                if (topicImages.length > galleryImages.length) {
+                  galleryImages = topicImages;
+                }
+              }
+              const foundIdx = galleryImages.indexOf(fullSrc);
+              if (foundIdx === -1) {
+                galleryImages = [fullSrc];
+              }
+              const idx = foundIdx >= 0 ? foundIdx : 0;
+              openLightbox(
+                fullSrc,
+                galleryImages.length > 1 ? { images: galleryImages, index: idx } : undefined
+              );
+            }
+            return;
+          }
         }
       }
       if (target.classList.contains("spoiled")) {

@@ -36,8 +36,13 @@ internal data class NormalizedPostSignature(
     val plainTextFallback: String,
     val singleImageUrl: String?,
     val primaryLinkUrl: String?,
-    val kind: SignatureRenderKind
-)
+    val kind: SignatureRenderKind,
+    val darkImageUrl: String? = null,
+    val lightImageUrl: String? = null
+) {
+    fun resolveStaticImageUrl(isDark: Boolean): String? =
+        if (isDark) (darkImageUrl ?: singleImageUrl) else (lightImageUrl ?: singleImageUrl)
+}
 
 private val BARE_URL_SIGNATURE_REGEX = Regex(
     """^(https?://\S+|//\S+|/uploads/\S+)$""",
@@ -67,10 +72,25 @@ private val IMG_SRC_REGEX = Regex(
     """<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>""",
     RegexOption.IGNORE_CASE
 )
+private val SOURCE_TAG_REGEX = Regex("""<source\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val MEDIA_ATTR_REGEX = Regex("""\bmedia\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+private val SRCSET_ATTR_REGEX = Regex("""\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')""", RegexOption.IGNORE_CASE)
+private val PREFERS_DARK_MEDIA_REGEX = Regex("""prefers-color-scheme\s*:\s*dark\b""", RegexOption.IGNORE_CASE)
+private val PREFERS_LIGHT_MEDIA_REGEX = Regex("""prefers-color-scheme\s*:\s*light\b""", RegexOption.IGNORE_CASE)
 private val ANCHOR_HREF_REGEX = Regex(
     """<a\b[^>]*?\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>""",
     RegexOption.IGNORE_CASE
 )
+private val DIRECT_SIGNATURE_IMAGE_HREF_REGEX = Regex(
+    """\.(?:png|jpe?g|webp|gif|avif|bmp|svg)(?:[?#]|$)|/uploads/(?:default|short-url)/|(?:^|//)(?:[^/]+\.)?ldstatic\.com/(?:original|optimized)/""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun isDirectSignatureImageAssetHref(rawUrl: String): Boolean {
+    val clean = rawUrl.trim()
+    if (clean.isEmpty()) return false
+    return DIRECT_SIGNATURE_IMAGE_HREF_REGEX.containsMatchIn(clean)
+}
 private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
 private val INLINE_SVG_ANIM_REGEX = Regex(
     """<animate\b|<animateTransform\b|<animateMotion\b|<set\b|@keyframes\b|animation\s*:""",
@@ -170,6 +190,27 @@ internal fun isLikelySvgSignatureUrl(url: String): Boolean {
     return KNOWN_DYNAMIC_SVG_HOST_HINTS.any { hint -> hint in clean }
 }
 
+private fun extractFirstSrcsetUrl(rawSrcset: String): String? {
+    val firstEntry = rawSrcset.trim().substringBefore(',').trim()
+    val rawUrl = firstEntry.substringBefore(' ').substringBefore('\t').trim()
+    return rawUrl.takeIf { it.isNotEmpty() }?.let(::resolveSignatureAssetUrl)
+}
+
+private fun pinPictureSourcesToTheme(fragment: String, isDark: Boolean): String {
+    if (!fragment.contains("<source", ignoreCase = true)) return fragment
+    return SOURCE_TAG_REGEX.replace(fragment) { match ->
+        val tag = match.value
+        val mediaMatch = MEDIA_ATTR_REGEX.find(tag) ?: return@replace tag
+        val mediaVal = mediaMatch.groupValues[1].ifEmpty { mediaMatch.groupValues[2] }
+        val pinnedMedia = when {
+            PREFERS_DARK_MEDIA_REGEX.containsMatchIn(mediaVal) -> if (isDark) "all" else "not all"
+            PREFERS_LIGHT_MEDIA_REGEX.containsMatchIn(mediaVal) -> if (!isDark) "all" else "not all"
+            else -> return@replace tag
+        }
+        tag.replaceRange(mediaMatch.range, """media="$pinnedMedia"""")
+    }
+}
+
 internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPostSignature {
     val trimmed = rawSignature?.trim().orEmpty()
     if (trimmed.isEmpty()) {
@@ -195,6 +236,8 @@ internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPos
     sanitized = UNSAFE_HREF_SRC_REGEX.replace(sanitized, "")
     sanitized = sanitized.replace(Regex("""\bsrc\s*=\s*"/uploads/""", RegexOption.IGNORE_CASE), """src="https://linux.do/uploads/""")
         .replace(Regex("""\bsrc\s*=\s*'/uploads/""", RegexOption.IGNORE_CASE), """src='https://linux.do/uploads/""")
+        .replace(Regex("""\bsrcset\s*=\s*"/uploads/""", RegexOption.IGNORE_CASE), """srcset="https://linux.do/uploads/""")
+        .replace(Regex("""\bsrcset\s*=\s*'/uploads/""", RegexOption.IGNORE_CASE), """srcset='https://linux.do/uploads/""")
         .trim()
 
     if (sanitized.isEmpty()) {
@@ -207,7 +250,24 @@ internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPos
         .map(::resolveSignatureAssetUrl)
         .toList()
 
-    val firstLink = ANCHOR_HREF_REGEX.find(sanitized)
+    var darkSourceUrl: String? = null
+    var lightSourceUrl: String? = null
+    val sourceUrls = ArrayList<String>(2)
+    for (match in SOURCE_TAG_REGEX.findAll(sanitized)) {
+        val tag = match.value
+        val srcsetVal = SRCSET_ATTR_REGEX.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+            ?: continue
+        val resolvedSrcsetUrl = extractFirstSrcsetUrl(srcsetVal) ?: continue
+        sourceUrls.add(resolvedSrcsetUrl)
+        val mediaVal = MEDIA_ATTR_REGEX.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }.orEmpty()
+        if (darkSourceUrl == null && PREFERS_DARK_MEDIA_REGEX.containsMatchIn(mediaVal)) {
+            darkSourceUrl = resolvedSrcsetUrl
+        } else if (lightSourceUrl == null && PREFERS_LIGHT_MEDIA_REGEX.containsMatchIn(mediaVal)) {
+            lightSourceUrl = resolvedSrcsetUrl
+        }
+    }
+
+    val rawFirstLink = ANCHOR_HREF_REGEX.find(sanitized)
         ?.let { (it.groupValues[1].ifEmpty { it.groupValues[2] }).trim() }
         ?.takeIf { it.isNotEmpty() }
         ?.let(::resolveSignatureAssetUrl)
@@ -223,16 +283,21 @@ internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPos
 
     val hasInlineSvg = sanitized.contains("<svg", ignoreCase = true)
     val hasAnimatedInlineSvg = hasInlineSvg && INLINE_SVG_ANIM_REGEX.containsMatchIn(sanitized)
-    val hasSvgImageUrl = imgUrls.any { isLikelySvgSignatureUrl(it) && !isFirstPartyProtectedSignatureHost(it) }
+    val allImageUrls = if (sourceUrls.isEmpty()) imgUrls else (imgUrls + sourceUrls)
+    val firstLink = rawFirstLink?.takeIf { href ->
+        plainText.isNotEmpty() || (href !in allImageUrls && !isDirectSignatureImageAssetHref(href))
+    }
+    val hasFirstPartyProtectedAsset = allImageUrls.any(::isFirstPartyProtectedSignatureHost)
+    val hasSvgImageUrl = !hasFirstPartyProtectedAsset && allImageUrls.any(::isLikelySvgSignatureUrl)
 
-    if (!hasInlineSvg && imgUrls.isEmpty() && plainText.isEmpty()) {
+    if (!hasInlineSvg && allImageUrls.isEmpty() && plainText.isEmpty()) {
         return NormalizedPostSignature("", "", null, null, SignatureRenderKind.EMPTY)
     }
 
     val singleImage = if (!hasInlineSvg && imgUrls.size == 1 && plainText.isEmpty()) {
         imgUrls.first()
     } else {
-        imgUrls.firstOrNull()
+        imgUrls.firstOrNull() ?: darkSourceUrl ?: lightSourceUrl
     }
 
     val kind = if (hasAnimatedInlineSvg || hasSvgImageUrl) {
@@ -246,22 +311,28 @@ internal fun normalizeAndClassifySignature(rawSignature: String?): NormalizedPos
         plainTextFallback = plainText,
         singleImageUrl = singleImage,
         primaryLinkUrl = firstLink,
-        kind = kind
+        kind = kind,
+        darkImageUrl = darkSourceUrl,
+        lightImageUrl = lightSourceUrl
     )
 }
 
 internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Boolean): String {
+    val scheme = if (isDark) "dark" else "light"
     val fg = if (isDark) "#9CA3AF" else "#6B7280"
     val linkFg = if (isDark) "#E5B84B" else "#B45309"
+    val themedFragment = pinPictureSourcesToTheme(sanitizedFragment, isDark)
     return """
         <!DOCTYPE html>
-        <html>
+        <html style="color-scheme: $scheme;">
         <head>
         <meta charset="utf-8" />
+        <meta name="color-scheme" content="$scheme" />
         <meta name="referrer" content="no-referrer" />
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
         <style>
-          html, body {
+          :root, html, body {
+            color-scheme: $scheme;
             margin: 0;
             padding: 0;
             background: transparent;
@@ -291,6 +362,7 @@ internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Bo
             box-shadow: none !important;
           }
           img, svg {
+            color-scheme: $scheme;
             max-height: 58px !important;
             max-width: 100% !important;
             width: auto;
@@ -302,7 +374,7 @@ internal fun buildSignatureWebViewDocument(sanitizedFragment: String, isDark: Bo
           }
         </style>
         </head>
-        <body><div class="sig-wrap">$sanitizedFragment</div></body>
+        <body><div class="sig-wrap">$themedFragment</div></body>
         </html>
     """.trimIndent()
 }
@@ -487,7 +559,7 @@ private fun StaticOrRasterSignatureContent(
             .then(clickMod),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        val imgUrl = normalized.singleImageUrl
+        val imgUrl = normalized.resolveStaticImageUrl(palette.isDark)
         if (!imgUrl.isNullOrBlank()) {
             val req = remember(platformCtx, imgUrl, allowAnimated) {
                 ImageRequest.Builder(platformCtx)
