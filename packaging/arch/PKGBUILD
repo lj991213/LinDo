@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Linux.do 社区原生桌面客户端（内置 BoringSSL ECH 与无感安全验证）"
 arch=('x86_64' 'aarch64')
 url="https://github.com/lucaslus/LinDo"
-license=('MIT')
+license=('GPL-3.0-only')
 depends=(
   'webkit2gtk-4.1'
   'gtk3'

@@ -44,7 +44,7 @@ Always report exact fresh counts (JUnit XML / vitest / cargo) from the commands 
   1. Align all lockstep version manifests to `X.Y.Z` (and Android `versionCode`) and pass `scripts/pre-release-check.sh`.
   2. **Merge into `main` first** (`git checkout main && git pull --ff-only && git merge --no-ff <release-or-fix-branch>`) and push `main` (`git push origin main`).
   3. **Cut the formal `vX.Y.Z` tag directly on `main`'s `HEAD`** (`git tag -a vX.Y.Z -m "..."`) and push the tag (`git push origin vX.Y.Z`). **Never** cut a formal `vX.Y.Z` tag on a side branch.
-- **External GitHub Pull Requests:** never copy-paste contributor diffs and manually close a PR. Preserve contributor authorship and GitHub `Merged` status — either merge via GitHub (pushing conflict-resolution updates to the contributor's branch when `maintainerCanModify` is enabled, or retargeting the PR base to an active `release/...` branch) or use `git merge --no-ff <pr-head-sha>` so GitHub automatically marks the PR `Merged` when it lands on `main`.
+- **External GitHub Pull Requests:** never copy-paste contributor diffs and manually close a PR. Preserve contributor authorship and immediate GitHub `MERGED` status — when integrating a PR into an active `release/...` branch, push the pre-merge `release/...` base to `origin` first, retarget the PR base via `gh api -X PATCH repos/lucaslus/LinDo/pulls/<N> -f base="release/..."`, resolve conflicts via `git merge --no-ff <pr-head-sha>`, and push `release/...` so GitHub immediately marks the PR `MERGED`.
 
 ## 4. DL preview portal (SSH host `dmit-lucaslus:/var/www/dl/`)
 

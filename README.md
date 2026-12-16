@@ -37,7 +37,7 @@
 
 ## 下载安装
 
-[![最新正式版](https://img.shields.io/github/v/release/lucaslus/LinDo?label=最新正式版&color=2ea043)](https://github.com/lucaslus/LinDo/releases/latest)　[官网按系统一键下载](https://lucaslus.github.io/LinDo/#download)　·　[GitHub Releases 最新版](https://github.com/lucaslus/LinDo/releases/latest)　·　[SHA256SUMS.txt](https://github.com/lucaslus/LinDo/releases/latest/download/SHA256SUMS.txt)
+[![最新正式版](https://img.shields.io/github/v/release/lucaslus/LinDo?label=最新正式版&color=2ea043)](https://github.com/lucaslus/LinDo/releases/latest)　[![开源协议](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)　[官网按系统一键下载](https://lucaslus.github.io/LinDo/#download)　·　[GitHub Releases 最新版](https://github.com/lucaslus/LinDo/releases/latest)　·　[SHA256SUMS.txt](https://github.com/lucaslus/LinDo/releases/latest/download/SHA256SUMS.txt)
 
 | 平台 | 支持格式与架构 | 获取方式 |
 | :--- | :--- | :--- |
@@ -45,6 +45,16 @@
 | **Windows** | 安装程序 `-setup.exe` · MSI（x64 / arm64，Win 10/11） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
 | **macOS** | Apple Silicon DMG · Intel DMG（macOS 11+） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
 | **Linux** | AppImage · DEB · RPM（x86_64 / arm64） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
+
+> [!IMPORTANT]
+> **🍎 macOS 首次打开提示「Apple 无法验证“Lindo”是否包含可能危害 Mac 安全的恶意软件」怎么办？**
+>
+> 由于安装包由公开的 GitHub Actions 自动构建且暂未接入 Apple 付费开发者公证，macOS（尤其是 macOS 15 Sequoia 及以上）首次打开浏览器下载的应用时会弹出安全拦截。**请勿点击「移到废纸篓」**，任选以下一种方式即可正常打开（**仅首次安装需要，后续应用内自动更新不会再弹窗**）：
+> 1. **系统设置放行（推荐）**：在弹窗中先点击 **「完成 (Done)」** → 打开 **「系统设置 → 隐私与安全性」** → 滑到底部找到有关 `"Lindo"` 的拦截提示，点击 **「仍要打开」** 即可。
+> 2. **终端一行秒开**：将 `Lindo` 拖入「应用程序（Applications）」文件夹后，打开终端执行：
+>    ```sh
+>    xattr -cr /Applications/Lindo.app
+>    ```
 
 Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) 本地构建。[分平台安装说明](https://lucaslus.github.io/LinDo/docs/install/)
 
@@ -169,6 +179,6 @@ adb shell am start -n do_.linux.lindo/.MainActivity --ez lindo.brand_preview tru
 
 ## 许可证
 
-LinDo 的项目代码使用 [MIT License](LICENSE)。LINUX DO 的名称、标志和截图中的社区内容，其权利属于各自权利人。
+LinDo 的项目代码使用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源协议。LINUX DO 的名称、标志和截图中的社区内容，其权利属于各自权利人。
 
 徽章内置矢量由 LINUX DO 提供的 Font Awesome Free SVG 转换而来。图标 © Fonticons, Inc.，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。[Font Awesome Free 许可](https://fontawesome.com/license/free)

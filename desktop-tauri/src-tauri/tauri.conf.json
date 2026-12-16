@@ -34,6 +34,7 @@
     "active": true,
     "targets": ["app", "msi", "nsis", "deb", "rpm", "appimage"],
     "category": "SocialNetworking",
+    "license": "GPL-3.0-only",
     "shortDescription": "Linux.do 社区原生桌面客户端",
     "icon": [
       "icons/32x32.png",
