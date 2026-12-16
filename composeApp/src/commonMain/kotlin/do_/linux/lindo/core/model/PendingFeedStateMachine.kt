@@ -27,7 +27,9 @@ data class PendingTopicWatermark(
 data class PendingFeedSnapshot(
     val freshPage0: List<TopicSummary> = emptyList(),
     val seenChanges: Map<Int, PendingTopicWatermark> = emptyMap(),
-    val fetchedAtMs: Long = 0L
+    val fetchedAtMs: Long = 0L,
+    val baselineMaxTopicId: Int = 0,
+    val newTopicsOnly: Boolean = false
 ) {
     fun mapTopics(transform: (TopicSummary) -> TopicSummary): PendingFeedSnapshot {
         if (freshPage0.isEmpty()) return this
@@ -87,7 +89,8 @@ fun countEffectivePendingTopics(
     }
     val currentById = currentTopics.associateBy { it.id }
     return snapshot.seenChanges.count { (id, watermark) ->
-        isWatermarkAheadOfTopic(watermark, currentById[id])
+        (!snapshot.newTopicsOnly || id > snapshot.baselineMaxTopicId) &&
+            isWatermarkAheadOfTopic(watermark, currentById[id])
     }
 }
 
@@ -95,29 +98,42 @@ fun countEffectivePendingTopics(
  * 评估一次后台静默轮询 `page = 0` 的结果，按唯一 `topic.id` 跨轮次去重累加活跃水位。
  * 当 `allowEmptyCurrent = true`（例如已完成同步但当前为空的「新帖 / 未读」列表）时，
  * 服务端新出现的话题同样会计入待应用快照。
+ * 当 `newTopicsOnly = true`（`LD-029`「仅提示新建主题」）时，仅统计并暂存 `topic.id > baselineMaxTopicId` 的全新创建话题，忽略旧帖顶起。
  */
 fun evaluatePendingFeedPoll(
     prev: PendingFeedSnapshot,
     currentTopics: List<TopicSummary>,
     freshPage0: List<TopicSummary>,
     nowMs: Long,
-    allowEmptyCurrent: Boolean = false
+    allowEmptyCurrent: Boolean = false,
+    newTopicsOnly: Boolean = false
 ): PendingFeedSnapshot {
+    val currentMaxId = currentTopics.maxOfOrNull { it.id } ?: 0
+    val resolvedBaselineMaxId = if (prev.baselineMaxTopicId > 0) {
+        maxOf(prev.baselineMaxTopicId, currentMaxId)
+    } else {
+        currentMaxId
+    }
     if (freshPage0.isEmpty() || (!allowEmptyCurrent && currentTopics.isEmpty())) {
-        return PendingFeedSnapshot()
+        return PendingFeedSnapshot(
+            baselineMaxTopicId = resolvedBaselineMaxId,
+            newTopicsOnly = newTopicsOnly
+        )
     }
     val currentById = currentTopics.associateBy { it.id }
     val freshById = freshPage0.associateBy { it.id }
     val changedInFresh = freshPage0.filter { item ->
-        !item.pinned && isTopicAheadOfCurrent(item, currentById[item.id])
-    }
-    if (changedInFresh.isEmpty()) {
-        return PendingFeedSnapshot()
+        !item.pinned &&
+            (!newTopicsOnly || item.id > resolvedBaselineMaxId) &&
+            isTopicAheadOfCurrent(item, currentById[item.id])
     }
 
     val nextSeen = LinkedHashMap<Int, PendingTopicWatermark>()
     for ((id, prevWatermark) in prev.seenChanges) {
-        if (id !in freshById && isWatermarkAheadOfTopic(prevWatermark, currentById[id])) {
+        if ((!newTopicsOnly || id > resolvedBaselineMaxId) &&
+            id !in freshById &&
+            isWatermarkAheadOfTopic(prevWatermark, currentById[id])
+        ) {
             nextSeen[id] = prevWatermark
         }
     }
@@ -128,6 +144,12 @@ fun evaluatePendingFeedPoll(
             postsCount = item.postsCount
         )
     }
+    if (nextSeen.isEmpty()) {
+        return PendingFeedSnapshot(
+            baselineMaxTopicId = resolvedBaselineMaxId,
+            newTopicsOnly = newTopicsOnly
+        )
+    }
     while (nextSeen.size > MAX_TRACKED_PENDING_TOPICS) {
         val eldestKey = nextSeen.keys.firstOrNull() ?: break
         nextSeen.remove(eldestKey)
@@ -136,7 +158,9 @@ fun evaluatePendingFeedPoll(
     return PendingFeedSnapshot(
         freshPage0 = freshPage0,
         seenChanges = nextSeen,
-        fetchedAtMs = nowMs
+        fetchedAtMs = nowMs,
+        baselineMaxTopicId = resolvedBaselineMaxId,
+        newTopicsOnly = newTopicsOnly
     )
 }
 

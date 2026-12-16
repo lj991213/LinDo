@@ -2755,6 +2755,10 @@ object LinuxDoRepository {
         clearPollVoteState()
         topicExcerptCache.clear()
         topicBookmarkIdCache.clear()
+        singlePostByFloorCache.clear()
+        synchronized(customRangeTopCacheLock) {
+            customRangeTopCache.clear()
+        }
         topicOpCache.clear()
         postAuthorCache.clear()
         postReactionSnapshots.clear()
@@ -2804,6 +2808,10 @@ object LinuxDoRepository {
         do_.linux.lindo.core.render.DiscourseAstParser.clearCache()
         topicExcerptCache.clear()
         topicBookmarkIdCache.clear()
+        singlePostByFloorCache.clear()
+        synchronized(customRangeTopCacheLock) {
+            customRangeTopCache.clear()
+        }
         topicOpCache.clear()
         postAuthorCache.clear()
         postReactionSnapshots.clear()
@@ -5849,6 +5857,259 @@ object LinuxDoRepository {
 
     data class TopicFeedPage(val topics: List<TopicSummary>, val hasMore: Boolean)
 
+    private val singlePostByFloorCache = java.util.concurrent.ConcurrentHashMap<String, PostItemModel>()
+    private val customRangeTopCacheLock = Any()
+    private val customRangeTopCache = LinkedHashMap<String, Pair<Long, TopicFeedPage>>()
+    private const val CUSTOM_TOP_RANGE_CACHE_TTL_MS = 5 * 60_000L
+    private val isoDateRegex = Regex("""^\d{4}-\d{2}-\d{2}$""")
+
+    internal fun buildCustomRangeTopSearchQuery(
+        afterDate: String,
+        beforeDate: String,
+        orderBy: String = "likes",
+        categorySlug: String? = null,
+        tag: String? = null
+    ): String {
+        val cleanAfter = afterDate.trim()
+        val cleanBefore = beforeDate.trim()
+        require(isoDateRegex.matches(cleanAfter)) { "Invalid afterDate: $afterDate" }
+        require(isoDateRegex.matches(cleanBefore)) { "Invalid beforeDate: $beforeDate" }
+        val (effectiveAfter, effectiveBefore) = if (cleanAfter <= cleanBefore) {
+            cleanAfter to cleanBefore
+        } else {
+            cleanBefore to cleanAfter
+        }
+        val cleanOrder = when (orderBy.trim().lowercase()) {
+            "views" -> "views"
+            "posts" -> "posts"
+            else -> "likes"
+        }
+        return buildString {
+            append("in:first after:").append(effectiveAfter)
+            append(" before:").append(effectiveBefore)
+            append(" order:").append(cleanOrder)
+            val cat = categorySlug?.trim()?.trim('/')?.takeIf { it.isNotEmpty() }
+            if (cat != null) {
+                append(" category:").append(cat)
+            }
+            val cleanTag = tag?.trim()?.trimStart('#')?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanTag != null) {
+                append(" tags:").append(cleanTag)
+            }
+        }
+    }
+
+    internal fun resolveCategorySearchSlug(categoryId: Int?): String? {
+        if (categoryId == null || categoryId <= 0) return null
+        val cat = findCategoryById(categoryId) ?: return categoryId.toString()
+        return when {
+            cat.hasServerParent && !cat.parentSlug.isNullOrBlank() && !cat.slug.contains("/") ->
+                "${cat.parentSlug}:${cat.slug}"
+            cat.slug.isNotBlank() -> cat.slug.replace('/', ':')
+            else -> cat.id.toString()
+        }
+    }
+
+    /**
+     * `LD-091` 自定义日期区间热榜：基于 `/search.json?q=in:first+after:...+before:...+order:...` 聚合，
+     * 强制携带 `Discourse-Background: true`、5 分钟内存缓存、429/挑战静默降级、游客态拦截零请求。
+     */
+    suspend fun fetchCustomRangeTopTopics(
+        afterDate: String,
+        beforeDate: String,
+        orderBy: String = "likes",
+        categorySlug: String? = null,
+        tag: String? = null,
+        page: Int = 1,
+        nowMs: Long = System.currentTimeMillis(),
+        forceRefresh: Boolean = false
+    ): TopicFeedPage = withContext(Dispatchers.IO) {
+        if (!UserApiKeyAuthManager.isAuthorized()) {
+            throw ApiReadException(
+                ApiFailureKind.Authentication,
+                customMessage = LinDoNetworkCopy.GUEST_TOPIC_LOGIN_REQUIRED.text
+            )
+        }
+        val query = runCatching {
+            buildCustomRangeTopSearchQuery(
+                afterDate = afterDate,
+                beforeDate = beforeDate,
+                orderBy = orderBy,
+                categorySlug = categorySlug,
+                tag = tag
+            )
+        }.getOrElse { return@withContext TopicFeedPage(emptyList(), false) }
+        val safePage = page.coerceAtLeast(1)
+        val cacheKey = "${UserApiKeyAuthManager.sessionGeneration}|$query|$safePage"
+        if (!forceRefresh) {
+            synchronized(customRangeTopCacheLock) {
+                val cached = customRangeTopCache[cacheKey]
+                if (cached != null && nowMs - cached.first <= CUSTOM_TOP_RANGE_CACHE_TTL_MS) {
+                    return@withContext cached.second
+                }
+            }
+        }
+
+        val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+        val endpoint = "https://linux.do/search.json?q=$encoded&page=$safePage"
+        val response = try {
+            executeHttp(
+                url = endpoint,
+                method = "GET",
+                extraHeaders = mapOf("Discourse-Background" to "true"),
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return@withContext TopicFeedPage(emptyList(), false)
+
+        val (status, body) = response
+        if (status !in 200..299 || looksLikeCloudflareChallenge(body)) {
+            return@withContext TopicFeedPage(emptyList(), false)
+        }
+
+        val parsedPage = runCatching {
+            val cleanBody = body.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)
+            val root = json.parseToJsonElement(cleanBody) as? JsonObject ?: return@runCatching null
+            parseCustomRangeSearchIntoTopicFeed(root)
+        }.getOrNull() ?: return@withContext TopicFeedPage(emptyList(), false)
+
+        synchronized(customRangeTopCacheLock) {
+            customRangeTopCache[cacheKey] = nowMs to parsedPage
+            while (customRangeTopCache.size > 60) {
+                val eldest = customRangeTopCache.keys.firstOrNull() ?: break
+                customRangeTopCache.remove(eldest)
+            }
+        }
+        parsedPage
+    }
+
+    private fun parseCustomRangeSearchIntoTopicFeed(root: JsonObject): TopicFeedPage {
+        val topicsMap = LinkedHashMap<Int, JsonObject>()
+        (root["topics"] as? JsonArray)?.forEach { elem ->
+            val obj = elem as? JsonObject ?: return@forEach
+            val tid = obj["id"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: return@forEach
+            topicsMap[tid] = obj
+        }
+        val usersByName = LinkedHashMap<String, TopicUser>()
+        (root["users"] as? JsonArray)?.forEach { elem ->
+            val uObj = elem as? JsonObject ?: return@forEach
+            val uname = uObj["username"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (uname.isNotEmpty()) {
+                val user = TopicUser(
+                    id = uObj["id"]?.jsonPrimitive?.intOrNull ?: 0,
+                    username = uname,
+                    name = uObj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                    avatarTemplate = uObj["avatar_template"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    animatedAvatar = uObj["animated_avatar"]?.jsonPrimitive?.contentOrNull
+                )
+                cacheTopicUserVisuals(user)
+                usersByName[uname.lowercase()] = user
+            }
+        }
+
+        val firstPostsByTopicId = LinkedHashMap<Int, JsonObject>()
+        (root["posts"] as? JsonArray)?.forEach { elem ->
+            val pObj = elem as? JsonObject ?: return@forEach
+            val tid = pObj["topic_id"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: return@forEach
+            if (tid !in firstPostsByTopicId || pObj["post_number"]?.jsonPrimitive?.intOrNull == 1) {
+                firstPostsByTopicId[tid] = pObj
+            }
+        }
+
+        val orderedTopicIds = LinkedHashSet<Int>()
+        firstPostsByTopicId.keys.forEach { orderedTopicIds.add(it) }
+        topicsMap.keys.forEach { orderedTopicIds.add(it) }
+
+        val summaries = orderedTopicIds.mapNotNull { tid ->
+            val tObj = topicsMap[tid]
+            val pObj = firstPostsByTopicId[tid]
+            val fallbackTitle = LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(tid)
+            val rawTitle = tObj?.get("title")?.jsonPrimitive?.contentOrNull
+                ?: tObj?.get("fancy_title")?.jsonPrimitive?.contentOrNull
+                ?: pObj?.get("topic_title_headline")?.jsonPrimitive?.contentOrNull
+                ?: fallbackTitle
+            val title = cleanSearchSnippet(rawTitle).ifBlank { fallbackTitle }
+            val catId = tObj?.get("category_id")?.jsonPrimitive?.intOrNull ?: 4
+            val (catName, catColor) = resolveCategoryMeta(catId)
+            val postsCount = (tObj?.get("posts_count")?.jsonPrimitive?.intOrNull ?: 1).coerceAtLeast(1)
+            val highestPostNum = maxOf(
+                postsCount,
+                tObj?.get("highest_post_number")?.jsonPrimitive?.intOrNull ?: postsCount
+            )
+            val replyCount = (tObj?.get("reply_count")?.jsonPrimitive?.intOrNull ?: (postsCount - 1)).coerceAtLeast(0)
+            val views = tObj?.get("views")?.jsonPrimitive?.intOrNull ?: 0
+            val likeCount = maxOf(
+                tObj?.get("like_count")?.jsonPrimitive?.intOrNull ?: 0,
+                pObj?.get("like_count")?.jsonPrimitive?.intOrNull ?: 0
+            )
+            val opUsername = pObj?.get("username")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: tObj?.get("last_poster_username")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: "linuxdo"
+            val opAvatarTpl = pObj?.get("avatar_template")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: usersByName[opUsername.lowercase()]?.avatarTemplate.orEmpty()
+            val opDisplayName = pObj?.get("name")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: usersByName[opUsername.lowercase()]?.name
+            val opUser = usersByName[opUsername.lowercase()]?.let { cached ->
+                if (cached.avatarTemplate.isNotBlank()) cached else cached.copy(avatarTemplate = opAvatarTpl)
+            } ?: TopicUser(
+                id = pObj?.get("user_id")?.jsonPrimitive?.intOrNull ?: 0,
+                username = opUsername,
+                name = opDisplayName,
+                avatarTemplate = opAvatarTpl
+            )
+            if (opAvatarTpl.isNotBlank()) {
+                cacheTopicUserVisuals(opUser)
+            }
+            val excerpt = cleanSearchSnippet(
+                pObj?.get("blurb")?.jsonPrimitive?.contentOrNull
+                    ?: tObj?.get("excerpt")?.jsonPrimitive?.contentOrNull
+            ).takeIf { it.isNotBlank() }
+            if (!excerpt.isNullOrBlank()) {
+                putBounded(topicExcerptCache, tid, excerpt)
+            }
+            val createdIso = tObj?.get("created_at")?.jsonPrimitive?.contentOrNull
+                ?: pObj?.get("created_at")?.jsonPrimitive?.contentOrNull
+                ?: ""
+            val lastPostedIso = tObj?.get("last_posted_at")?.jsonPrimitive?.contentOrNull
+                ?: tObj?.get("bumped_at")?.jsonPrimitive?.contentOrNull
+                ?: createdIso
+            TopicSummary(
+                id = tid,
+                title = title,
+                fancyTitle = tObj?.get("fancy_title")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                slug = tObj?.get("slug")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                postsCount = postsCount,
+                highestPostNumber = highestPostNum,
+                replyCount = replyCount,
+                views = views,
+                likeCount = likeCount,
+                categoryId = catId,
+                categoryName = catName,
+                categoryColorHex = catColor,
+                tags = parseTagsArray(tObj?.get("tags") as? JsonArray),
+                excerpt = excerpt,
+                pinned = false,
+                closed = tObj?.get("closed")?.jsonPrimitive?.booleanOrNull == true,
+                archived = tObj?.get("archived")?.jsonPrimitive?.booleanOrNull == true,
+                unseen = tObj?.get("unseen")?.jsonPrimitive?.booleanOrNull == true,
+                unreadPosts = tObj?.get("unread_posts")?.jsonPrimitive?.intOrNull ?: 0,
+                hasAcceptedAnswer = tObj?.get("has_accepted_answer")?.jsonPrimitive?.booleanOrNull == true,
+                lastPostedAt = formatRelativeTime(lastPostedIso.ifBlank { null }),
+                createdAtIso = createdIso,
+                lastPostedAtIso = lastPostedIso,
+                originalPoster = opUser
+            )
+        }
+        val hasMore = (root["grouped_search_result"] as? JsonObject)
+            ?.get("more_full_page_results")
+            ?.jsonPrimitive
+            ?.booleanOrNull == true
+        return TopicFeedPage(topics = summaries, hasMore = hasMore)
+    }
+
     suspend fun fetchTopicsPage(
         path: String = "latest.json",
         categoryId: Int? = null,
@@ -6442,7 +6703,17 @@ object LinuxDoRepository {
             !(NetworkRecoveryPolicy.enabled && NetworkRecoveryPolicy.verifying) &&
             latestPrivateRead.get()?.let { it.key == probe.key && it.at > probe.at } != true
         val headers = if (background) mapOf("Discourse-Background" to "true") else emptyMap()
+        val directEchBackgroundCheck = background &&
+            EchRoutingPolicy.snapshot.active &&
+            !EchRoutingPolicy.snapshot.vpnActive
         val cachedAccount = UserApiKeyAuthManager.currentUser
+
+        // 直连 ECH 场景下刚收到后台 403 时，与前一笔请求拉开 1.2s 间隔再探 /session/current.json，
+        // 避免 `403 -> 404 -> 404 -> GET /` 2 秒内 4 连发触发 Cloudflare 边缘节点按 IP 突发质询（HTTP 429 challenge）。
+        if (directEchBackgroundCheck && authFailure) {
+            kotlinx.coroutines.delay(1_200L)
+            if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
+        }
 
         // 1. 探测 /session/current.json 获取最权威的当前登录态：
         //    - 遇到网关 HTML 错误、Cloudflare 页面、429 限流或瞬时网络失败时保留现有登录态，绝不误踢用户；
@@ -6490,7 +6761,7 @@ object LinuxDoRepository {
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { return@withContext UserApiKeyAuthManager.fullProfileCache }
             if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
-            kotlinx.coroutines.delay(1_000L)
+            kotlinx.coroutines.delay(if (directEchBackgroundCheck) 1_600L else 1_000L)
             if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
             val confirmRes = executeHttp(
                 url = "https://linux.do/session/current.json",
@@ -6511,6 +6782,10 @@ object LinuxDoRepository {
                 LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "SessionCheck",
                     "Session denied twice, waiting for independent confirmation (writeHoldMs=30000)")
                 onConfirmation(false)
+                if (directEchBackgroundCheck) {
+                    kotlinx.coroutines.delay(1_800L)
+                    if (!denialStillCurrent()) return@withContext UserApiKeyAuthManager.fullProfileCache
+                }
                 // An endpoint 404/403 can be a gateway or route restriction, not an expired account.
                 // Confirm with a real forum document; never use a public /u/{name} profile as auth evidence.
                 val page = executeHttp("https://linux.do/", extraHeaders = headers + mapOf(
@@ -10068,6 +10343,9 @@ object LinuxDoRepository {
             )
         }
         if (id > 0) {
+            posts.forEach { p ->
+                putBounded(singlePostByFloorCache, "$id:${p.postNumber}", p, maxEntries = 500)
+            }
             posts.firstOrNull()?.cookedHtml?.let { firstCooked ->
                 val ex = extractPlainExcerptFromHtml(firstCooked)
                 if (ex.isNotBlank()) {
@@ -10278,6 +10556,8 @@ object LinuxDoRepository {
             loadedPosts = posts
         )
 
+        val parsedTopicMap = parseTopicMapFromTopicJson(root, posts)
+
         return TopicDetailModel(
             id = id,
             title = title,
@@ -10313,7 +10593,75 @@ object LinuxDoRepository {
             acceptedAnswerPostNumber = acceptedAnswerPostNumber,
             hasAcceptedAnswer = hasAcceptedAnswer,
             replyCost = resolvedReplyCost,
-            viewerParticipated = resolvedViewerParticipated
+            viewerParticipated = resolvedViewerParticipated,
+            topicMap = parsedTopicMap
+        )
+    }
+
+    internal fun parseTopicMapFromTopicJson(
+        root: JsonObject,
+        fallbackPosts: List<PostItemModel> = emptyList()
+    ): do_.linux.lindo.core.model.TopicMapInfo? {
+        val detailsObj = root["details"] as? JsonObject
+        val createdAt = root["created_at"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            .ifEmpty { fallbackPosts.firstOrNull { it.postNumber == 1 }?.createdAtIso.orEmpty() }
+        val lastPostedAt = root["last_posted_at"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            .ifEmpty { fallbackPosts.lastOrNull()?.createdAtIso.orEmpty() }
+        val participants = (detailsObj?.get("participants") as? JsonArray)?.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val uname = obj["username"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val uid = obj["id"]?.jsonPrimitive?.intOrNull ?: 0
+            val dName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: uname
+            val rawTpl = obj["avatar_template"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val avatarUrl = LinuxDoSiteRules.resolveStaticAvatarUrl(rawTpl, 144)
+            val postCount = (obj["post_count"]?.jsonPrimitive?.intOrNull ?: 1).coerceAtLeast(1)
+            do_.linux.lindo.core.model.TopicMapParticipant(
+                userId = uid,
+                username = uname,
+                displayName = dName,
+                avatarUrl = avatarUrl,
+                postCount = postCount
+            )
+        }.orEmpty()
+        val links = (detailsObj?.get("links") as? JsonArray)?.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            if (obj["reflection"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
+            val rawUrl = obj["url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val rawTitle = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val cleanTitle = decodeDiscourseHtmlSnippet(rawTitle)
+            val isInternal = obj["internal"]?.jsonPrimitive?.booleanOrNull == true ||
+                rawUrl.startsWith("/") ||
+                rawUrl.startsWith("https://linux.do", ignoreCase = true)
+            val domain = obj["domain"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: obj["root_domain"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: runCatching {
+                    java.net.URI(LinuxDoSiteRules.resolveUrl(rawUrl)).host?.removePrefix("www.").orEmpty()
+                }.getOrDefault("")
+            do_.linux.lindo.core.model.TopicMapLink(
+                url = rawUrl,
+                title = cleanTitle,
+                domain = domain,
+                clicks = (obj["clicks"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
+                isInternal = isInternal,
+                isAttachment = obj["attachment"]?.jsonPrimitive?.booleanOrNull == true
+            )
+        }?.sortedByDescending { it.clicks }.orEmpty()
+
+        val participantCount = maxOf(
+            root["participant_count"]?.jsonPrimitive?.intOrNull ?: 0,
+            participants.size
+        )
+        if (detailsObj == null && createdAt.isEmpty() && lastPostedAt.isEmpty() && participantCount == 0) {
+            return null
+        }
+        return do_.linux.lindo.core.model.TopicMapInfo(
+            createdAt = createdAt,
+            lastPostedAt = lastPostedAt,
+            participantCount = participantCount,
+            participants = participants,
+            links = links
         )
     }
 
@@ -12414,6 +12762,7 @@ object LinuxDoRepository {
      */
     suspend fun fetchPostByNumber(topicId: Int, postNumber: Int, background: Boolean = false): PostItemModel? = withContext(Dispatchers.IO) {
         if (topicId <= 0 || postNumber <= 0) return@withContext null
+        singlePostByFloorCache["$topicId:$postNumber"]?.let { return@withContext it }
         val res = executeHttp(
             url = "https://linux.do/posts/by_number/$topicId/$postNumber.json",
             method = "GET",
@@ -12424,6 +12773,75 @@ object LinuxDoRepository {
         runCatching {
             val obj = json.parseToJsonElement(res.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)).jsonObject
             parseSinglePostObject(obj, fallbackIdx = 0, topicId = topicId)
+        }.getOrNull()?.also { parsed ->
+            putBounded(singlePostByFloorCache, "$topicId:${parsed.postNumber}", parsed, maxEntries = 500)
+        }
+    }
+
+    /**
+     * `LD-023` 平铺线性流向上原地展开父楼补查（优先读每话题单楼缓存，未命中时强制携带 `Discourse-Background: true`，
+     * 429/挑战静默返回 `null`，若 `by_number` 404 且 `streamIds` 可定位则回退 `posts.json?post_ids[]=`）。
+     */
+    suspend fun fetchSinglePostByNumber(
+        topicId: Int,
+        postNumber: Int,
+        streamIds: List<Int> = emptyList()
+    ): PostItemModel? = withContext(Dispatchers.IO) {
+        if (topicId <= 0 || postNumber <= 0) return@withContext null
+        val cacheKey = "$topicId:$postNumber"
+        singlePostByFloorCache[cacheKey]?.let { return@withContext it }
+
+        val bgHeaders = mapOf("Discourse-Background" to "true")
+        val byNumRes = try {
+            executeHttp(
+                url = "https://linux.do/posts/by_number/$topicId/$postNumber.json",
+                method = "GET",
+                extraHeaders = bgHeaders,
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (byNumRes != null && byNumRes.first in 200..299 && !looksLikeCloudflareChallenge(byNumRes.second)) {
+            val parsed = runCatching {
+                val obj = json.parseToJsonElement(byNumRes.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)).jsonObject
+                parseSinglePostObject(obj, fallbackIdx = 0, topicId = topicId)
+            }.getOrNull()
+            if (parsed != null) {
+                putBounded(singlePostByFloorCache, "$topicId:${parsed.postNumber}", parsed, maxEntries = 500)
+                return@withContext parsed
+            }
+        }
+        if (byNumRes != null && (byNumRes.first == 429 || looksLikeCloudflareChallenge(byNumRes.second))) {
+            return@withContext null
+        }
+
+        val streamCandidateId = streamIds.getOrNull(postNumber - 1)?.takeIf { it > 0 } ?: return@withContext null
+        val byIdRes = try {
+            executeHttp(
+                url = "https://linux.do/t/$topicId/posts.json?post_ids[]=$streamCandidateId",
+                method = "GET",
+                extraHeaders = bgHeaders,
+                preserveFailure = true
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return@withContext null
+        if (byIdRes.first !in 200..299 || looksLikeCloudflareChallenge(byIdRes.second)) return@withContext null
+        runCatching {
+            val root = json.parseToJsonElement(byIdRes.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)).jsonObject
+            val arr = (root["post_stream"] as? JsonObject)?.get("posts") as? JsonArray ?: return@runCatching null
+            val parsedList = arr.mapIndexedNotNull { idx, elem ->
+                parseSinglePostObject(elem as? JsonObject ?: return@mapIndexedNotNull null, idx, topicId)
+            }
+            parsedList.forEach { p ->
+                putBounded(singlePostByFloorCache, "$topicId:${p.postNumber}", p, maxEntries = 500)
+            }
+            parsedList.firstOrNull { it.postNumber == postNumber } ?: parsedList.firstOrNull()
         }.getOrNull()
     }
 

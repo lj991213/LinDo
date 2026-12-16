@@ -12,7 +12,7 @@ import { KeyboardIcon, ShortcutGuide } from "./ShortcutGuide";
 import { BookmarkReminderModal } from "./ReaderEnhancements";
 import { ingestBookmarkNamesIntoHistory, parseBookmarkName } from "../lib/bookmarkTags";
 import { discoverSectionOrder } from "../lib/customization";
-import type { DiscoverSectionId } from "../lib/types";
+import type { DiscoverSectionId, ProfileWorkbenchSection } from "../lib/types";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
@@ -1613,12 +1613,12 @@ export const WelcomeLoginScreen: React.FC<{
   );
 };
 
-type SubLoadErrorState = {
+export type SubLoadErrorState = {
   message: string;
   needsVerify: boolean;
 };
 
-function classifyVerifyRecoveryError(err: unknown, fallbackMessage: string): SubLoadErrorState {
+export function classifyVerifyRecoveryError(err: unknown, fallbackMessage: string): SubLoadErrorState {
   const message =
     err instanceof Error && err.message.trim()
       ? err.message.trim()
@@ -1636,7 +1636,7 @@ function classifyVerifyRecoveryError(err: unknown, fallbackMessage: string): Sub
   return { message, needsVerify };
 }
 
-function resolveVerifyRecoveryLabel(err: SubLoadErrorState | null): string | null {
+export function resolveVerifyRecoveryLabel(err: SubLoadErrorState | null): string | null {
   if (!err) return null;
   return forumRecoveryAction(err.message) ?? (err.needsVerify ? "去验证" : null);
 }
@@ -1693,8 +1693,13 @@ export const DiscoverView: React.FC<{
   selectedTopicId?: number;
   categories: CategoryMeta[];
   isAuthorized: boolean;
+  keepOpenTopics?: boolean;
   sectionOrder?: readonly string[];
-  onSelectTopic: (topic: TopicSummary) => void;
+  onSelectTopic: (
+    topic: TopicSummary,
+    resumeFloor?: number | null,
+    opts?: { newTab?: boolean }
+  ) => void;
   onSelectCategoryInHome: (categoryId: number) => void;
   onSelectTagInHome: (tag: string) => void;
   onOpenGlobalSearch: () => void;
@@ -1716,6 +1721,7 @@ export const DiscoverView: React.FC<{
   selectedTopicId,
   categories,
   isAuthorized,
+  keepOpenTopics = false,
   sectionOrder,
   onSelectTopic,
   onSelectCategoryInHome,
@@ -2060,7 +2066,22 @@ export const DiscoverView: React.FC<{
                   <button
                     key={t.id}
                     type="button"
-                    onClick={() => onSelectTopic(t)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1 && keepOpenTopics) e.preventDefault();
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        onSelectTopic(t, undefined, { newTab: true });
+                      }
+                    }}
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey) {
+                        onSelectTopic(t, undefined, { newTab: true });
+                      } else {
+                        onSelectTopic(t);
+                      }
+                    }}
                     aria-current={selectedTopicId === t.id || undefined}
                     style={{ backgroundColor: selectedTopicId === t.id ? "var(--active-chip-bg)" : undefined }}
                     className="cursor-pointer flex w-full items-center gap-3 px-4 py-3 text-left"
@@ -4858,7 +4879,16 @@ export const ProfileSettingsView: React.FC<{
   onOpenInAppUrl: (url: string) => void;
   onDiagnosticChat?: (channel: number) => void;
   onRequestLogout: () => void;
-  onOpenTopicById: (topicId: number, title: string, postNumber?: number) => void;
+  onOpenTopicById: (
+    topicId: number,
+    title: string,
+    postNumber?: number,
+    opts?: { newTab?: boolean }
+  ) => void;
+  onOpenWorkbench?: (
+    section: ProfileWorkbenchSection,
+    opts?: { activityFilter?: "1,4,5" | "4" | "5" | "1" | "pending" }
+  ) => void;
   onResumeComposerDraft: (req: ComposerLaunchRequest) => void;
   onInspectUser: (username: string) => void;
   onInspectBadge?: (badge: GrantedBadge) => void;
@@ -4914,6 +4944,7 @@ export const ProfileSettingsView: React.FC<{
   onDiagnosticChat,
   onRequestLogout,
   onOpenTopicById,
+  onOpenWorkbench,
   onResumeComposerDraft,
   onInspectUser,
   onInspectBadge,
@@ -5128,12 +5159,16 @@ export const ProfileSettingsView: React.FC<{
   useEffect(() => {
     if (!openSheetRequest) return;
     if (openSheetRequest.sheet === "activity") {
-      setActivityFilter(openSheetRequest.activityFilter);
-      setSubSheet("activity");
-      setSubRetryNonce((n) => n + 1);
+      if (onOpenWorkbench) {
+        onOpenWorkbench("activity", { activityFilter: openSheetRequest.activityFilter });
+      } else {
+        setActivityFilter(openSheetRequest.activityFilter);
+        setSubSheet("activity");
+        setSubRetryNonce((n) => n + 1);
+      }
     }
     onConsumeOpenSheetRequest?.();
-  }, [openSheetRequest, onConsumeOpenSheetRequest]);
+  }, [openSheetRequest, onConsumeOpenSheetRequest, onOpenWorkbench]);
 
   useEffect(() => {
     if (!toast) return;
@@ -5583,6 +5618,8 @@ export const ProfileSettingsView: React.FC<{
                     onClick={() => {
                       if ((item.key === "bookmarks" || item.key === "activity") && !isAuthorized) {
                         onRequestGuestLogin(item.guestTitle, item.guestSub);
+                      } else if (onOpenWorkbench) {
+                        onOpenWorkbench(item.key as ProfileWorkbenchSection);
                       } else {
                         setSubSheet(item.key as any);
                       }
@@ -5849,8 +5886,29 @@ export const ProfileSettingsView: React.FC<{
                   checked={Boolean(preferences.keepOpenTopics)}
                   onChange={(keepOpenTopics) => onUpdatePreferences({ ...preferences, keepOpenTopics })} />
                 <ToggleSettingRow
+                  title="左键覆盖当前标签（中键 / ⌘+点击新开）"
+                  hint={
+                    preferences.keepOpenTopics
+                      ? "左键在当前标签切换话题，中键或 ⌘/Ctrl+点击新开标签"
+                      : "需先开启「保留多个打开的帖子」"
+                  }
+                  checked={Boolean(preferences.keepOpenTopics && preferences.multiTabBrowserClickMode)}
+                  disabled={!preferences.keepOpenTopics}
+                  onChange={(multiTabBrowserClickMode) =>
+                    onUpdatePreferences({ ...preferences, multiTabBrowserClickMode })
+                  }
+                />
+                <ToggleSettingRow
+                  title="仅提示新建主题"
+                  hint="首页「动态」流顶部更新提示条仅统计新发布话题，忽略旧帖新回复"
+                  checked={preferences.pendingFeedNewTopicsOnly === true}
+                  onChange={(pendingFeedNewTopicsOnly) =>
+                    onUpdatePreferences({ ...preferences, pendingFeedNewTopicsOnly })
+                  }
+                />
+                <ToggleSettingRow
                   title="原站顺序（平铺阅读）"
-                  hint="按 #1 → #N 线性展示，隐藏楼层下方嵌套回复区"
+                  hint="按 #1 → #N 线性展示，支持按需原地展开上下文回复"
                   checked={preferences.flatPostStreamLayout === true}
                   onChange={(flatPostStreamLayout) =>
                     onUpdatePreferences({ ...preferences, flatPostStreamLayout })
@@ -10523,7 +10581,7 @@ export const ConfirmDialog: React.FC<{
 );
 
 /* ==================== 7. 全站搜索（支持高级筛选、用户/标签直达、相关性/最新/获赞/浏览排序与分页） ==================== */
-const historyCloudSearchCache = new SearchResultLruCache<SearchableHistoryItem[]>(24, 60_000);
+export const historyCloudSearchCache = new SearchResultLruCache<SearchableHistoryItem[]>(24, 60_000);
 
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/;
 
@@ -10550,9 +10608,15 @@ export const GlobalSearchModal: React.FC<{
   historyOwner?: string;
   readFloors?: Record<string, number>;
   categories?: CategoryMeta[];
+  keepOpenTopics?: boolean;
   lastVerifiedAtMs?: number | null;
   onTriggerVerify?: () => void;
-  onSelectHit: (topicId: number, title: string, postNumber?: number) => void;
+  onSelectHit: (
+    topicId: number,
+    title: string,
+    postNumber?: number,
+    opts?: { newTab?: boolean }
+  ) => void;
   onInspectUser?: (username: string) => void;
   onSelectTag?: (tag: string) => void;
   onClose: () => void;
@@ -10561,6 +10625,7 @@ export const GlobalSearchModal: React.FC<{
   historyOwner = "guest",
   readFloors = {},
   categories = [],
+  keepOpenTopics = false,
   lastVerifiedAtMs,
   onTriggerVerify,
   onSelectHit,
@@ -11577,9 +11642,28 @@ export const GlobalSearchModal: React.FC<{
                   <button
                     key={h.id}
                     type="button"
-                    onClick={() => {
-                      setOpenedResults(previous => previous.has(resultKey) ? previous : new Set(previous).add(resultKey));
-                      onSelectHit(h.topicId, h.title, h.postNumber);
+                    onMouseDown={(e) => {
+                      if (e.button === 1 && keepOpenTopics) e.preventDefault();
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        setOpenedResults((previous) =>
+                          previous.has(resultKey) ? previous : new Set(previous).add(resultKey)
+                        );
+                        onSelectHit(h.topicId, h.title, h.postNumber, { newTab: true });
+                        onClose();
+                      }
+                    }}
+                    onClick={(e) => {
+                      setOpenedResults((previous) =>
+                        previous.has(resultKey) ? previous : new Set(previous).add(resultKey)
+                      );
+                      if (e.metaKey || e.ctrlKey) {
+                        onSelectHit(h.topicId, h.title, h.postNumber, { newTab: true });
+                      } else {
+                        onSelectHit(h.topicId, h.title, h.postNumber);
+                      }
                       onClose();
                     }}
                     className="lindo-interactive flex w-full items-start gap-3 px-4 py-3 text-left"

@@ -32,8 +32,10 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     PERIOD_DAILY("今日"),
     PERIOD_WEEKLY("本周"),
     PERIOD_MONTHLY("本月"),
+    PERIOD_QUARTERLY("本季"),
     PERIOD_YEARLY("今年"),
     PERIOD_ALL("全部"),
+    PERIOD_CUSTOM("自定义"),
 
     // 首页信息流与筛选栏
     NOTIFICATIONS_DESC("消息通知"),
@@ -59,6 +61,7 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     CLEAR_CATEGORY_FILTER_LABEL("清除分类筛选"),
     CLEAR_TAG_FILTER_LABEL("清除标签筛选"),
     NEW_ACTIVITY_BANNER("{0} 条新动态"),
+    NEW_CREATED_TOPICS_BANNER("{0} 篇新主题"),
     NEW_TOPICS_BANNER("{0} 篇新帖"),
     NEW_UNREAD_BANNER("{0} 条未读更新"),
     EMPTY_TOPICS("暂无话题"),

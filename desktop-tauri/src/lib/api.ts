@@ -16,6 +16,7 @@ import type {
   ConnectMetricItem,
   ConnectTrustLevelReport,
   CustomEmojiItem,
+  CustomTopOrder,
   DesktopUpdateInfo,
   EchDesktopSnapshot,
   FlairInfo,
@@ -40,6 +41,9 @@ import type {
   TagChoiceOption,
   TagChoiceResult,
   TopicDetailModel,
+  TopicMapInfo,
+  TopicMapLink,
+  TopicMapParticipant,
   TopicPoster,
   TopicSummary,
   UserAccountPreferencesSnapshot,
@@ -48,7 +52,7 @@ import type {
   UserProfile,
 } from "./types";
 import { clearCookedMemoryCaches, parseInternalTopicLink } from "./cooked";
-import { extractUsernameFromAvatarUrl, resolveForumAssetUrl } from "./palette";
+import { extractUsernameFromAvatarUrl, resolveAvatarUrl, resolveForumAssetUrl } from "./palette";
 import {
   diagLog,
   formatLast10sApiTraffic,
@@ -823,6 +827,10 @@ export async function saveBinaryFileInRust(
     dataBase64,
   });
   return saved ? String(saved) : null;
+}
+
+export async function printMainWebviewInRust(): Promise<void> {
+  await invoke("print_main_webview");
 }
 
 export async function openInAppForumPanel(
@@ -2199,6 +2207,187 @@ export async function fetchTopicFeed(params: {
   return result;
 }
 
+export function buildCustomRangeTopSearchQuery(params: {
+  after?: string;
+  before?: string;
+  order?: CustomTopOrder;
+  categorySlug?: string | null;
+  categoryId?: number | null;
+  tag?: string | null;
+}): string {
+  const parts: string[] = ["in:first"];
+  const cleanAfter = (params.after || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanAfter)) {
+    parts.push(`after:${cleanAfter}`);
+  }
+  const cleanBefore = (params.before || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanBefore)) {
+    parts.push(`before:${cleanBefore}`);
+  }
+  let resolvedCatSlug = (params.categorySlug || "").trim().replace(/^#/, "");
+  if (!resolvedCatSlug && params.categoryId) {
+    const cat = findCategoryMeta(params.categoryId);
+    if (cat) {
+      resolvedCatSlug =
+        cat.hasServerParent && cat.parentSlug && !cat.slug.includes("/")
+          ? `${cat.parentSlug}:${cat.slug}`
+          : cat.slug.replace("/", ":");
+    }
+  }
+  if (resolvedCatSlug) {
+    parts.push(`category:${resolvedCatSlug}`);
+  }
+  const cleanTag = (params.tag || "").trim().replace(/^#/, "");
+  if (cleanTag) {
+    parts.push(`tags:${cleanTag}`);
+  }
+  const order: CustomTopOrder =
+    params.order === "views" || params.order === "posts" ? params.order : "likes";
+  parts.push(`order:${order}`);
+  return parts.join(" ");
+}
+
+export async function fetchCustomRangeTopTopics(params: {
+  after?: string;
+  before?: string;
+  order?: CustomTopOrder;
+  categorySlug?: string | null;
+  categoryId?: number | null;
+  tag?: string | null;
+  page?: number;
+  bypassShortCache?: boolean;
+}): Promise<{ topics: TopicSummary[]; hasMore: boolean }> {
+  const safePage = Math.max(1, Math.floor(params.page ?? 1));
+  const query = buildCustomRangeTopSearchQuery(params);
+  const url = `https://linux.do/search.json?q=${encodeURIComponent(query)}&page=${safePage}`;
+
+  const canUseShortCache =
+    safePage === 1 &&
+    !params.bypassShortCache &&
+    Date.now() >= forceNextRetryUntilMs;
+  if (canUseShortCache) {
+    const hit = shortFeedCache.get(url);
+    if (hit && Date.now() - hit.ts <= SHORT_LIST_CACHE_TTL_MS) {
+      return hit.data;
+    }
+  }
+
+  // Strictly background=true (`Discourse-Background: true`) so custom-range searches NEVER trigger foreground CF popups
+  const data = await getJsonOrThrow(url, true);
+
+  const topicsMap = new Map<number, any>();
+  for (const t of data?.topics ?? []) {
+    const tid = Number(t?.id || 0);
+    if (tid > 0) topicsMap.set(tid, t);
+  }
+  const usersMap = new Map<number, any>();
+  for (const u of data?.users ?? []) {
+    const uid = Number(u?.id || 0);
+    if (uid > 0) usersMap.set(uid, u);
+  }
+
+  const seenTopicIds = new Set<number>();
+  const topics: TopicSummary[] = [];
+
+  const mapSearchTopicAndPost = (t: any, p?: any): TopicSummary | null => {
+    const tid = Number(t?.id || p?.topic_id || 0);
+    if (!(tid > 0) || seenTopicIds.has(tid)) return null;
+    seenTopicIds.add(tid);
+
+    if (t && Array.isArray(t.posters) && t.posters.length > 0 && usersMap.size > 0) {
+      const mapped = mapTopicListEntry(t, usersMap);
+      if (p?.blurb && !mapped.excerpt) {
+        mapped.excerpt = stripHtmlTags(String(p.blurb)).slice(0, 180) || undefined;
+      }
+      if (p?.like_count != null && mapped.likeCount === 0) {
+        mapped.likeCount = Number(p.like_count || 0);
+      }
+      return mapped;
+    }
+
+    const catId = t?.category_id != null ? Number(t.category_id) : undefined;
+    const catMeta = findCategoryMeta(catId);
+    const fallbackCatName = catId ? CANONICAL_NAME_BY_ID.get(catId) : undefined;
+    const postsCount = Math.max(1, Number(t?.posts_count || 1));
+    const replyCount = Math.max(0, postsCount - 1, Number(t?.reply_count || 0));
+    const tags: string[] = Array.isArray(t?.tags)
+      ? t.tags
+          .map((tg: any) => (typeof tg === "string" ? tg : String(tg?.name || "")))
+          .filter(Boolean)
+      : [];
+    const opUsername = String(
+      p?.username || t?.last_poster_username || "linuxdo"
+    ).trim() || "linuxdo";
+    const opName = p?.name ? String(p.name).trim() || undefined : undefined;
+    const opAvatar = String(p?.avatar_template || "");
+    const rawTitle = String(
+      t?.title || t?.fancy_title || p?.topic_title_headline || `话题 #${tid}`
+    );
+
+    return {
+      id: tid,
+      title: stripHtmlTags(rawTitle) || `话题 #${tid}`,
+      slug: String(t?.slug || "topic"),
+      excerpt: stripHtmlTags(String(p?.blurb || t?.excerpt || "")).slice(0, 180) || undefined,
+      postsCount,
+      replyCount,
+      views: Number(t?.views || 0),
+      likeCount: Math.max(Number(t?.like_count || 0), Number(p?.like_count || 0)),
+      highestPostNumber: Number(t?.highest_post_number || postsCount),
+      lastReadPostNumber:
+        t?.last_read_post_number != null ? Number(t.last_read_post_number) : undefined,
+      unreadPosts: Number(t?.unread_posts || t?.unread || 0),
+      unseen: Boolean(t?.unseen),
+      pinned: Boolean(t?.pinned || t?.pinned_globally),
+      closed: Boolean(t?.closed),
+      archived: Boolean(t?.archived),
+      bookmarked: Boolean(t?.bookmarked),
+      hasAcceptedAnswer: Boolean(t?.has_accepted_answer),
+      categoryId: catId,
+      categoryName: catMeta?.displayName || fallbackCatName,
+      categoryColorHex: catMeta?.colorHex,
+      tags,
+      createdAt: String(t?.created_at || p?.created_at || ""),
+      lastPostedAt: String(t?.last_posted_at || t?.bumped_at || t?.created_at || p?.created_at || ""),
+      originalPoster: {
+        userId: Number(p?.user_id || 0),
+        username: opUsername,
+        name: opName,
+        avatarTemplate: opAvatar,
+        animatedAvatar: p?.animated_avatar ? String(p.animated_avatar) : null,
+        primaryGroupName: p?.primary_group_name ? String(p.primary_group_name) : null,
+        flair: p ? parseFlairFromObj(p) : null,
+      },
+    };
+  };
+
+  for (const p of data?.posts ?? []) {
+    const tid = Number(p?.topic_id || 0);
+    if (!(tid > 0)) continue;
+    const item = mapSearchTopicAndPost(topicsMap.get(tid), p);
+    if (item) topics.push(item);
+  }
+  for (const t of data?.topics ?? []) {
+    const item = mapSearchTopicAndPost(t, undefined);
+    if (item) topics.push(item);
+  }
+
+  const result = {
+    topics,
+    hasMore: Boolean(data?.grouped_search_result?.more_full_page_results),
+  };
+
+  if (safePage === 1 && topics.length > 0) {
+    const nowMs = Date.now();
+    for (const [k, v] of shortFeedCache.entries()) {
+      if (nowMs - v.ts > SHORT_LIST_CACHE_TTL_MS) shortFeedCache.delete(k);
+    }
+    setBoundedMapEntry(shortFeedCache, url, { ts: nowMs, data: result }, MAX_SHORT_FEED_CACHE);
+  }
+
+  return result;
+}
+
 /* ==================== 4. 话题阅读器、投票、嵌套回复、小火箭助力与解答采纳 ==================== */
 
 function parsePollsOnPost(p: any): PostPollModel[] {
@@ -2971,6 +3160,69 @@ export async function fetchTopicDetail(
   const participantUsernames: string[] = rawParticipants
     .filter((p: any) => Boolean(p?.username) && Number(p?.post_count ?? 1) > 0)
     .map((p: any) => String(p.username).trim().toLowerCase());
+  const topicMapParticipants: TopicMapParticipant[] = rawParticipants
+    .filter((p: any) => Boolean(p?.username) && Number(p?.post_count ?? 1) > 0)
+    .map((p: any) => {
+      const username = String(p.username).trim();
+      const avatarTemplate = String(p.avatar_template || "");
+      return {
+        id: Number(p.id || 0),
+        username,
+        name: String(p.name || username).trim() || username,
+        avatarUrl: resolveAvatarUrl(avatarTemplate, 64),
+        avatarTemplate,
+        animatedAvatar: p.animated_avatar ? String(p.animated_avatar) : null,
+        primaryGroupName: p.primary_group_name ? String(p.primary_group_name) : null,
+        flair: parseFlairFromObj(p),
+        postCount: Math.max(1, Number(p.post_count ?? 1)),
+      };
+    });
+  const rawTopicLinks: any[] = Array.isArray(data?.details?.links)
+    ? data.details.links
+    : [];
+  const topicMapLinks: TopicMapLink[] = rawTopicLinks
+    .filter((l: any) => Boolean(l?.url) && !l?.reflection)
+    .map((l: any): TopicMapLink => {
+      const rawUrl = String(l.url || "").trim();
+      const normalizedUrl = rawUrl.startsWith("/")
+        ? `https://linux.do${rawUrl}`
+        : rawUrl.startsWith("//")
+          ? `https:${rawUrl}`
+          : rawUrl;
+      let domain = String(l.domain || l.root_domain || "").trim();
+      if (!domain) {
+        try {
+          domain = new URL(normalizedUrl, "https://linux.do").hostname;
+        } catch {
+          domain = "";
+        }
+      }
+      return {
+        url: normalizedUrl,
+        title: stripHtmlTags(String(l.title || "")).trim(),
+        domain,
+        clicks: Math.max(0, Number(l.clicks || 0)),
+        internal: Boolean(l.internal),
+        attachment: Boolean(l.attachment),
+      };
+    })
+    .sort((a, b) => b.clicks - a.clicks);
+  const topicMap: TopicMapInfo = {
+    createdAt: String(data.created_at || opFloorPost?.createdAt || ""),
+    lastPostedAt: String(
+      data.last_posted_at ||
+        posts[posts.length - 1]?.createdAt ||
+        data.created_at ||
+        opFloorPost?.createdAt ||
+        ""
+    ),
+    participantCount: Math.max(
+      Number(data.participant_count || 0),
+      topicMapParticipants.length
+    ),
+    participants: topicMapParticipants,
+    links: topicMapLinks,
+  };
   const replyCost = resolveTopicReplyCost(data.reply_cost, tags, opFloorPost?.cookedHtml);
   const viewerParticipated =
     Boolean(data?.posted) || posts.some((p) => Boolean(p.yours));
@@ -3016,6 +3268,7 @@ export async function fetchTopicDetail(
     replyCost,
     viewerParticipated,
     participantUsernames,
+    topicMap,
   };
   if (lastReadPostNum != null && lastReadPostNum > 0) {
     recordConfirmedTopicFloorForNotifications(detail.id, lastReadPostNum);

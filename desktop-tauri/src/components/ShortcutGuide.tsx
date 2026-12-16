@@ -64,7 +64,9 @@ export function ShortcutGuide({ platform, keepOpenTopics, mouseSideButtonToggleF
         {group("常用", common)}
         {group("阅读帖子", [
           ["返回上一话题或列表", [mod, "["]],
+          ["新标签打开帖子", ["鼠标中键", "或", mod, "点击"], keepOpenTopics ? "多标签模式" : "需在「佬友定制」开启「保留多个打开的帖子」"],
           ["关闭当前标签", [mod, "W"], keepOpenTopics ? "多标签模式" : "需在「佬友定制」开启「保留多个打开的帖子」"],
+          ["沉浸阅读模式", ["Ctrl", "Alt", "R"]],
           ["帖内查找", [mod, "F"]],
           ["下一个匹配项", ["Enter"]],
           ["上一个匹配项", ["Shift", "Enter"]],

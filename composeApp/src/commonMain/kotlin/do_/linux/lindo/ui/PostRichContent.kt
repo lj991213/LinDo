@@ -126,6 +126,11 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
     val inQuote = LocalInQuoteBlock.current
     val findQuery = LocalInTopicFindQuery.current
     val onOpenFootnote = LocalOnOpenFootnote.current
+    val readerStyle = LocalImmersiveReaderStyle.current
+    val resolvedBodyFontFamily = readerStyle.resolvedFontFamily
+    val sizeDelta = readerStyle.fontSizeDeltaSp
+    val resolvedFontSize = ((if (heading) 17f else 16f) + sizeDelta).coerceIn(12f, 28f).sp
+    val resolvedLineHeight = (25f + sizeDelta * 1.55f).coerceIn(19f, 44f).sp
     val highlightBg = if (palette.isDark) Color(0x66FBBF24) else Color(0xAAFEF08A)
     val highlightFg = if (palette.isDark) Color(0xFFFFFFFF) else Color(0xFF1C1917)
     val baseTextColor = when {
@@ -149,8 +154,9 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
             Text(
                 plain.text,
                 color = baseTextColor,
-                fontSize = if (heading) 17.sp else 16.sp,
-                lineHeight = 25.sp,
+                fontSize = resolvedFontSize,
+                lineHeight = resolvedLineHeight,
+                fontFamily = resolvedBodyFontFamily,
                 letterSpacing = bodyLetterSpacing,
                 fontWeight = if (heading) FontWeight.SemiBold else null,
                 onTextLayout = { plainLayoutResult = it }
@@ -246,8 +252,9 @@ internal fun RichPostText(rich: RichText, palette: LinDoThemePalette,
             annotated,
             inlineContent = inlineImages,
             color = baseTextColor,
-            fontSize = if (heading) 17.sp else 16.sp,
-            lineHeight = 25.sp,
+            fontSize = resolvedFontSize,
+            lineHeight = resolvedLineHeight,
+            fontFamily = resolvedBodyFontFamily,
             letterSpacing = bodyLetterSpacing,
             onTextLayout = { richLayoutResult = it }
         )

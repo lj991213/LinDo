@@ -302,6 +302,7 @@ internal fun PostSignatureSection(
     onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (LocalImmersiveReaderStyle.current.active) return
     val prefs = CommunityCustomization.preferences
     if (!prefs.showPostSignatures) return
     if (post.isSmallAction || !post.actionCode.isNullOrBlank()) return

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import do_.linux.lindo.core.copy.LinDoFeedCopy
+import do_.linux.lindo.core.links.PlatformAndroidSystemSettings
 import do_.linux.lindo.core.model.TopicDetailModel
 import do_.linux.lindo.core.model.TopicRepliesFilterMode
 import do_.linux.lindo.core.model.TopicSummary
@@ -95,6 +96,28 @@ internal enum class DiscoverSection(val key: String, val label: String) {
     }
 }
 
+internal fun normalizeReaderFontFamily(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "serif" -> "serif"
+    "mono" -> "mono"
+    else -> "sans"
+}
+
+internal fun normalizeReaderFontStep(step: Int): Int = step.coerceIn(-2, 6)
+
+internal fun normalizeReaderWidthMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "narrow" -> "narrow"
+    "wide" -> "wide"
+    "full" -> "full"
+    else -> "standard"
+}
+
+internal fun normalizeReaderPaperMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "light" -> "light"
+    "sepia" -> "sepia"
+    "dark" -> "dark"
+    else -> "theme"
+}
+
 internal data class CustomizationPreferences(
     val showHomeMotto: Boolean = false,
     val keepOpenTopics: Boolean = false,
@@ -112,7 +135,14 @@ internal data class CustomizationPreferences(
     val flatPostStreamLayout: Boolean = false,
     val quickSilentBookmark: Boolean = false,
     val showPostSignatures: Boolean = true,
-    val playAnimatedSignatures: Boolean = true
+    val playAnimatedSignatures: Boolean = true,
+    val readerFontFamily: String = "sans",
+    val readerFontStep: Int = 0,
+    val readerWidthMode: String = "standard",
+    val readerPaperMode: String = "theme",
+    val openExternalLinksInAppTab: Boolean = true,
+    val lockPhonePortrait: Boolean = false,
+    val pendingFeedNewTopicsOnly: Boolean = false
 )
 
 internal object CommunityCustomization {
@@ -137,7 +167,14 @@ internal object CommunityCustomization {
         flatPostStreamLayout: Boolean = false,
         quickSilentBookmark: Boolean = false,
         showPostSignatures: Boolean = true,
-        playAnimatedSignatures: Boolean = true
+        playAnimatedSignatures: Boolean = true,
+        readerFontFamily: String = "sans",
+        readerFontStep: Int = 0,
+        readerWidthMode: String = "standard",
+        readerPaperMode: String = "theme",
+        openExternalLinksInAppTab: Boolean = true,
+        lockPhonePortrait: Boolean = false,
+        pendingFeedNewTopicsOnly: Boolean = false
     ) {
         preferences = CustomizationPreferences(
             showHomeMotto = showMotto,
@@ -156,12 +193,25 @@ internal object CommunityCustomization {
             flatPostStreamLayout = flatPostStreamLayout,
             quickSilentBookmark = quickSilentBookmark,
             showPostSignatures = showPostSignatures,
-            playAnimatedSignatures = playAnimatedSignatures
+            playAnimatedSignatures = playAnimatedSignatures,
+            readerFontFamily = normalizeReaderFontFamily(readerFontFamily),
+            readerFontStep = normalizeReaderFontStep(readerFontStep),
+            readerWidthMode = normalizeReaderWidthMode(readerWidthMode),
+            readerPaperMode = normalizeReaderPaperMode(readerPaperMode),
+            openExternalLinksInAppTab = openExternalLinksInAppTab,
+            lockPhonePortrait = lockPhonePortrait,
+            pendingFeedNewTopicsOnly = pendingFeedNewTopicsOnly
         )
     }
 
     fun update(next: CustomizationPreferences) {
-        val sanitized = if (next.keepOpenTopics) next.copy(keepOpenTopics = false) else next
+        val sanitized = next.copy(
+            keepOpenTopics = false,
+            readerFontFamily = normalizeReaderFontFamily(next.readerFontFamily),
+            readerFontStep = normalizeReaderFontStep(next.readerFontStep),
+            readerWidthMode = normalizeReaderWidthMode(next.readerWidthMode),
+            readerPaperMode = normalizeReaderPaperMode(next.readerPaperMode)
+        )
         preferences = sanitized
         onPersist?.invoke(sanitized)
     }
@@ -198,7 +248,7 @@ internal fun CustomizationSetting() {
                 icon = null,
                 title = "原站顺序（平铺阅读）",
                 checked = prefs.flatPostStreamLayout,
-                hint = "按 #1 → #N 线性展示，隐藏楼层下方嵌套回复区"
+                hint = "按 #1 → #N 线性展示，可按需原地展开父楼与子回复"
             ) {
                 CommunityCustomization.update(prefs.copy(flatPostStreamLayout = it))
             }
@@ -206,7 +256,7 @@ internal fun CustomizationSetting() {
                 icon = null,
                 title = "默认展开楼层关联回复",
                 checked = prefs.expandFloorRepliesByDefault && !prefs.flatPostStreamLayout,
-                hint = if (prefs.flatPostStreamLayout) "平铺阅读模式下已隐藏楼层嵌套回复" else null,
+                hint = if (prefs.flatPostStreamLayout) "平铺阅读模式下默认收起关联回复，避免重复阅读" else null,
                 enabled = !prefs.flatPostStreamLayout
             ) {
                 CommunityCustomization.update(prefs.copy(expandFloorRepliesByDefault = it))
@@ -253,6 +303,72 @@ internal fun CustomizationSetting() {
                 enabled = !palette.isLightweight
             ) {
                 CommunityCustomization.update(prefs.copy(hideMascot = it))
+            }
+            SettingsToggleRow(
+                icon = null,
+                title = "仅提示新建主题",
+                checked = prefs.pendingFeedNewTopicsOnly,
+                hint = "首页「动态」流仅在出现全新话题时提示，忽略旧帖回帖顶起"
+            ) {
+                CommunityCustomization.update(prefs.copy(pendingFeedNewTopicsOnly = it))
+            }
+            if (isAndroidRuntime) {
+                SettingsToggleRow(
+                    icon = null,
+                    title = "应用内打开外部链接",
+                    checked = prefs.openExternalLinksInAppTab,
+                    hint = "使用系统安全隔离标签页打开外链，不共享客户端登录凭据"
+                ) {
+                    CommunityCustomization.update(prefs.copy(openExternalLinksInAppTab = it))
+                }
+                SettingsToggleRow(
+                    icon = null,
+                    title = "手机端锁定竖屏",
+                    checked = prefs.lockPhonePortrait,
+                    hint = "避免侧躺刷帖时自动横屏；平板与折叠屏展开态自动豁免"
+                ) {
+                    CommunityCustomization.update(prefs.copy(lockPhonePortrait = it))
+                }
+                if (PlatformAndroidSystemSettings.supportsAppLinkDefaultSetting) {
+                    val defaultOpenEnabled = PlatformAndroidSystemSettings.isLinuxDoDefaultOpenEnabled
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .testTag("customization_default_open_links_row")
+                            .clickable(role = Role.Button) {
+                                PlatformAndroidSystemSettings.openAppLinkDefaultSettings?.invoke()
+                            }
+                            .heightIn(min = 48.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("默认打开站内链接", fontSize = 15.sp, color = palette.inkPrimary)
+                            Text(
+                                "在系统设置中勾选 linux.do 域名，点击分享链接直接进入 Lindo",
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.sp,
+                                color = palette.inkTertiary
+                            )
+                        }
+                        Text(
+                            text = if (defaultOpenEnabled) "已开启" else "去系统设置开启",
+                            fontSize = 13.sp,
+                            fontWeight = if (defaultOpenEnabled) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (defaultOpenEnabled) palette.brandGold else palette.activeChipText
+                        )
+                        Icon(
+                            LinDoIcons.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = palette.inkSecondary
+                        )
+                    }
+                    androidx.compose.material3.HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = palette.hairline
+                    )
+                }
             }
             var editingOrder by remember { mutableStateOf(false) }
             Row(

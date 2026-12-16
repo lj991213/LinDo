@@ -574,22 +574,7 @@ private object DesktopStateStore {
         UserApiKeyAuthManager.uiEnableAnimations = props.getProperty("ui_enable_animations")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiThemeAccent = props.getProperty("ui_theme_accent")?.takeIf { it.isNotBlank() } ?: "WARM_ORANGE"
         UserApiKeyAuthManager.uiThemeStyle = props.getProperty("ui_theme_style")?.takeIf { it.isNotBlank() } ?: "STANDARD"
-        CommunityCustomization.restore(props.getProperty("ui_show_home_motto")?.toBooleanStrictOrNull() ?: false,
-            props.getProperty("ui_keep_open_topics")?.toBooleanStrictOrNull() ?: false, props.getProperty("ui_nav_order"),
-            props.getProperty("ui_auto_open_first_topic")?.toBooleanStrictOrNull() ?: false,
-            props.getProperty("ui_remember_reading_floor")?.toBooleanStrictOrNull() ?: true,
-            props.getProperty("ui_discover_section_order"),
-            props.getProperty("ui_hide_mascot")?.toBooleanStrictOrNull() ?: false,
-            props.getProperty("ui_floating_refresh_button")?.toBooleanStrictOrNull() ?: false,
-            props.getProperty("ui_floating_refresh_on_right")?.toBooleanStrictOrNull() ?: true,
-            props.getProperty("ui_floating_refresh_y_ratio")?.toFloatOrNull() ?: do_.linux.lindo.ui.FLOATING_REFRESH_DEFAULT_Y_RATIO,
-            props.getProperty("ui_expand_floor_replies_by_default")?.toBooleanStrictOrNull() ?: false,
-            props.getProperty("ui_compact_adjacent_reply_quote")?.toBooleanStrictOrNull() ?: true,
-            showExactPostTime = props.getProperty("ui_show_exact_post_time")?.toBooleanStrictOrNull() ?: false,
-            flatPostStreamLayout = props.getProperty("ui_flat_post_stream_layout")?.toBooleanStrictOrNull() ?: false,
-            quickSilentBookmark = props.getProperty("ui_quick_silent_bookmark")?.toBooleanStrictOrNull() ?: false,
-            showPostSignatures = props.getProperty("ui_show_post_signatures")?.toBooleanStrictOrNull() ?: true,
-            playAnimatedSignatures = props.getProperty("ui_play_animated_signatures")?.toBooleanStrictOrNull() ?: true)
+        MacDesktopSettings.restoreCustomization(props)
         UserApiKeyAuthManager.uiCompactFeed = props.getProperty("ui_compact_feed")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiHomeSearchExpanded = props.getProperty("ui_home_search_expanded")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiSplitFraction =
@@ -737,23 +722,68 @@ private object DesktopStateStore {
         }
         CommunityCustomization.onPersist = { custom ->
             update {
-                setProperty("ui_show_home_motto", custom.showHomeMotto.toString())
-                setProperty("ui_keep_open_topics", custom.keepOpenTopics.toString())
-                setProperty("ui_auto_open_first_topic", custom.autoOpenFirstTopic.toString())
-                setProperty("ui_remember_reading_floor", custom.rememberReadingFloor.toString())
-                setProperty("ui_nav_order", custom.navOrder.joinToString(",") { it.name })
-                setProperty("ui_discover_section_order", DiscoverSection.serialize(custom.discoverSectionOrder))
-                setProperty("ui_hide_mascot", custom.hideMascot.toString())
-                setProperty("ui_expand_floor_replies_by_default", custom.expandFloorRepliesByDefault.toString())
-                setProperty("ui_show_exact_post_time", custom.showExactPostTime.toString())
-                setProperty("ui_compact_adjacent_reply_quote", custom.compactAdjacentReplyQuote.toString())
-                setProperty("ui_floating_refresh_button", custom.floatingRefreshButton.toString())
-                setProperty("ui_floating_refresh_on_right", custom.floatingRefreshOnRight.toString())
-                setProperty("ui_floating_refresh_y_ratio", custom.floatingRefreshYRatio.toString())
-                setProperty("ui_flat_post_stream_layout", custom.flatPostStreamLayout.toString())
-                setProperty("ui_quick_silent_bookmark", custom.quickSilentBookmark.toString())
-                setProperty("ui_show_post_signatures", custom.showPostSignatures.toString())
-                setProperty("ui_play_animated_signatures", custom.playAnimatedSignatures.toString())
+                MacDesktopSettings.writeCustomization(this, custom)
+            }
+        }
+        do_.linux.lindo.core.export.PlatformTopicExporter.saveMarkdown = { fileName, markdown, onResult ->
+            SwingUtilities.invokeLater {
+                val dialog = FileDialog(
+                    currentMainWindow as? Frame,
+                    "导出话题为 Markdown",
+                    FileDialog.SAVE
+                ).apply {
+                    file = fileName
+                }
+                dialog.isVisible = true
+                val dir = dialog.directory
+                val picked = dialog.file
+                if (dir == null || picked == null) {
+                    onResult(false, "已取消导出")
+                    return@invokeLater
+                }
+                val targetFile = File(dir, if (picked.endsWith(".md", ignoreCase = true)) picked else "$picked.md")
+                Thread({
+                    val written = runCatching {
+                        targetFile.writeText(markdown, Charsets.UTF_8)
+                    }
+                    SwingUtilities.invokeLater {
+                        if (written.isSuccess) {
+                            onResult(true, "已导出至 ${targetFile.name}")
+                        } else {
+                            onResult(false, "写入失败：${written.exceptionOrNull()?.message ?: "未知错误"}")
+                        }
+                    }
+                }, "lindo-topic-md-export").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        }
+        do_.linux.lindo.core.export.PlatformTopicExporter.exportPdfViaSystemPrint = { jobTitle, printHtml, onResult ->
+            Thread({
+                val res = runCatching {
+                    val safePrefix = jobTitle.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "-").take(40).ifBlank { "lindo-topic" }
+                    val tempFile = Files.createTempFile("$safePrefix-", ".html").toFile().apply {
+                        deleteOnExit()
+                        writeText(printHtml, Charsets.UTF_8)
+                    }
+                    val desktop = if (Desktop.isDesktopSupported()) Desktop.getDesktop() else null
+                    when {
+                        desktop != null && desktop.isSupported(Desktop.Action.PRINT) -> desktop.print(tempFile)
+                        desktop != null && desktop.isSupported(Desktop.Action.BROWSE) -> desktop.browse(tempFile.toURI())
+                        else -> error("当前桌面环境不支持打开打印视图")
+                    }
+                }
+                SwingUtilities.invokeLater {
+                    if (res.isSuccess) {
+                        onResult(true, "已在系统浏览器/打印服务打开可打印页面（可另存为 PDF）")
+                    } else {
+                        onResult(false, "打开打印视图失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                    }
+                }
+            }, "lindo-topic-pdf-export").apply {
+                isDaemon = true
+                start()
             }
         }
         UserApiKeyAuthManager.onPersistHomeSearchExpanded = { expanded ->
@@ -1914,6 +1944,7 @@ fun main(args: Array<String> = emptyArray()) {
                 val splitFoldLeft = do_.linux.lindo.ui.resolveSplitPaneKeyEventDirection(event)
                 when {
                     isDesktopBackShortcut(event) -> BackNavigationBridge.dispatchBack()
+                    do_.linux.lindo.ui.ImmersiveReaderShortcutBridge.dispatch(event) -> true
                     splitFoldLeft != null -> do_.linux.lindo.ui.SplitPaneShortcutBridge.dispatch(splitFoldLeft)
                     else -> false
                 }
@@ -1976,6 +2007,7 @@ fun main(args: Array<String> = emptyArray()) {
                         val splitFoldLeft = do_.linux.lindo.ui.resolveSplitPaneKeyEventDirection(event)
                         when {
                             isDesktopBackShortcut(event) -> BackNavigationBridge.dispatchBack()
+                            do_.linux.lindo.ui.ImmersiveReaderShortcutBridge.dispatch(event) -> true
                             splitFoldLeft != null -> do_.linux.lindo.ui.SplitPaneShortcutBridge.dispatch(splitFoldLeft)
                             else -> false
                         }

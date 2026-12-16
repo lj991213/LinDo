@@ -784,11 +784,12 @@ internal enum class FeedSortFilter(val label: String, val apiPath: String) {
     UNREAD(LinDoFeedCopy.SORT_UNREAD.text, "unread.json"),
     FOLLOW(LinDoFeedCopy.SORT_FOLLOW.text, "follow.json");
 
-    fun formatPendingBanner(count: Int): String {
+    fun formatPendingBanner(count: Int, newTopicsOnly: Boolean = false): String {
         val countText = formatPendingNewCount(count)
-        return when (this) {
-            NEW -> LinDoFeedCopy.NEW_TOPICS_BANNER.format(countText)
-            UNREAD -> LinDoFeedCopy.NEW_UNREAD_BANNER.format(countText)
+        return when {
+            this == LATEST && newTopicsOnly -> LinDoFeedCopy.NEW_CREATED_TOPICS_BANNER.format(countText)
+            this == NEW -> LinDoFeedCopy.NEW_TOPICS_BANNER.format(countText)
+            this == UNREAD -> LinDoFeedCopy.NEW_UNREAD_BANNER.format(countText)
             else -> LinDoFeedCopy.NEW_ACTIVITY_BANNER.format(countText)
         }
     }
@@ -798,8 +799,10 @@ internal enum class TopPeriodFilter(val label: String, val apiPeriod: String) {
     DAILY(LinDoFeedCopy.PERIOD_DAILY.text, "daily"),
     WEEKLY(LinDoFeedCopy.PERIOD_WEEKLY.text, "weekly"),
     MONTHLY(LinDoFeedCopy.PERIOD_MONTHLY.text, "monthly"),
+    QUARTERLY(LinDoFeedCopy.PERIOD_QUARTERLY.text, "quarterly"),
     YEARLY(LinDoFeedCopy.PERIOD_YEARLY.text, "yearly"),
-    ALL(LinDoFeedCopy.PERIOD_ALL.text, "all")
+    ALL(LinDoFeedCopy.PERIOD_ALL.text, "all"),
+    CUSTOM(LinDoFeedCopy.PERIOD_CUSTOM.text, "custom")
 }
 
 private val smartUrlTopicRegex = Regex(
@@ -2209,6 +2212,7 @@ internal fun LinDoApp(
     var selectedTag by remember { mutableStateOf<String?>(null) }
     var currentSort by remember { mutableStateOf(FeedSortFilter.LATEST) }
     var currentTopPeriod by remember { mutableStateOf(TopPeriodFilter.DAILY) }
+    var customTopRangeConfig by remember { mutableStateOf<CustomTopRangeConfig?>(null) }
     var searchQuery by remember { mutableStateOf("") }
 
     var topics by remember { mutableStateOf<List<TopicSummary>>(emptyList()) }
@@ -2243,6 +2247,7 @@ internal fun LinDoApp(
     var isLoadingDetail by remember { mutableStateOf(false) }
     var mobileShowingDetail by remember { mutableStateOf(false) }
     var mobileDetailReturnSheet by remember { mutableStateOf<MobileDetailReturnSheet?>(null) }
+    var returnOriginTab by remember { mutableStateOf<MainTab?>(null) }
     var messagesSubTab by remember { mutableStateOf(MessagesSubTab.NOTIFICATIONS) }
     var messagesCategoryFilter by remember { mutableStateOf(NotificationCategoryFilter.ALL) }
     var messagesExternalRefreshNonce by remember { mutableIntStateOf(0) }
@@ -2746,6 +2751,11 @@ internal fun LinDoApp(
         mobileShowingDetail = false
         val returnTarget = mobileDetailReturnSheet
         mobileDetailReturnSheet = null
+        val originTab = returnOriginTab
+        returnOriginTab = null
+        if (originTab != null) {
+            currentTab = originTab
+        }
         when (returnTarget) {
             MobileDetailReturnSheet.GlobalSearch -> showGlobalSearchSheet = true
             MobileDetailReturnSheet.Notifications -> showNotificationsSheet = true
@@ -2947,6 +2957,7 @@ internal fun LinDoApp(
         categoryId: Int? = selectedCategoryId,
         tag: String? = selectedTag,
         topPeriod: TopPeriodFilter = currentTopPeriod,
+        customRangeOverride: CustomTopRangeConfig? = customTopRangeConfig,
         isManualRefresh: Boolean = false,
         excludedTopicId: Int? = null,
         suppressUpToDateNotice: Boolean = false,
@@ -2955,6 +2966,16 @@ internal fun LinDoApp(
         loadMoreJob?.cancel()
         loadTopicsJob?.cancel()
         feedGeneration++
+        if (sort == FeedSortFilter.TOP && topPeriod == TopPeriodFilter.CUSTOM && customRangeOverride == null) {
+            isLoadingTopics = false
+            isLoadingMoreTopics = false
+            loadMoreError = false
+            feedError = null
+            feedErrorIsChallenge429 = false
+            pendingFeedSnapshot = PendingFeedSnapshot()
+            hasMoreTopics = false
+            return
+        }
         val hadPreviousError = feedError != null || loadMoreError
         val requestSession = UserApiKeyAuthManager.sessionGeneration
         loadTopicsJob = scope.launch {
@@ -2978,13 +2999,25 @@ internal fun LinDoApp(
                     LinuxDoRepository.prepareForManualRecovery(explicitRetry = isManualRefresh && !automaticRecovery)
                 }
                 val page = kotlinx.coroutines.withTimeoutOrNull(34_000L) {
-                    LinuxDoRepository.fetchTopicsPage(
-                        path = sort.apiPath,
-                        categoryId = categoryId,
-                        page = 0,
-                        tag = tag,
-                        topPeriod = if (sort == FeedSortFilter.TOP) topPeriod.apiPeriod else null
-                    )
+                    if (sort == FeedSortFilter.TOP && topPeriod == TopPeriodFilter.CUSTOM && customRangeOverride != null) {
+                        LinuxDoRepository.fetchCustomRangeTopTopics(
+                            afterDate = customRangeOverride.afterDate,
+                            beforeDate = customRangeOverride.beforeDate,
+                            orderBy = customRangeOverride.orderBy.apiOrder,
+                            categorySlug = LinuxDoRepository.resolveCategorySearchSlug(categoryId),
+                            tag = tag,
+                            page = 1,
+                            forceRefresh = isManualRefresh
+                        )
+                    } else {
+                        LinuxDoRepository.fetchTopicsPage(
+                            path = sort.apiPath,
+                            categoryId = categoryId,
+                            page = 0,
+                            tag = tag,
+                            topPeriod = if (sort == FeedSortFilter.TOP) topPeriod.apiPeriod else null
+                        )
+                    }
                 } ?: throw ApiReadException(ApiFailureKind.Connection)
                 if (requestSession == UserApiKeyAuthManager.sessionGeneration) homeReadySession = requestSession
                 currentPage = 0
@@ -2998,6 +3031,10 @@ internal fun LinDoApp(
                         fetched.first().postsCount == previousTopPostsCount
                     val filtered = if (excludedTopicId == null) fetched else fetched.filterNot { it.id == excludedTopicId }
                     topics = normalizeReadTopics(filtered)
+                    pendingFeedSnapshot = PendingFeedSnapshot(
+                        baselineMaxTopicId = topics.maxOfOrNull { it.id } ?: 0,
+                        newTopicsOnly = sort == FeedSortFilter.LATEST && CommunityCustomization.preferences.pendingFeedNewTopicsOnly
+                    )
                     lastTopicsSyncedAtMs = System.currentTimeMillis()
                     if (isUnchanged) {
                         refreshUpToDateNotice = true
@@ -3050,6 +3087,10 @@ internal fun LinDoApp(
             is PendingFeedApplyDecision.ApplyInstant -> {
                 feedGeneration++
                 topics = normalizeReadTopics(decision.nextTopics)
+                pendingFeedSnapshot = PendingFeedSnapshot(
+                    baselineMaxTopicId = topics.maxOfOrNull { it.id } ?: 0,
+                    newTopicsOnly = currentSort == FeedSortFilter.LATEST && CommunityCustomization.preferences.pendingFeedNewTopicsOnly
+                )
                 lastTopicsSyncedAtMs = nowMs
                 if (decision.resetPageToZero || currentPage < 0) {
                     currentPage = 0
@@ -3096,13 +3137,25 @@ internal fun LinDoApp(
                     LinuxDoRepository.prepareForManualRecovery(explicitRetry = !automaticRecovery)
                 }
                 val nextPage = currentPage + 1
-                val page = LinuxDoRepository.fetchTopicsPage(
-                    path = currentSort.apiPath,
-                    categoryId = selectedCategoryId,
-                    page = nextPage,
-                    tag = selectedTag,
-                    topPeriod = if (currentSort == FeedSortFilter.TOP) currentTopPeriod.apiPeriod else null
-                )
+                val activeCustomRange = customTopRangeConfig
+                val page = if (currentSort == FeedSortFilter.TOP && currentTopPeriod == TopPeriodFilter.CUSTOM && activeCustomRange != null) {
+                    LinuxDoRepository.fetchCustomRangeTopTopics(
+                        afterDate = activeCustomRange.afterDate,
+                        beforeDate = activeCustomRange.beforeDate,
+                        orderBy = activeCustomRange.orderBy.apiOrder,
+                        categorySlug = LinuxDoRepository.resolveCategorySearchSlug(selectedCategoryId),
+                        tag = selectedTag,
+                        page = nextPage + 1
+                    )
+                } else {
+                    LinuxDoRepository.fetchTopicsPage(
+                        path = currentSort.apiPath,
+                        categoryId = selectedCategoryId,
+                        page = nextPage,
+                        tag = selectedTag,
+                        topPeriod = if (currentSort == FeedSortFilter.TOP) currentTopPeriod.apiPeriod else null
+                    )
+                }
                 val existingIds = topics.mapTo(HashSet()) { it.id }
                 topics = topics + normalizeReadTopics(page.topics.filter { existingIds.add(it.id) })
                 currentPage = nextPage
@@ -3256,16 +3309,21 @@ internal fun LinDoApp(
         val hadDetailError = activeTopicSummary?.id == topic.id && activeTopicDetail?.loadError != null
         val wasMobileShowingDetail = mobileShowingDetail
         detailLoadJob?.cancel()
+        val preDismissTab = currentTab
         // Dismiss any full-screen overlay sheets so the Topic Reader is never hidden underneath (C5)
         dismissCoveringSheets()
-        if (isWideLayout) {
-            mobileDetailReturnSheet = null
-        } else if (returnSheet != null) {
+        if (returnSheet != null) {
+            if (isWideLayout && preDismissTab != MainTab.HOME) {
+                returnOriginTab = preDismissTab
+            } else if (!isWideLayout) {
+                returnOriginTab = null
+            }
             mobileDetailReturnSheet = returnSheet
         } else if (explicitRestoredView != null || pushBackStack) {
             // Preserve existing mobileDetailReturnSheet across in-reader back stack transitions
-        } else if (!wasMobileShowingDetail) {
+        } else if (isWideLayout || !wasMobileShowingDetail) {
             mobileDetailReturnSheet = null
+            returnOriginTab = null
         }
         val savedView = explicitRestoredView ?: if (resumeTab) openTabs?.view(topic.id) else null
         resumedTabView = savedView
@@ -3510,6 +3568,10 @@ internal fun LinDoApp(
     }
 
     fun switchMainTabSafely(targetTab: MainTab, fromNavigation: Boolean = true) {
+        if (fromNavigation && targetTab != currentTab) {
+            mobileDetailReturnSheet = null
+            returnOriginTab = null
+        }
         if (fromNavigation && messageLists.taps.record(targetTab) && isAuthorized &&
             currentTab == MainTab.MESSAGES && (isWideLayout || !mobileShowingDetail)
         ) {
@@ -4417,7 +4479,7 @@ internal fun LinDoApp(
             return
         }
         val tagMatch = Regex(
-            """^https?://(?:www\.)?linux\.do/tag/([^/?#]+)(?:[/?#].*)?$""",
+            """^https?://(?:www\.)?linux\.do/(?:tag|tags(?:/c/(?:[^/?#]+/)*\d+)?)/([^/?#]+)(?:[/?#].*)?$""",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (tagMatch != null) {
@@ -4437,6 +4499,23 @@ internal fun LinDoApp(
             val cid = catMatch.groupValues[1].toIntOrNull()
             if (cid != null && cid > 0) {
                 selectCategoryExternally(cid)
+                return
+            }
+        }
+        val catSlugMatch = Regex(
+            """^https?://(?:www\.)?linux\.do/c/([^/?#]+)(?:/([^/?#]+))?(?:[/?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (catSlugMatch != null) {
+            val seg1 = catSlugMatch.groupValues[1]
+            val seg2 = catSlugMatch.groupValues.getOrNull(2).orEmpty()
+            val targetSlug = seg2.takeIf { it.isNotBlank() && it.toIntOrNull() == null } ?: seg1
+            val matchedCat = LinuxDoRepository.categories.firstOrNull {
+                it.slug.equals(targetSlug, ignoreCase = true) ||
+                    it.slug.substringAfterLast('/').equals(targetSlug, ignoreCase = true)
+            }
+            if (matchedCat != null) {
+                selectCategoryExternally(matchedCat.id)
                 return
             }
         }
@@ -4474,7 +4553,7 @@ internal fun LinDoApp(
             }
         }
         val userMatch = Regex(
-            """^https?://(?:www\.)?linux\.do/u/([^/?#]+)/?$""",
+            """^https?://(?:www\.)?linux\.do/u/([^/?#]+)(?:/(?:summary|activity))?/?(?:[?#].*)?$""",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (userMatch != null) {
@@ -4526,6 +4605,22 @@ internal fun LinDoApp(
             LinuxDoSiteRules.ExternalUrlSafetyTier.RISKY -> {
                 pendingExternalLink = assessment
             }
+        }
+    }
+
+    val pendingIncomingDeepLink by do_.linux.lindo.core.links.PlatformDeepLinkBridge.pendingIncomingDeepLinkUrl.collectAsState()
+    LaunchedEffect(pendingIncomingDeepLink, homeReady, isGuestMode, isAuthorized, GuestStartup.deferred, SavedAccounts.busy, authCompleting) {
+        val targetUrl = pendingIncomingDeepLink ?: return@LaunchedEffect
+        if (!isAuthorized && !isGuestMode) {
+            if (!GuestStartup.deferred && !SavedAccounts.busy && !authCompleting) {
+                GuestStartup.select(GuestChoice.BROWSE)
+                isGuestMode = true
+            }
+            return@LaunchedEffect
+        }
+        if (homeReady || isGuestMode || isAuthorized) {
+            val consumed = do_.linux.lindo.core.links.PlatformDeepLinkBridge.consume(targetUrl) ?: return@LaunchedEffect
+            openSmartUrl(consumed)
         }
     }
 
@@ -4670,7 +4765,9 @@ internal fun LinDoApp(
                     currentTopics = topics,
                     freshPage0 = normalizedFresh,
                     nowMs = nowMs,
-                    allowEmptyCurrent = allowEmptySortPoll
+                    allowEmptyCurrent = allowEmptySortPoll,
+                    newTopicsOnly = currentSort == FeedSortFilter.LATEST &&
+                        CommunityCustomization.preferences.pendingFeedNewTopicsOnly
                 )
             }
         }
@@ -4724,6 +4821,7 @@ internal fun LinDoApp(
     SideEffect {
         val canIntercept = hasOpenOverlay ||
             (mobileShowingDetail && !isWideLayout) ||
+            (isWideLayout && currentTab == MainTab.HOME && mobileDetailReturnSheet != null) ||
             (isFeedPaneCollapsed && isWideLayout && currentTab == MainTab.HOME) ||
             shouldInterceptBackToRestoreReader(
                 isWideHome = isWideLayout && currentTab == MainTab.HOME,
@@ -4841,6 +4939,10 @@ internal fun LinDoApp(
                     true
                 }
                 mobileShowingDetail && !isWideLayout -> {
+                    closeMobileTopicDetail()
+                    true
+                }
+                isWideLayout && currentTab == MainTab.HOME && mobileDetailReturnSheet != null -> {
                     closeMobileTopicDetail()
                     true
                 }
@@ -5753,6 +5855,19 @@ internal fun LinDoApp(
                                                             errorIsChallenge429 = feedErrorIsChallenge429,
                                                             refreshUpToDateNotice = refreshUpToDateNotice,
                                                             pendingNewCount = pendingNewCount,
+                                                            pendingNewTopicsOnly = currentSort == FeedSortFilter.LATEST &&
+                                                                CommunityCustomization.preferences.pendingFeedNewTopicsOnly,
+                                                            customTopRangeConfig = customTopRangeConfig,
+                                                            onApplyCustomTopRange = { cfg ->
+                                                                customTopRangeConfig = cfg
+                                                                loadTopics(
+                                                                    sort = FeedSortFilter.TOP,
+                                                                    categoryId = selectedCategoryId,
+                                                                    tag = selectedTag,
+                                                                    topPeriod = TopPeriodFilter.CUSTOM,
+                                                                    customRangeOverride = cfg
+                                                                )
+                                                            },
                                                             enableAnimations = enableAnimations,
                                                             fontScale = fontScale,
                                                             isCompactFeed = isCompactFeed,
@@ -5793,8 +5908,17 @@ internal fun LinDoApp(
                                                             },
                                                             onSelectSort = ::handleSelectSort,
                                                             onSelectTopPeriod = { period ->
-                                                                currentTopPeriod = period
-                                                                loadTopics(FeedSortFilter.TOP, selectedCategoryId, selectedTag, period)
+                                                                if (period == TopPeriodFilter.CUSTOM && !isAuthorized) {
+                                                                    requestGuestLogin(
+                                                                        title = "登录后使用自定义热榜区间",
+                                                                        subtitle = "自定义时间范围与排序热榜基于社区搜索接口，登录账号后即可使用。"
+                                                                    )
+                                                                } else {
+                                                                    currentTopPeriod = period
+                                                                    if (period != TopPeriodFilter.CUSTOM || customTopRangeConfig != null) {
+                                                                        loadTopics(FeedSortFilter.TOP, selectedCategoryId, selectedTag, period)
+                                                                    }
+                                                                }
                                                             },
                                                             onApplyPendingNewTopics = { applyPendingNewTopics() },
                                                             onRefresh = { loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod, isManualRefresh = true) },
@@ -5863,7 +5987,7 @@ internal fun LinDoApp(
                                                             composerExitInterceptor = readerComposerExitInterceptor,
                                                             isLoading = isLoadingDetail,
                                                             enableAnimations = enableAnimations,
-                                                            showBackButton = topicBackStack.isNotEmpty,
+                                                            showBackButton = topicBackStack.isNotEmpty || mobileDetailReturnSheet != null,
                                                             navigationDockHeight = navigationDockHeight,
                                                             onFloatingActionsWidth = if (mobileWideNav) ({ readerActionsWidth = it }) else null,
                                                             horizontalCenterInset = effectiveReaderCenterInset,
@@ -5873,7 +5997,7 @@ internal fun LinDoApp(
                                                             } else {
                                                                 null
                                                             },
-                                                            onBack = { popTopicBackStack() },
+                                                            onBack = { if (!popTopicBackStack() && mobileDetailReturnSheet != null) closeMobileTopicDetail() },
                                                             onRefresh = {
                                                                 val retryFloor = if (activeTopicDetail?.loadError != null) activeTargetPostNumber else null
                                                                 activeTopicSummary?.let { openTopic(it, retryFloor, isManualRetry = true) }
@@ -6057,6 +6181,19 @@ internal fun LinDoApp(
                                                 errorIsChallenge429 = feedErrorIsChallenge429,
                                                 refreshUpToDateNotice = refreshUpToDateNotice,
                                                 pendingNewCount = pendingNewCount,
+                                                pendingNewTopicsOnly = currentSort == FeedSortFilter.LATEST &&
+                                                    CommunityCustomization.preferences.pendingFeedNewTopicsOnly,
+                                                customTopRangeConfig = customTopRangeConfig,
+                                                onApplyCustomTopRange = { cfg ->
+                                                    customTopRangeConfig = cfg
+                                                    loadTopics(
+                                                        sort = FeedSortFilter.TOP,
+                                                        categoryId = selectedCategoryId,
+                                                        tag = selectedTag,
+                                                        topPeriod = TopPeriodFilter.CUSTOM,
+                                                        customRangeOverride = cfg
+                                                    )
+                                                },
                                                 enableAnimations = enableAnimations,
                                                 fontScale = fontScale,
                                                 isCompactFeed = isCompactFeed,
@@ -6095,8 +6232,17 @@ internal fun LinDoApp(
                                                 },
                                                 onSelectSort = ::handleSelectSort,
                                                 onSelectTopPeriod = { period ->
-                                                    currentTopPeriod = period
-                                                    loadTopics(FeedSortFilter.TOP, selectedCategoryId, selectedTag, period)
+                                                    if (period == TopPeriodFilter.CUSTOM && !isAuthorized) {
+                                                        requestGuestLogin(
+                                                            title = "登录后使用自定义热榜区间",
+                                                            subtitle = "自定义时间范围与排序热榜基于社区搜索接口，登录账号后即可使用。"
+                                                        )
+                                                    } else {
+                                                        currentTopPeriod = period
+                                                        if (period != TopPeriodFilter.CUSTOM || customTopRangeConfig != null) {
+                                                            loadTopics(FeedSortFilter.TOP, selectedCategoryId, selectedTag, period)
+                                                        }
+                                                    }
                                                 },
                                                 onApplyPendingNewTopics = { applyPendingNewTopics() },
                                                 onRefresh = { loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod, isManualRefresh = true) },
@@ -8829,6 +8975,9 @@ internal fun CommunityHomeFeedPane(
     errorIsChallenge429: Boolean = false,
     refreshUpToDateNotice: Boolean = false,
     pendingNewCount: Int = 0,
+    pendingNewTopicsOnly: Boolean = false,
+    customTopRangeConfig: CustomTopRangeConfig? = null,
+    onApplyCustomTopRange: (CustomTopRangeConfig) -> Unit = {},
     enableAnimations: Boolean,
     fontScale: Float = 0.92f,
     isCompactFeed: Boolean = false,
@@ -9526,6 +9675,7 @@ internal fun CommunityHomeFeedPane(
                                     maxLines = 1,
                                     softWrap = false,
                                     modifier = Modifier
+                                        .testTag("top_period_chip_${period.apiPeriod}")
                                         .clip(RoundedCornerShape(6.dp))
                                         .pointerHoverIcon(PointerIcon.Hand)
                                         .clickable { onSelectTopPeriod(period) }
@@ -9533,6 +9683,21 @@ internal fun CommunityHomeFeedPane(
                                 )
                             }
                         }
+                    }
+                    if (currentSort == FeedSortFilter.TOP && currentTopPeriod == TopPeriodFilter.CUSTOM) {
+                        val guestLoginGate = LocalRequestGuestLogin.current
+                        CustomTopRangeBar(
+                            committedConfig = customTopRangeConfig,
+                            isAuthorized = isAuthorized,
+                            isLoading = isLoading,
+                            onApply = onApplyCustomTopRange,
+                            onRequireLogin = {
+                                guestLoginGate?.invoke(
+                                    "登录后使用自定义热榜区间",
+                                    "自定义时间范围与排序热榜基于社区搜索接口，登录账号后即可使用。"
+                                ) ?: onRequestLogin()
+                            }
+                        )
                     }
                 }
             }
@@ -10240,7 +10405,7 @@ internal fun CommunityHomeFeedPane(
                                 tint = palette.brandGold
                             )
                             Text(
-                                text = currentSort.formatPendingBanner(pendingNewCount),
+                                text = currentSort.formatPendingBanner(pendingNewCount, pendingNewTopicsOnly),
                                 color = palette.brandGold,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -11257,7 +11422,39 @@ internal fun CommunityTopicReaderPane(
     resumedTabView: OpenTopicView? = null,
     onTopicEdited: (suspend (Int) -> Unit)? = null
 ) {
-    val palette = LocalPalette.current
+    val basePalette = LocalPalette.current
+    val customPrefs = CommunityCustomization.preferences
+    var immersiveReaderActive by remember(summary?.id) { mutableStateOf(false) }
+    var showImmersiveTypographySheet by remember(summary?.id) { mutableStateOf(false) }
+    var showTopicExportSheet by remember(summary?.id) { mutableStateOf(false) }
+    val immersiveStyle = remember(
+        immersiveReaderActive,
+        customPrefs.readerFontFamily,
+        customPrefs.readerFontStep,
+        customPrefs.readerWidthMode,
+        customPrefs.readerPaperMode
+    ) {
+        ImmersiveReaderStyle(
+            active = immersiveReaderActive,
+            fontFamilyKey = customPrefs.readerFontFamily,
+            fontStep = customPrefs.readerFontStep,
+            widthMode = customPrefs.readerWidthMode,
+            paperMode = customPrefs.readerPaperMode
+        )
+    }
+    val palette = remember(basePalette, immersiveStyle) {
+        applyImmersivePaperPalette(basePalette, immersiveStyle)
+    }
+    DisposableEffect(summary?.id) {
+        if (summary != null) {
+            ImmersiveReaderShortcutBridge.onToggle = {
+                immersiveReaderActive = !immersiveReaderActive
+            }
+        }
+        onDispose {
+            ImmersiveReaderShortcutBridge.onToggle = null
+        }
+    }
     val fontScale = LocalFontScale.current
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -12489,27 +12686,75 @@ internal fun CommunityTopicReaderPane(
         showReplySheet = true
     }
 
+    val windowWidthDp = with(readerDensity) { LocalWindowInfo.current.containerSize.width.toDp() }
+    val effectiveHorizontalInset = computeImmersiveHorizontalInset(windowWidthDp, horizontalCenterInset, immersiveStyle)
+    val firstReplyFloor = remember(posts) {
+        posts.firstOrNull { it.postNumber > 1 && !it.isSmallAction }?.postNumber
+            ?: posts.firstOrNull { it.postNumber > 1 }?.postNumber
+            ?: 2
+    }
+    val showJumpToFirstComment = !isDetailInitialLoading &&
+        visibleFloorState.value == 1 &&
+        floorJumpState.replyReturnFloor == null &&
+        resumedFloorBanner == null &&
+        (posts.any { it.postNumber > 1 } || postCount >= 2)
+    val showMiniTimeline = windowWidthDp >= 820.dp &&
+        customPrefs.flatPostStreamLayout &&
+        !immersiveStyle.active &&
+        posts.isNotEmpty()
+    val timelineCreatedAt = detail?.topicMap?.createdAt?.takeIf { it.isNotBlank() }
+        ?: opFloorPost?.createdAtIso?.takeIf { it.isNotBlank() }
+        ?: summary.createdAtIso.ifBlank { opFloorPost?.createdAtText.orEmpty() }
+    val timelineLastAt = detail?.topicMap?.lastPostedAt?.takeIf { it.isNotBlank() }
+        ?: posts.lastOrNull()?.createdAtIso?.takeIf { it.isNotBlank() }
+        ?: summary.lastPostedAtIso.ifBlank { summary.lastPostedAt }
+
     val floorCounter: @Composable (Modifier) -> Unit = { modifier ->
-        TopicFloorCounterButton(
-            enabled = posts.isNotEmpty() && !changingReaderFilter && !floorJumpState.fetchingJumpWindow,
-            fetchingJumpWindow = floorJumpState.fetchingJumpWindow,
-            visibleFloorProvider = { visibleFloorState.value },
-            totalFloorCount = totalFloorCount,
-            onClick = { showFloorNavigator = true },
-            onQuickJumpFloor = { targetFloor ->
-                resumedFloorBanner = null
-                jumpToFloor(targetFloor, exact = targetFloor == 1 || targetFloor >= totalFloorCount)
-            },
-            onJumpToTop = {
-                resumedFloorBanner = null
-                if (posts.any { it.postNumber == 1 }) {
-                    scope.launch { runCatching { readerListState.animateScrollToItem(0) } }
-                } else {
-                    jumpToFloor(1)
-                }
-            },
-            modifier = modifier
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (showJumpToFirstComment) {
+                JumpToFirstCommentPill(
+                    enabled = !changingReaderFilter && !floorJumpState.fetchingJumpWindow,
+                    inFloatingGlass = floatingActions,
+                    onClick = {
+                        resumedFloorBanner = null
+                        jumpToFloor(firstReplyFloor, returnTo = 1)
+                    }
+                )
+            }
+            if (showMiniTimeline) {
+                LindoReaderMiniTimelinePill(
+                    createdAtText = timelineCreatedAt,
+                    currentFloor = visibleFloorState.value,
+                    totalFloorCount = totalFloorCount,
+                    lastPostedAtText = timelineLastAt,
+                    inFloatingGlass = floatingActions,
+                    onClick = { showFloorNavigator = true }
+                )
+            }
+            TopicFloorCounterButton(
+                enabled = posts.isNotEmpty() && !changingReaderFilter && !floorJumpState.fetchingJumpWindow,
+                fetchingJumpWindow = floorJumpState.fetchingJumpWindow,
+                visibleFloorProvider = { visibleFloorState.value },
+                totalFloorCount = totalFloorCount,
+                onClick = { showFloorNavigator = true },
+                onQuickJumpFloor = { targetFloor ->
+                    resumedFloorBanner = null
+                    jumpToFloor(targetFloor, exact = targetFloor == 1 || targetFloor >= totalFloorCount)
+                },
+                onJumpToTop = {
+                    resumedFloorBanner = null
+                    if (posts.any { it.postNumber == 1 }) {
+                        scope.launch { runCatching { readerListState.animateScrollToItem(0) } }
+                    } else {
+                        jumpToFloor(1)
+                    }
+                },
+                modifier = modifier
+            )
+        }
     }
 
     var readerTopOverlayHeightPx by remember { mutableIntStateOf(0) }
@@ -12551,459 +12796,114 @@ internal fun CommunityTopicReaderPane(
         }
     }
 
-    @Composable
-    fun renderReaderSecondaryStrips(inFloatingGlass: Boolean) {
-        openTopicsBar?.invoke(summary.id)
-        val stripGlassShape = RoundedCornerShape(18.dp)
-        // 点击右上角 `⋯` 展开的二级操作条（采用纯矢量图标 + 文字，告别生硬 Emoji）
-        AnimatedVisibility(visible = showTopMoreMenu) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (inFloatingGlass) {
-                            Modifier.floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)
-                        } else {
-                            Modifier.background(palette.subtleSurface)
-                        }
-                    )
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val moreActionChipMod = Modifier
-                    .pointerHoverIcon(PointerIcon.Hand)
-                if (canQuickEditMainPost) {
-                    Row(
-                        modifier = moreActionChipMod
-                            .testTag("op_quick_edit_menu_action")
-                            .clickable(enabled = !loadingOpEdit) {
-                                showTopMoreMenu = false
-                                triggerQuickEditMainPost()
-                            }
-                            .padding(horizontal = 5.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.Edit,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = palette.brandGold
-                        )
-                        Text(
-                            text = if (loadingOpEdit) "加载主贴…" else "编辑主贴",
-                            fontSize = 12.2.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.brandGold
-                        )
-                    }
-                }
-                if (detail?.archetype == "private_message" && isAuthorized) {
-                    val isArchivedPm = detail.archived
-                    Row(
-                        modifier = moreActionChipMod
-                            .testTag("pm_archive_toggle_action")
-                            .clickable(enabled = !pmArchiveBusy) {
-                                val prevDetail = latestDetail ?: return@clickable
-                                val nextArchived = !prevDetail.archived
-                                showTopMoreMenu = false
-                                pmArchiveBusy = true
-                                bookmarkError = null
-                                onDetailUpdated(prevDetail.copy(archived = nextArchived))
-                                scope.launch {
-                                    try {
-                                        if (LinuxDoRepository.archivePrivateMessage(summary.id, nextArchived)) {
-                                            readerActionNotice = if (nextArchived) "私信已归档" else "已移回收件箱"
-                                        } else {
-                                            onDetailUpdated(prevDetail)
-                                            bookmarkError = LinuxDoRepository.lastMutationErrorOr(
-                                                if (nextArchived) "归档私信失败" else "移回收件箱失败"
-                                            )
-                                        }
-                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                        throw cancelled
-                                    } catch (error: Exception) {
-                                        onDetailUpdated(prevDetail)
-                                        bookmarkError = error.message ?: "操作失败"
-                                    } finally {
-                                        pmArchiveBusy = false
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 5.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isArchivedPm) LinDoIcons.Inbox else LinDoIcons.Archive,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = if (isArchivedPm) palette.brandGold else palette.inkSecondary
-                        )
-                        Text(
-                            text = if (isArchivedPm) "移回收件箱" else "归档私信",
-                            fontSize = 12.2.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (isArchivedPm) palette.brandGold else palette.inkPrimary
-                        )
-                    }
-                }
-                Row(
-                    modifier = moreActionChipMod.clickable {
-                        showTopMoreMenu = false
-                        toggleOnlyOpMode()
-                    }.padding(horizontal = 5.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.User,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = if (onlyOpFilter) palette.brandGold else palette.inkSecondary
-                    )
-                    Text(
-                        text = if (onlyOpFilter) LinDoReaderCopy.VIEW_ALL_FLOORS.text else LinDoReaderCopy.OP_ONLY_MODE.text,
-                        fontSize = 12.2.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (onlyOpFilter) palette.brandGold else palette.inkPrimary
-                    )
-                }
-
-                Row(
-                    modifier = moreActionChipMod
-                        .testTag("topic_notification_level_trigger")
-                        .clickable {
-                            showTopMoreMenu = false
-                            if (!UserApiKeyAuthManager.isAuthorized()) {
-                                requestGuestLogin?.invoke(
-                                    GuestGateScenario.SUBSCRIBE_TOPIC.titleCopy.text,
-                                    GuestGateScenario.SUBSCRIBE_TOPIC.subtitleCopy.text
-                                ) ?: onRequestLogin()
-                                return@clickable
-                            }
-                            showNotificationLevelSheet = true
-                        }.padding(horizontal = 5.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    val isElevated = notificationLevel == TopicNotificationLevel.WATCHING ||
-                        notificationLevel == TopicNotificationLevel.TRACKING
-                    Icon(
-                        imageVector = if (notificationLevel == TopicNotificationLevel.WATCHING) LinDoIcons.BellSelected else LinDoIcons.Bell,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = if (isElevated) palette.brandGold else palette.inkSecondary
-                    )
-                    Text(
-                        text = notificationLevel.menuLabel.text,
-                        fontSize = 12.2.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (isElevated) palette.brandGold else palette.inkPrimary
-                    )
-                }
-
-                Row(
-                    modifier = moreActionChipMod.clickable {
-                        clipboardManager.setText(AnnotatedString("https://linux.do/t/topic/${summary.id}"))
-                        copiedShareLink = true
-                    }.padding(horizontal = 5.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.Link,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = if (copiedShareLink) palette.brandGold else palette.inkSecondary
-                    )
-                    Text(
-                        text = if (copiedShareLink) LinDoReaderCopy.LINK_COPIED.text else LinDoReaderCopy.COPY_LINK.text,
-                        fontSize = 12.2.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (copiedShareLink) palette.brandGold else palette.inkPrimary
-                    )
-                }
-
-                Row(
-                    modifier = moreActionChipMod.clickable {
-                        showTopMoreMenu = false
-                        onOpenWebUrl("https://linux.do/t/topic/${summary.id}?web=1")
-                    }.padding(horizontal = 5.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.Globe,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = palette.inkSecondary
-                    )
-                    Text(
-                        text = LinDoReaderCopy.ORIGINAL_WEB_POST.text,
-                        fontSize = 12.2.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.inkPrimary
-                    )
-                }
-
-                val firstPostTocHeadings = remember(posts.firstOrNull { it.postNumber == 1 }?.cookedHtml) {
-                    extractTopicTocHeadings(posts.firstOrNull { it.postNumber == 1 }?.cookedHtml.orEmpty())
-                }
-                if (firstPostTocHeadings.size >= 3) {
-                    Row(
-                        modifier = moreActionChipMod
-                            .testTag("topic_toc_trigger")
-                            .clickable {
-                                showTopMoreMenu = false
-                                showTopicToc = true
-                            }.padding(horizontal = 5.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.FileText,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = palette.inkSecondary
-                        )
-                        Text(
-                            text = "目录",
-                            fontSize = 12.2.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.inkPrimary
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = moreActionChipMod
-                        .testTag("in_topic_find_trigger")
-                        .clickable {
-                            showTopMoreMenu = false
-                            showInTopicFind = !showInTopicFind
-                            if (!showInTopicFind) {
-                                inTopicFindField = TextFieldValue("")
-                                committedInTopicFindQuery = ""
-                            }
-                        }.padding(horizontal = 5.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = if (showInTopicFind) palette.brandGold else palette.inkSecondary
-                    )
-                    Text(
-                        text = "帖内搜索",
-                        fontSize = 12.2.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (showInTopicFind) palette.brandGold else palette.inkPrimary
-                    )
-                }
-            }
-        }
-
-        AnimatedVisibility(visible = showInTopicFind) {
-            val plainPostsByNumber by androidx.compose.runtime.produceState<List<Pair<Int, String>>>(
-                initialValue = emptyList(),
-                key1 = posts,
-                key2 = showInTopicFind
-            ) {
-                value = if (!showInTopicFind) {
-                    emptyList()
+    fun toggleArchivePrivateMessage() {
+        val prevDetail = latestDetail ?: return
+        val nextArchived = !prevDetail.archived
+        pmArchiveBusy = true
+        bookmarkError = null
+        onDetailUpdated(prevDetail.copy(archived = nextArchived))
+        scope.launch {
+            try {
+                if (LinuxDoRepository.archivePrivateMessage(summary.id, nextArchived)) {
+                    readerActionNotice = if (nextArchived) "私信已归档" else "已移回收件箱"
                 } else {
-                    withContext(Dispatchers.Default) {
-                        posts.map { p ->
-                            p.postNumber to "${postPreviewText(p.cookedHtml)} ${p.username} ${p.displayName.orEmpty()}"
-                        }
-                    }
-                }
-            }
-            val activeFindQuery = debouncedInTopicFindQuery.trim()
-            val matchedFloors = remember(activeFindQuery, plainPostsByNumber) {
-                if (activeFindQuery.isEmpty()) emptyList()
-                else plainPostsByNumber.filter { (_, plain) ->
-                    plain.contains(activeFindQuery, ignoreCase = true)
-                }.map { it.first }
-            }
-            var matchCursor by remember(activeFindQuery, matchedFloors.size) { mutableIntStateOf(0) }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (inFloatingGlass) {
-                            Modifier.floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)
-                        } else {
-                            Modifier.background(palette.subtleSurface)
-                        }
+                    onDetailUpdated(prevDetail)
+                    bookmarkError = LinuxDoRepository.lastMutationErrorOr(
+                        if (nextArchived) "归档私信失败" else "移回收件箱失败"
                     )
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(LinDoIcons.Search, null, Modifier.size(14.dp), tint = palette.inkTertiary)
-                BasicTextField(
-                    value = inTopicFindField,
-                    onValueChange = { next ->
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.noteUserTyping(
-                            imeComposing = next.composition != null
-                        )
-                        val normalized = ImeInputGuard.normalizeSingleLine(next)
-                        inTopicFindField = normalized
-                        committedInTopicFindQuery = ImeInputGuard.resolveCommittedQuery(
-                            previousCommitted = committedInTopicFindQuery,
-                            currentField = normalized
-                        )
-                    },
-                    singleLine = true,
-                    textStyle = TextStyle(color = palette.inkPrimary, fontSize = 13.sp),
-                    cursorBrush = SolidColor(palette.brandGold),
-                    modifier = Modifier.weight(1f).testTag("in_topic_find_input"),
-                    decorationBox = { inner ->
-                        if (inTopicFindField.text.isEmpty()) {
-                            Text("在当前已加载楼层中搜索关键词…", color = palette.inkTertiary, fontSize = 12.5.sp)
-                        }
-                        inner()
-                    }
-                )
-                if (activeFindQuery.isNotEmpty()) {
-                    Text(
-                        text = if (matchedFloors.isEmpty()) "0" else "${matchCursor + 1}/${matchedFloors.size}",
-                        fontSize = 11.5.sp,
-                        color = palette.inkTertiary,
-                        modifier = Modifier.testTag("in_topic_find_counter")
-                    )
-                    if (matchedFloors.isNotEmpty()) {
-                        TextButton(
-                            modifier = Modifier.testTag("in_topic_find_prev"),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            onClick = {
-                                val prevIdx = if (matchCursor - 1 < 0) matchedFloors.lastIndex else matchCursor - 1
-                                matchCursor = prevIdx
-                                jumpToFloor(matchedFloors[prevIdx])
-                            }
-                        ) { Text("上一处", fontSize = 12.sp, color = palette.activeChipText) }
-                        TextButton(
-                            modifier = Modifier.testTag("in_topic_find_next"),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            onClick = {
-                                val nextIdx = (matchCursor + 1) % matchedFloors.size
-                                matchCursor = nextIdx
-                                jumpToFloor(matchedFloors[nextIdx])
-                            }
-                        ) { Text("下一处", fontSize = 12.sp, color = palette.activeChipText) }
-                    }
                 }
-                IconButton(
-                    modifier = Modifier.size(28.dp),
-                    onClick = {
-                        showInTopicFind = false
-                        inTopicFindField = TextFieldValue("")
-                        committedInTopicFindQuery = ""
-                    }
-                ) {
-                    Icon(LinDoIcons.Close, "关闭帖内搜索", Modifier.size(15.dp), tint = palette.inkSecondary)
-                }
-            }
-        }
-
-        if (!inFloatingGlass) {
-            HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-        }
-
-        if (readerNeedsSiteVerify) {
-            VerificationInlineStatus(
-                onVerify = { onOpenWebUrl("https://linux.do/t/topic/${summary.id}#lindo-verify") },
-                forSubmission = false,
-                modifier = if (inFloatingGlass) {
-                    Modifier
-                        .fillMaxWidth()
-                        .floatingGlass(palette, shape = stripGlassShape)
-                        .clip(stripGlassShape)
-                        .padding(horizontal = 14.dp)
-                } else {
-                    Modifier
-                        .background(palette.cardSurface)
-                        .padding(horizontal = 16.dp)
-                }
-            )
-            if (!inFloatingGlass) {
-                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-            }
-        }
-
-        if (!showRemoveBookmark) bookmarkError?.let { msg ->
-            if (inFloatingGlass) {
-                Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
-                    LinDoFeedbackRow(msg, LinDoMascotState.NetworkError)
-                }
-            } else {
-                LinDoFeedbackRow(msg, LinDoMascotState.NetworkError)
-            }
-        }
-        AnimatedVisibility(visible = readerActionNotice != null) {
-            val solvedGreen = if (palette.isDark) Color(0xFF34D399) else Color(0xFF059669)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (inFloatingGlass) {
-                            Modifier.floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)
-                        } else {
-                            Modifier.background(solvedGreen.copy(alpha = if (palette.isDark) 0.14f else 0.09f))
-                        }
-                    )
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = LinDoIcons.Check,
-                    contentDescription = null,
-                    modifier = Modifier.size(14.dp),
-                    tint = solvedGreen
-                )
-                Text(
-                    text = readerActionNotice.orEmpty(),
-                    fontSize = 12.2.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = solvedGreen
-                )
-            }
-        }
-        floorJumpState.navigationError?.let { message ->
-            if (inFloatingGlass) {
-                Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
-                    LinDoLoadFailure(message) {
-                        floorJumpState.pendingJumpFloor?.let {
-                            jumpToFloor(it, floorJumpState.pendingReturnFloor, floorJumpState.pendingJumpRequiresExact, isManualRetry = true)
-                        }
-                    }
-                }
-            } else {
-                LinDoLoadFailure(message) {
-                    floorJumpState.pendingJumpFloor?.let {
-                        jumpToFloor(it, floorJumpState.pendingReturnFloor, floorJumpState.pendingJumpRequiresExact, isManualRetry = true)
-                    }
-                }
-            }
-        }
-        filterError?.let { message ->
-            if (inFloatingGlass) {
-                Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
-                    LinDoLoadFailure(message, ::retryFailedReaderFilter)
-                }
-            } else {
-                LinDoLoadFailure(message, ::retryFailedReaderFilter)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onDetailUpdated(prevDetail)
+                bookmarkError = error.message ?: "操作失败"
+            } finally {
+                pmArchiveBusy = false
             }
         }
     }
 
+    @Composable
+    fun renderReaderSecondaryStrips(inFloatingGlass: Boolean) {
+        TopicReaderSecondaryStripsSection(
+            topicId = summary.id,
+            inFloatingGlass = inFloatingGlass,
+            openTopicsBar = openTopicsBar,
+            showTopMoreMenu = showTopMoreMenu,
+            onDismissTopMoreMenu = { showTopMoreMenu = false },
+            canQuickEditMainPost = canQuickEditMainPost,
+            loadingOpEdit = loadingOpEdit,
+            onQuickEditMainPost = ::triggerQuickEditMainPost,
+            isPrivateMessage = detail?.archetype == "private_message",
+            isPrivateMessageArchived = detail?.archived == true,
+            isAuthorized = isAuthorized,
+            pmArchiveBusy = pmArchiveBusy,
+            onToggleArchivePm = ::toggleArchivePrivateMessage,
+            onlyOpFilter = onlyOpFilter,
+            onToggleOnlyOpMode = ::toggleOnlyOpMode,
+            notificationLevel = notificationLevel,
+            onOpenNotificationLevel = { showNotificationLevelSheet = true },
+            copiedShareLink = copiedShareLink,
+            onCopyShareLink = {
+                clipboardManager.setText(AnnotatedString("https://linux.do/t/topic/${summary.id}"))
+                copiedShareLink = true
+            },
+            onOpenOriginalWeb = { onOpenWebUrl("https://linux.do/t/topic/${summary.id}?web=1") },
+            firstPostHtml = posts.firstOrNull { it.postNumber == 1 }?.cookedHtml.orEmpty(),
+            onOpenTopicToc = { showTopicToc = true },
+            showInTopicFind = showInTopicFind,
+            onToggleInTopicFind = {
+                showInTopicFind = !showInTopicFind
+                if (!showInTopicFind) {
+                    inTopicFindField = TextFieldValue("")
+                    committedInTopicFindQuery = ""
+                }
+            },
+            immersiveStyle = immersiveStyle,
+            onToggleImmersiveReader = { immersiveReaderActive = !immersiveReaderActive },
+            onOpenImmersiveSettings = { showImmersiveTypographySheet = true },
+            canExportTopic = detail != null && detail.loadError == null && !detail.unavailable && posts.isNotEmpty(),
+            onOpenExportSheet = { showTopicExportSheet = true },
+            posts = posts,
+            inTopicFindField = inTopicFindField,
+            onInTopicFindFieldChange = { next ->
+                do_.linux.lindo.core.network.NetworkPolicyEngine.noteUserTyping(
+                    imeComposing = next.composition != null
+                )
+                val normalized = ImeInputGuard.normalizeSingleLine(next)
+                inTopicFindField = normalized
+                committedInTopicFindQuery = ImeInputGuard.resolveCommittedQuery(
+                    previousCommitted = committedInTopicFindQuery,
+                    currentField = normalized
+                )
+            },
+            debouncedInTopicFindQuery = debouncedInTopicFindQuery,
+            onCloseInTopicFind = {
+                showInTopicFind = false
+                inTopicFindField = TextFieldValue("")
+                committedInTopicFindQuery = ""
+            },
+            onJumpToFloor = ::jumpToFloor,
+            readerNeedsSiteVerify = readerNeedsSiteVerify,
+            onOpenSiteVerify = { onOpenWebUrl("https://linux.do/t/topic/${summary.id}#lindo-verify") },
+            showRemoveBookmark = showRemoveBookmark,
+            bookmarkError = bookmarkError,
+            readerActionNotice = readerActionNotice,
+            navigationError = floorJumpState.navigationError,
+            onRetryFloorJump = {
+                floorJumpState.pendingJumpFloor?.let {
+                    jumpToFloor(it, floorJumpState.pendingReturnFloor, floorJumpState.pendingJumpRequiresExact, isManualRetry = true)
+                }
+            },
+            filterError = filterError,
+            onRetryReaderFilter = ::retryFailedReaderFilter
+        )
+    }
+
+    CompositionLocalProvider(
+        LocalPalette provides palette,
+        LocalImmersiveReaderStyle provides immersiveStyle
+    ) {
     Box(modifier = Modifier.fillMaxSize()) {
     val isReaderComposerOverlayOpen = showReplySheet || editingPost != null
     Column(
@@ -13058,8 +12958,8 @@ internal fun CommunityTopicReaderPane(
                 .fillMaxSize()
                 .background(palette.cardSurface),
             contentPadding = PaddingValues(
-                start = horizontalCenterInset,
-                end = horizontalCenterInset,
+                start = effectiveHorizontalInset,
+                end = effectiveHorizontalInset,
                 top = readerTopClearance,
                 bottom = when {
                 !floatingActions || isTopicImeVisible -> 24.dp
@@ -13358,8 +13258,10 @@ internal fun CommunityTopicReaderPane(
                 CommunityPostFloor(
                     post = post,
                     repliedPost = repliedPost,
+                    streamIds = streamIds,
                     childReplies = childReplies,
-                    initiallyExpandInlineReplies = CommunityCustomization.preferences.expandFloorRepliesByDefault,
+                    initiallyExpandInlineReplies = CommunityCustomization.preferences.expandFloorRepliesByDefault &&
+                        !CommunityCustomization.preferences.flatPostStreamLayout,
                     compactAdjacentReplyQuote = isCompactAdjacentReply,
                     includeRemoteReplies = filterMode == TopicRepliesFilterMode.ALL && !changingReaderFilter,
                     inlineReplyCache = inlineReplyCache,
@@ -13418,177 +13320,34 @@ internal fun CommunityTopicReaderPane(
                     solutionBusy = solutionBusyPostId == post.id,
                     onToggleAcceptAnswer = { target, accept -> togglePostSolution(target, accept) },
                     highlightedInlineReplyId = replyJumpState.highlightedInlineReplyId,
-                    forceExpandInlineReplies = replyJumpState.forceExpandInlineParentId == post.id
+                    forceExpandInlineReplies = replyJumpState.forceExpandInlineParentId == post.id &&
+                        !CommunityCustomization.preferences.flatPostStreamLayout
                 )
                 }
 
-                // 私信参与者展示与管理条（仅 private_message 主楼下方展示）
-                if (post.postNumber == 1 && detail?.archetype == "private_message" &&
-                    (detail.allowedUsers.isNotEmpty() || (detail.canInviteTo && isAuthorized))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("参与者：", fontSize = 11.5.sp, color = palette.inkTertiary)
-                        detail.allowedUsers.forEach { member ->
-                            val canRemoveThisMember = detail.canRemoveAllowedUsers && isAuthorized && detail.allowedUsers.size > 1
-                            Row(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(palette.subtleSurface)
-                                    .border(0.5.dp, palette.hairline, CircleShape)
-                                    .padding(start = 8.dp, end = if (canRemoveThisMember) 4.dp else 8.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                        .clickable { onInspectUser(member.username) },
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    SmartAvatar(username = member.username, avatarTemplate = member.avatarTemplate, animatedAvatar = member.animatedAvatar, size = 16.dp, enableAnimations = false)
-                                    Text(member.name?.takeIf { it.isNotBlank() } ?: member.username, fontSize = 11.5.sp, color = palette.inkSecondary)
-                                }
-                                if (canRemoveThisMember) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .clip(CircleShape)
-                                            .testTag("pm_remove_user_${member.username}")
-                                            .pointerHoverIcon(PointerIcon.Hand)
-                                            .clickable(onClickLabel = "移除 @${member.username}") {
-                                                pendingRemovePmUser = member
-                                                pmRemoveError = null
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = LinDoIcons.Close,
-                                            contentDescription = "移除 @${member.username}",
-                                            modifier = Modifier.size(11.dp),
-                                            tint = palette.inkTertiary
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (detail.canInviteTo && isAuthorized) {
-                            Row(
-                                modifier = Modifier
-                                    .testTag("pm_invite_button")
-                                    .clip(CircleShape)
-                                    .background(palette.activeChipBg)
-                                    .border(0.6.dp, palette.activeChipText.copy(alpha = 0.25f), CircleShape)
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .clickable {
-                                        pmInviteQuery = ""
-                                        pmInviteError = null
-                                        showPmInviteDialog = true
-                                    }
-                                    .padding(horizontal = 9.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = LinDoIcons.Plus,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = palette.activeChipText
-                                )
-                                Text(
-                                    text = "邀请",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.activeChipText
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (post.postNumber == 1 && (postCount > 1 || onlyOpFilter || summaryFilter)) {
-                    val filterBarInfo = remember(detail, filterMode, postCount) {
-                        TopicFilterTransition.describeFilterBar(detail, filterMode, postCount)
-                    }
-                    val showSummaryBtn = detail?.hasSummary == true || summaryFilter
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = filterBarInfo.label,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.inkPrimary
-                            )
-                            if (changingReaderFilter) {
-                                Text(
-                                    text = LinDoCommonCopy.SWITCHING.text,
-                                    fontSize = 11.5.sp,
-                                    color = palette.inkTertiary
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.subtleSurface)
-                                .padding(2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            @Composable
-                            fun FilterTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (selected) palette.canvas else Color.Transparent)
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                        .clickable(enabled = !changingReaderFilter && !floorJumpState.fetchingJumpWindow && !isLoadingMorePosts, onClick = onClick)
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 11.8.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) palette.activeChipText else palette.inkTertiary
-                                    )
-                                }
-                            }
-                            FilterTabChip(
-                                label = LinDoReaderCopy.ALL_REPLIES_TAB.text,
-                                selected = filterMode == TopicRepliesFilterMode.ALL,
-                                onClick = { switchReaderFilterMode(TopicRepliesFilterMode.ALL) }
-                            )
-                            if (showSummaryBtn) {
-                                FilterTabChip(
-                                    label = LinDoReaderCopy.HOT_REPLIES_MODE.text,
-                                    selected = filterMode == TopicRepliesFilterMode.SUMMARY,
-                                    onClick = { switchReaderFilterMode(TopicRepliesFilterMode.SUMMARY) }
-                                )
-                            }
-                            FilterTabChip(
-                                label = LinDoReaderCopy.OP_ONLY_MODE.text,
-                                selected = filterMode == TopicRepliesFilterMode.ONLY_OP,
-                                onClick = { switchReaderFilterMode(TopicRepliesFilterMode.ONLY_OP) }
-                            )
-                        }
-                    }
-                    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-                } else if (post.postNumber == 1) {
-                    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+                if (post.postNumber == 1) {
+                    TopicReaderFirstFloorExtrasSection(
+                        detail = detail,
+                        postCount = postCount,
+                        isAuthorized = isAuthorized,
+                        enableAnimations = enableAnimations,
+                        filterMode = filterMode,
+                        changingReaderFilter = changingReaderFilter,
+                        fetchingJumpWindow = floorJumpState.fetchingJumpWindow,
+                        isLoadingMorePosts = isLoadingMorePosts,
+                        onInspectUser = onInspectUser,
+                        onOpenUrl = onOpenWebUrl,
+                        onRemovePmUser = { member ->
+                            pendingRemovePmUser = member
+                            pmRemoveError = null
+                        },
+                        onInvitePmUser = {
+                            pmInviteQuery = ""
+                            pmInviteError = null
+                            showPmInviteDialog = true
+                        },
+                        onSelectFilterMode = ::switchReaderFilterMode
+                    )
                 }
 
                 val nextPost = posts.getOrNull(index + 1)
@@ -14133,7 +13892,21 @@ internal fun CommunityTopicReaderPane(
         )
     }
 
-    if (showFloorNavigator) {
+        if (showImmersiveTypographySheet) {
+            LindoImmersiveTypographySheet(
+                onDismiss = { showImmersiveTypographySheet = false },
+                onExitImmersive = { immersiveReaderActive = false }
+            )
+        }
+        if (showTopicExportSheet && detail != null) {
+            TopicExportSheet(
+                detail = detail,
+                opUsernameFallback = effectiveOpUsername,
+                onDismiss = { showTopicExportSheet = false },
+                onExportFeedback = { msg -> readerActionNotice = msg }
+            )
+        }
+        if (showFloorNavigator) {
         TopicFloorNavigator(
             currentFloor = visibleFloorState.value,
             lastFloor = totalFloorCount,
@@ -14467,6 +14240,7 @@ internal fun CommunityTopicReaderPane(
                 )
             }
         )
+    }
     }
     }
 }
@@ -15254,6 +15028,7 @@ internal fun isPostReactionBlocked(
 internal fun CommunityPostFloor(
     post: PostItemModel,
     repliedPost: PostItemModel? = null,
+    streamIds: List<Int> = emptyList(),
     childReplies: List<PostItemModel> = emptyList(),
     initiallyExpandInlineReplies: Boolean = false,
     compactAdjacentReplyQuote: Boolean = false,
@@ -15689,8 +15464,11 @@ internal fun CommunityPostFloor(
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         // 昵称和楼层信息在首行，账号、头衔及设备合并为次行。
+        val immersiveFloorActive = LocalImmersiveReaderStyle.current.active
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { alpha = if (immersiveFloorActive) 0.62f else 1f },
             verticalAlignment = Alignment.CenterVertically
         ) {
             val avatarHoverSource = remember { MutableInteractionSource() }
@@ -16010,6 +15788,8 @@ internal fun CommunityPostFloor(
                 targetReplyUsername = targetReplyUsername,
                 targetReplyAvatarTemplate = targetReplyAvatarTemplate,
                 targetReplyAnimatedAvatar = targetReplyAnimatedAvatar,
+                loadedParentPost = repliedPost,
+                streamIds = streamIds,
                 enableAnimations = enableAnimations,
                 repliedHtml = repliedPost?.cookedHtml,
                 compactAdjacentReplyQuote = compactAdjacentReplyQuote,
@@ -16204,8 +15984,7 @@ internal fun CommunityPostFloor(
                     }
                 }
 
-                val flatPostStreamLayout = CommunityCustomization.preferences.flatPostStreamLayout
-                val effectiveChildReplyCount = if (flatPostStreamLayout) 0 else if (includeRemoteReplies) maxOf(childReplies.size, post.replyCount) else childReplies.size
+                val effectiveChildReplyCount = if (includeRemoteReplies) maxOf(childReplies.size, post.replyCount) else childReplies.size
                 if (effectiveChildReplyCount > 0) {
                     if (localReactions.isNotEmpty()) {
                         Text(
@@ -16657,25 +16436,23 @@ internal fun CommunityPostFloor(
             }
         }
 
-        // 4. 点击左下角展开的本楼下属回复线程（已抽取至 PostFloorViews.kt，支持 Map 态点赞/取消点赞 + 远端补拉；平铺阅读模式下隐藏）
-        if (!CommunityCustomization.preferences.flatPostStreamLayout) {
-            PostInlineChildRepliesSection(
-                post = post,
-                childReplies = childReplies,
-                showInlineReplies = showInlineReplies,
-                cache = inlineReplyCache,
-                includeRemoteReplies = includeRemoteReplies,
-                opUsername = opUsername,
-                isTopicArchived = isTopicArchived,
-                enableAnimations = enableAnimations,
-                onJumpToFloorNumber = onJumpToFloorNumber,
-                onInspectUser = onInspectUser,
-                onReplyFloor = onReplyFloor,
-                onRequestLogin = onRequestLogin,
-                highlightedInlineReplyId = highlightedInlineReplyId,
-                forceExpandInlineReplies = forceExpandInlineReplies
-            )
-        }
+        // 4. 点击左下角展开的本楼下属回复线程（已抽取至 PostFloorViews.kt，支持 Map 态点赞/取消点赞 + 远端补拉；平铺阅读模式下强制默认折叠，可按需原地展开）
+        PostInlineChildRepliesSection(
+            post = post,
+            childReplies = childReplies,
+            showInlineReplies = showInlineReplies,
+            cache = inlineReplyCache,
+            includeRemoteReplies = includeRemoteReplies,
+            opUsername = opUsername,
+            isTopicArchived = isTopicArchived,
+            enableAnimations = enableAnimations,
+            onJumpToFloorNumber = onJumpToFloorNumber,
+            onInspectUser = onInspectUser,
+            onReplyFloor = onReplyFloor,
+            onRequestLogin = onRequestLogin,
+            highlightedInlineReplyId = highlightedInlineReplyId,
+            forceExpandInlineReplies = forceExpandInlineReplies && !CommunityCustomization.preferences.flatPostStreamLayout
+        )
         flagSubmittedHint?.let { msg ->
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -16822,6 +16599,8 @@ internal fun CommunityPostContent(
     targetReplyUsername: String?,
     targetReplyAvatarTemplate: String,
     targetReplyAnimatedAvatar: String?,
+    loadedParentPost: PostItemModel? = null,
+    streamIds: List<Int> = emptyList(),
     enableAnimations: Boolean,
     repliedHtml: String?,
     compactAdjacentReplyQuote: Boolean = false,
@@ -16833,6 +16612,7 @@ internal fun CommunityPostContent(
     onRequestLogin: (() -> Unit)? = null
 ) {
     val palette = LocalPalette.current
+    val isFlatLinearStream = CommunityCustomization.preferences.flatPostStreamLayout
     val resolvedTopicId = remember(topicId, originalUrl) {
         if (topicId > 0) topicId else (originalUrl?.let(::parseSmartTopicUrlTarget)?.first ?: 0)
     }
@@ -16857,7 +16637,22 @@ internal fun CommunityPostContent(
                     (quote.topicId == null || (qTopicId != null && quote.topicId == qTopicId))
             }
         }
-        if (targetReplyFloorNum != null && !leadingSameFloorQuote && compactAdjacentReplyQuote) {
+        if (isFlatLinearStream && targetReplyFloorNum != null && targetReplyFloorNum > 0) {
+            LinearParentPostExpanderSection(
+                topicId = resolvedTopicId,
+                currentPostNumber = postNumber,
+                targetReplyFloorNum = targetReplyFloorNum,
+                targetReplyUsername = targetReplyUsername,
+                targetReplyDisplayName = targetReplyDisplayName,
+                targetReplyAvatarTemplate = targetReplyAvatarTemplate,
+                targetReplyAnimatedAvatar = targetReplyAnimatedAvatar,
+                loadedParentPost = loadedParentPost,
+                streamIds = streamIds,
+                enableAnimations = enableAnimations,
+                onJumpToFloorNumber = onJumpToFloorNumber,
+                onOpenWebUrl = onOpenWebUrl
+            )
+        } else if (targetReplyFloorNum != null && !leadingSameFloorQuote && compactAdjacentReplyQuote) {
             val compactDisplayName = targetReplyDisplayName?.takeIf { it.isNotBlank() }
                 ?: targetReplyUsername?.takeIf { it.isNotBlank() }
                 ?: LinDoReaderCopy.FLOOR_LABEL.format(targetReplyFloorNum)

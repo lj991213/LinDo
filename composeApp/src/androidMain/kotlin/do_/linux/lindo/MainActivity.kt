@@ -280,6 +280,13 @@ internal fun persistAndroidCommunityCustomization(
         .putBoolean("ui_quick_silent_bookmark", custom.quickSilentBookmark)
         .putBoolean("ui_show_post_signatures", custom.showPostSignatures)
         .putBoolean("ui_play_animated_signatures", custom.playAnimatedSignatures)
+        .putString("ui_reader_font_family", custom.readerFontFamily)
+        .putInt("ui_reader_font_step", custom.readerFontStep)
+        .putString("ui_reader_width_mode", custom.readerWidthMode)
+        .putString("ui_reader_paper_mode", custom.readerPaperMode)
+        .putBoolean("ui_open_external_links_in_app_tab", custom.openExternalLinksInAppTab)
+        .putBoolean("ui_lock_phone_portrait", custom.lockPhonePortrait)
+        .putBoolean("ui_pending_feed_new_topics_only", custom.pendingFeedNewTopicsOnly)
         .apply()
 }
 
@@ -301,7 +308,14 @@ internal fun restoreAndroidCommunityCustomization(prefs: SharedPreferences) {
         flatPostStreamLayout = prefs.getBoolean("ui_flat_post_stream_layout", false),
         quickSilentBookmark = prefs.getBoolean("ui_quick_silent_bookmark", false),
         showPostSignatures = prefs.getBoolean("ui_show_post_signatures", true),
-        playAnimatedSignatures = prefs.getBoolean("ui_play_animated_signatures", true)
+        playAnimatedSignatures = prefs.getBoolean("ui_play_animated_signatures", true),
+        readerFontFamily = prefs.getString("ui_reader_font_family", "sans") ?: "sans",
+        readerFontStep = prefs.getInt("ui_reader_font_step", 0),
+        readerWidthMode = prefs.getString("ui_reader_width_mode", "standard") ?: "standard",
+        readerPaperMode = prefs.getString("ui_reader_paper_mode", "theme") ?: "theme",
+        openExternalLinksInAppTab = prefs.getBoolean("ui_open_external_links_in_app_tab", true),
+        lockPhonePortrait = prefs.getBoolean("ui_lock_phone_portrait", false),
+        pendingFeedNewTopicsOnly = prefs.getBoolean("ui_pending_feed_new_topics_only", false)
     )
 }
 
@@ -317,6 +331,9 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        val pendingIncomingDeepLinkUrl: kotlinx.coroutines.flow.MutableStateFlow<String?>
+            get() = do_.linux.lindo.core.links.PlatformDeepLinkBridge.pendingIncomingDeepLinkUrl
+
         private const val REBUILD_ABORTED_STATUS = -2
         private const val REBUILD_ABORTED_BODY = "__REBUILD_ABORTED__"
         private const val BRIDGE_BOOTSTRAP_PATH = "/__lindo_bridge__"
@@ -931,6 +948,9 @@ class MainActivity : ComponentActivity() {
     private var pendingWebFileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingLogExportContent: String? = null
     private var pendingLogExportCallback: ((Boolean, String) -> Unit)? = null
+    private var pendingTopicMarkdownExportContent: String? = null
+    private var pendingTopicMarkdownExportCallback: ((Boolean, String) -> Unit)? = null
+    private var activeTopicPrintWebView: WebView? = null
     private var pendingApkInstall: Pair<java.io.File, String>? = null
 
     private fun extractSigningDigests(pkg: android.content.pm.PackageInfo?): Set<String> {
@@ -1192,6 +1212,36 @@ class MainActivity : ComponentActivity() {
                             result.exceptionOrNull()?.message ?: LinDoMessagesCopy.WRITE_ERROR_SHORT.text
                         )
                     )
+                }
+            }
+        }
+    }
+
+    private val topicMarkdownExportLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val content = pendingTopicMarkdownExportContent
+        val cb = pendingTopicMarkdownExportCallback
+        pendingTopicMarkdownExportContent = null
+        pendingTopicMarkdownExportCallback = null
+        if (cb == null) return@registerForActivityResult
+        val uri = result.data?.data
+        if (result.resultCode != android.app.Activity.RESULT_OK || uri == null || content == null) {
+            cb(false, LinDoMessagesCopy.EXPORT_CANCELLED.text)
+            return@registerForActivityResult
+        }
+        activityScope.launch(Dispatchers.IO) {
+            val writeResult = runCatching {
+                contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error(LinDoMessagesCopy.CANNOT_WRITE_TARGET_FILE.text)
+            }
+            withContext(Dispatchers.Main) {
+                if (writeResult.isSuccess) {
+                    cb(true, "已导出 Markdown 文档")
+                } else {
+                    cb(false, "导出失败：${writeResult.exceptionOrNull()?.message ?: "写入异常"}")
                 }
             }
         }
@@ -1908,18 +1958,37 @@ class MainActivity : ComponentActivity() {
         }
         initPersistentApiWebView()
 
-        // 3. 注册系统浏览器 & Chrome Custom Tabs 授权跳转桥接器
+        // 3. 注册系统浏览器 & Chrome Custom Tabs 隔离跳转桥接器（LD-027 防自环 + LD-028 CustomTabs 外链隔离 + LD-025 话题导出）
         UserApiKeyAuthManager.openExternalUrlLauncher = { url: String ->
-            runCatching {
-                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(browserIntent)
-            }
+            launchExternalOrInAppCustomTabUrl(url)
         }
         UserApiKeyAuthManager.openAuthTabLauncher = { url: String ->
             launchBrowserAuthCustomTab(url)
         }
+        do_.linux.lindo.core.export.PlatformTopicExporter.saveMarkdown = { fileName, markdown, onResult ->
+            runOnUiThread {
+                pendingTopicMarkdownExportContent = markdown
+                pendingTopicMarkdownExportCallback = onResult
+                val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/markdown"
+                    putExtra(Intent.EXTRA_TITLE, fileName)
+                }
+                runCatching { topicMarkdownExportLauncher.launch(createIntent) }.onFailure { err ->
+                    pendingTopicMarkdownExportContent = null
+                    pendingTopicMarkdownExportCallback = null
+                    onResult(false, "无法打开系统保存对话框：${err.message ?: "未知错误"}")
+                }
+            }
+        }
+        do_.linux.lindo.core.export.PlatformTopicExporter.exportPdfViaSystemPrint = { jobTitle, printHtml, onResult ->
+            launchIsolatedSystemPrintPdfExport(jobTitle, printHtml, onResult)
+        }
+        refreshAppLinkDefaultOpenState()
+        do_.linux.lindo.core.links.PlatformAndroidSystemSettings.openAppLinkDefaultSettings = {
+            openSystemAppLinkDefaultSettings()
+        }
+        applyPhonePortraitOrientationPolicy()
         PlatformQrScanner.scannerContent = { onDecodedText, onError ->
             AndroidQrScannerPreview(onDecodedText = onDecodedText, onError = onError)
         }
@@ -1963,6 +2032,7 @@ class MainActivity : ComponentActivity() {
         }
         CommunityCustomization.onPersist = { custom ->
             persistAndroidCommunityCustomization(prefs, custom)
+            applyPhonePortraitOrientationPolicy()
         }
         UserApiKeyAuthManager.onPersistHomeSearchExpanded = { expanded ->
             prefs.edit().putBoolean("ui_home_search_expanded", expanded).apply()
@@ -2492,6 +2562,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyPhonePortraitOrientationPolicy(newConfig)
         window.decorView.post {
             requestHighRefreshRateDisplay()
             runCatching {
@@ -3334,14 +3405,252 @@ class MainActivity : ComponentActivity() {
         return host
     }
 
+    private fun isCurrentThemeDark(): Boolean =
+        UserApiKeyAuthManager.uiDarkTheme || AppAppearance.resolveDark(
+            AppAppearance.appearance,
+            (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        )
+
+    private fun resolveExternalBrowserPackageExcludingSelf(preferCustomTabs: Boolean = false): String? = runCatching {
+        val selfPkg = packageName
+        val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        val candidates = packageManager.queryIntentActivities(probeIntent, android.content.pm.PackageManager.MATCH_ALL)
+            .mapNotNull { it.activityInfo?.packageName }
+            .filter { it.isNotBlank() && it != selfPkg }
+            .distinct()
+        if (candidates.isEmpty()) return@runCatching null
+
+        val defaultResolved = packageManager.resolveActivity(
+            probeIntent,
+            android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
+        )?.activityInfo?.packageName
+        if (!defaultResolved.isNullOrBlank() && defaultResolved != selfPkg && defaultResolved in candidates) {
+            if (!preferCustomTabs || supportsCustomTabsService(defaultResolved)) {
+                return@runCatching defaultResolved
+            }
+        }
+        if (preferCustomTabs) {
+            candidates.firstOrNull { supportsCustomTabsService(it) }?.let { return@runCatching it }
+        }
+        candidates.first()
+    }.getOrNull()
+
+    private fun supportsCustomTabsService(pkg: String): Boolean = runCatching {
+        val serviceIntent = Intent("android.support.customtabs.action.CustomTabsService").setPackage(pkg)
+        packageManager.resolveService(serviceIntent, 0) != null
+    }.getOrDefault(false)
+
+    private fun launchExternalBrowserViewIntentExcludingSelf(targetUri: Uri) {
+        runCatching {
+            val scheme = targetUri.scheme?.lowercase()
+            val externalPkg = if (scheme == "http" || scheme == "https") {
+                resolveExternalBrowserPackageExcludingSelf(preferCustomTabs = false)
+            } else null
+            val browserIntent = Intent(Intent.ACTION_VIEW, targetUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!externalPkg.isNullOrBlank()) {
+                    setPackage(externalPkg)
+                }
+            }
+            startActivity(browserIntent)
+        }.onFailure {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, targetUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+
+    private fun launchExternalOrInAppCustomTabUrl(url: String) {
+        val targetUri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        val scheme = targetUri.scheme?.lowercase()
+        val isHttp = scheme == "http" || scheme == "https"
+        val host = targetUri.host?.lowercase().orEmpty()
+        val isExternalHost = host != "linux.do" && host != "www.linux.do"
+        if (isHttp && isExternalHost && CommunityCustomization.preferences.openExternalLinksInAppTab) {
+            val launchedTab = runCatching {
+                val isDark = isCurrentThemeDark()
+                val barColor = if (isDark) 0xFF14161A.toInt() else 0xFFF4F6F8.toInt()
+                val colorScheme = if (isDark) CustomTabsIntent.COLOR_SCHEME_DARK else CustomTabsIntent.COLOR_SCHEME_LIGHT
+                val colorParams = CustomTabColorSchemeParams.Builder()
+                    .setToolbarColor(barColor)
+                    .setNavigationBarColor(barColor)
+                    .build()
+                val customTabsIntent = CustomTabsIntent.Builder()
+                    .setColorScheme(colorScheme)
+                    .setDefaultColorSchemeParams(colorParams)
+                    .setShowTitle(true)
+                    .setUrlBarHidingEnabled(true)
+                    .setShareState(CustomTabsIntent.SHARE_STATE_DEFAULT)
+                    .build()
+                resolveExternalBrowserPackageExcludingSelf(preferCustomTabs = true)?.let { pkg ->
+                    customTabsIntent.intent.setPackage(pkg)
+                }
+                customTabsIntent.launchUrl(this, targetUri)
+                true
+            }.getOrDefault(false)
+            if (launchedTab) return
+        }
+        launchExternalBrowserViewIntentExcludingSelf(targetUri)
+    }
+
+    private fun applyPhonePortraitOrientationPolicy(
+        config: android.content.res.Configuration = resources.configuration
+    ) {
+        val shouldLock = do_.linux.lindo.core.site.AndroidOrientationPolicy.shouldLockPortrait(
+            lockPhonePortrait = CommunityCustomization.preferences.lockPhonePortrait,
+            smallestScreenWidthDp = config.smallestScreenWidthDp
+        )
+        val target = if (shouldLock) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        if (requestedOrientation != target) {
+            runCatching { requestedOrientation = target }
+        }
+    }
+
+    private fun refreshAppLinkDefaultOpenState() {
+        val supported = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        do_.linux.lindo.core.links.PlatformAndroidSystemSettings.supportsAppLinkDefaultSetting = supported
+        if (!supported) {
+            do_.linux.lindo.core.links.PlatformAndroidSystemSettings.isLinuxDoDefaultOpenEnabled = false
+            return
+        }
+        val enabled = runCatching {
+            val dvm = getSystemService(android.content.pm.verify.domain.DomainVerificationManager::class.java)
+            val userState = dvm?.getDomainVerificationUserState(packageName)
+            val hostState = userState?.hostToStateMap?.get("linux.do")
+            userState?.isLinkHandlingAllowed == true && (
+                hostState == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_SELECTED ||
+                    hostState == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_VERIFIED
+                )
+        }.getOrDefault(false)
+        do_.linux.lindo.core.links.PlatformAndroidSystemSettings.isLinuxDoDefaultOpenEnabled = enabled
+    }
+
+    private fun openSystemAppLinkDefaultSettings() {
+        val pkgUri = Uri.parse("package:$packageName")
+        val openedByDefault = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            runCatching {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, pkgUri)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!openedByDefault) {
+            runCatching {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+    }
+
+    private fun destroyIsolatedTopicPrintWebView() {
+        val old = activeTopicPrintWebView ?: return
+        activeTopicPrintWebView = null
+        runCatching { old.stopLoading() }
+        runCatching { old.webViewClient = WebViewClient() }
+        runCatching { old.destroy() }
+    }
+
+    private fun launchIsolatedSystemPrintPdfExport(
+        jobTitle: String,
+        printHtml: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                onResult(false, "页面已关闭，无法调起打印")
+                return@runOnUiThread
+            }
+            destroyIsolatedTopicPrintWebView()
+            runCatching {
+                val transparent1x1Gif = byteArrayOf(
+                    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00,
+                    0x80.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+                    0x21, 0xF9.toByte(), 0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+                    0x02, 0x02, 0x44, 0x01, 0x00, 0x3B
+                )
+                val printWebView = WebView(this).apply {
+                    settings.javaScriptEnabled = false
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.domStorageEnabled = false
+                    settings.loadsImagesAutomatically = true
+                }
+                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(printWebView, false) }
+                activeTopicPrintWebView = printWebView
+                printWebView.webViewClient = object : WebViewClient() {
+                    private var dispatched = false
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): android.webkit.WebResourceResponse? {
+                        val reqUri = request?.url ?: return null
+                        val scheme = reqUri.scheme?.lowercase() ?: ""
+                        if (scheme == "about" || scheme == "data") return null
+                        val host = reqUri.host?.lowercase() ?: ""
+                        val isAllowedPublicCdn = scheme == "https" && (
+                            host == "ldstatic.com" ||
+                                host.endsWith(".ldstatic.com") ||
+                                host == "avatars.discourse-cdn.com"
+                            )
+                        if (isAllowedPublicCdn) return null
+                        // Block direct subresource requests to `linux.do` origin and unknown
+                        // third-party domains during PDF rendering so printing emits 0 origin
+                        // requests (0% 429 / CF challenge risk) and never stalls `onPageFinished`.
+                        return android.webkit.WebResourceResponse(
+                            "image/gif",
+                            null,
+                            java.io.ByteArrayInputStream(transparent1x1Gif)
+                        )
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String?) {
+                        if (dispatched || isFinishing || isDestroyed) return
+                        dispatched = true
+                        val printManager = getSystemService(android.content.Context.PRINT_SERVICE) as? android.print.PrintManager
+                        if (printManager == null) {
+                            onResult(false, "系统打印服务不可用")
+                            return
+                        }
+                        runCatching {
+                            val safeJobName = jobTitle.ifBlank { "Lindo-Topic" }
+                            val adapter = view.createPrintDocumentAdapter(safeJobName)
+                            printManager.print(
+                                safeJobName,
+                                adapter,
+                                android.print.PrintAttributes.Builder().build()
+                            )
+                            onResult(true, "已调起系统打印预览（可另存为 PDF）")
+                        }.onFailure { err ->
+                            onResult(false, "调起系统打印失败：${err.message ?: "未知错误"}")
+                        }
+                    }
+                }
+                printWebView.loadDataWithBaseURL("about:blank", printHtml, "text/html", "UTF-8", null)
+            }.onFailure { err ->
+                destroyIsolatedTopicPrintWebView()
+                onResult(false, "创建打印预览失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
     private fun launchBrowserAuthCustomTab(url: String) {
         val targetUri = Uri.parse(url)
         val launched = runCatching {
-            val isDark = UserApiKeyAuthManager.uiDarkTheme || AppAppearance.resolveDark(
-                AppAppearance.appearance,
-                (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                    android.content.res.Configuration.UI_MODE_NIGHT_YES
-            )
+            val isDark = isCurrentThemeDark()
             val barColor = if (isDark) 0xFF14161A.toInt() else 0xFFF4F6F8.toInt()
             val colorScheme = if (isDark) CustomTabsIntent.COLOR_SCHEME_DARK else CustomTabsIntent.COLOR_SCHEME_LIGHT
             val colorParams = CustomTabColorSchemeParams.Builder()
@@ -3354,10 +3663,13 @@ class MainActivity : ComponentActivity() {
                 .setShowTitle(true)
                 .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
                 .build()
+            resolveExternalBrowserPackageExcludingSelf(preferCustomTabs = true)?.let { pkg ->
+                customTabsIntent.intent.setPackage(pkg)
+            }
             customTabsIntent.launchUrl(this, targetUri)
             true
         }.getOrDefault(false)
-        if (!launched) startActivity(Intent(Intent.ACTION_VIEW, targetUri))
+        if (!launched) launchExternalBrowserViewIntentExcludingSelf(targetUri)
     }
 
     private suspend fun awaitEmbeddedVerificationModal(): VerificationDialogResult = withContext(Dispatchers.Main) {
@@ -4851,6 +5163,18 @@ class MainActivity : ComponentActivity() {
                     "Rejected incoming QR deep link: ${accepted.exceptionOrNull()?.message ?: "invalid"}"
                 )
             }
+        } else {
+            val inAppRoute = do_.linux.lindo.core.links.AndroidDeepLinkPolicy.extractInAppRouteUrl(intent.dataString)
+            if (inAppRoute != null) {
+                pendingIncomingDeepLinkUrl.value = inAppRoute
+                // Clear intent.data immediately so screen rotation never replays the deep link
+                intent.data = null
+                LinDoDiagnosticLogger.info(
+                    DiagnosticCategory.SYSTEM,
+                    "DeepLink",
+                    "Captured incoming content deep link"
+                )
+            }
         }
     }
 
@@ -5582,6 +5906,9 @@ class MainActivity : ComponentActivity() {
         pendingQrImageCallback = null
         pendingLogExportContent = null
         pendingLogExportCallback = null
+        pendingTopicMarkdownExportContent = null
+        pendingTopicMarkdownExportCallback = null
+        destroyIsolatedTopicPrintWebView()
         pendingLegacyWritePermissionDeferred?.complete(false)
         pendingLegacyWritePermissionDeferred = null
         pendingSafImageSaveDeferred?.complete(null)
@@ -5620,6 +5947,9 @@ class MainActivity : ComponentActivity() {
             do_.linux.lindo.ui.BookmarkTagHistoryStore.read = null
             do_.linux.lindo.ui.BookmarkTagHistoryStore.write = null
             CommunityCustomization.onPersist = null
+            do_.linux.lindo.core.export.PlatformTopicExporter.saveMarkdown = null
+            do_.linux.lindo.core.export.PlatformTopicExporter.exportPdfViaSystemPrint = null
+            do_.linux.lindo.core.links.PlatformAndroidSystemSettings.openAppLinkDefaultSettings = null
             UserApiKeyAuthManager.onPersistHomeSearchExpanded = null
             UserApiKeyAuthManager.onPersistSplitFraction = null
             UserApiKeyAuthManager.onPersistWideSplit = null
@@ -5742,6 +6072,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshAppLinkDefaultOpenState()
+        applyPhonePortraitOrientationPolicy()
         LinDoDiagnosticLogger.recordBreadcrumb(
             "Lifecycle",
             "onResume(bgSec=${if (lastPausedAtEpochMs > 0L) (System.currentTimeMillis() - lastPausedAtEpochMs) / 1000L else 0L})"

@@ -131,7 +131,14 @@ class AndroidCommunityCustomizationPersistenceTest {
             flatPostStreamLayout = true,
             quickSilentBookmark = true,
             showPostSignatures = false,
-            playAnimatedSignatures = false
+            playAnimatedSignatures = false,
+            readerFontFamily = "serif",
+            readerFontStep = 3,
+            readerWidthMode = "narrow",
+            readerPaperMode = "sepia",
+            openExternalLinksInAppTab = false,
+            lockPhonePortrait = true,
+            pendingFeedNewTopicsOnly = true
         )
 
         persistAndroidCommunityCustomization(prefs, persistedInput)
@@ -146,6 +153,13 @@ class AndroidCommunityCustomizationPersistenceTest {
         assertEquals(true, prefs.getBoolean("ui_quick_silent_bookmark", false))
         assertEquals(false, prefs.getBoolean("ui_show_post_signatures", true))
         assertEquals(false, prefs.getBoolean("ui_play_animated_signatures", true))
+        assertEquals("serif", prefs.getString("ui_reader_font_family", null))
+        assertEquals(3, prefs.getInt("ui_reader_font_step", 0))
+        assertEquals("narrow", prefs.getString("ui_reader_width_mode", null))
+        assertEquals("sepia", prefs.getString("ui_reader_paper_mode", null))
+        assertEquals(false, prefs.getBoolean("ui_open_external_links_in_app_tab", true))
+        assertEquals(true, prefs.getBoolean("ui_lock_phone_portrait", false))
+        assertEquals(true, prefs.getBoolean("ui_pending_feed_new_topics_only", false))
 
         // Reset in-memory state to defaults, then verify restore normalizes mobile keepOpenTopics to false
         CommunityCustomization.restore(false, false, null, false, true, null, false)

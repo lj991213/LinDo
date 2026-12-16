@@ -2629,6 +2629,15 @@ async fn save_binary_file(
     Ok(Some(target_path.to_string_lossy().to_string()))
 }
 
+#[tauri::command]
+fn print_main_webview(app: AppHandle) -> Result<(), String> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口未就绪".to_string())?;
+    win.print()
+        .map_err(|e| format!("无法调起系统打印面板: {e}"))
+}
+
 #[cfg(target_os = "macos")]
 fn find_running_macos_app_bundle() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -4906,6 +4915,7 @@ pub fn run() {
             open_in_app_forum_panel,
             download_and_open_site_attachment,
             save_binary_file,
+            print_main_webview,
             save_preferences,
             record_read_floor,
             clear_read_history,
@@ -6528,6 +6538,10 @@ mod tests {
         assert_eq!(sanitize_save_dialog_filename("   ", "download"), "download");
         assert_eq!(sanitize_save_dialog_filename("...", "download"), "download");
         assert_eq!(sanitize_save_dialog_filename(".hidden", "download"), "hidden");
+        assert_eq!(
+            sanitize_save_dialog_filename("【Lindo】导出帖子-3328943.md", "topic.md"),
+            "【Lindo】导出帖子-3328943.md"
+        );
     }
 
     #[test]

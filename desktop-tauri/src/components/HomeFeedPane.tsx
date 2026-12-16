@@ -1,6 +1,14 @@
 import { BrandMarkIcon, MascotIllustration } from "./MascotIllustration";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { CategoryMeta, FeedSort, TopPeriod, TopicSummary, UserProfile } from "../lib/types";
+import type {
+  CategoryMeta,
+  CustomTopDateRange,
+  CustomTopOrder,
+  FeedSort,
+  TopPeriod,
+  TopicSummary,
+  UserProfile,
+} from "../lib/types";
 import {
   type BrowseTagSuggestion,
   handleTitlebarMouseDown,
@@ -61,7 +69,11 @@ interface HomeFeedPaneProps {
   onSelectCategory: (categoryId: number | null) => void;
   onSelectTag: (tag: string | null) => void;
   onSearchTags?: (query: string) => Promise<BrowseTagSuggestion[]>;
-  onSelectTopic: (topic: TopicSummary, resumeFloor?: number | null) => void;
+  onSelectTopic: (
+    topic: TopicSummary,
+    resumeFloor?: number | null,
+    opts?: { newTab?: boolean }
+  ) => void;
   onRefresh: () => void;
   onApplyPendingNew: () => void;
   onLoadMore: () => void;
@@ -76,6 +88,13 @@ interface HomeFeedPaneProps {
   centeredFeedMaxWidthPx?: number;
   scrollToTopNonce?: number;
   onToggleReaderCollapse?: () => void;
+  keepOpenTopics?: boolean;
+  pendingFeedNewTopicsOnly?: boolean;
+  customTopMode?: boolean;
+  customTopAppliedRange?: CustomTopDateRange | null;
+  onToggleCustomTopMode?: (active: boolean) => void;
+  onApplyCustomTopRange?: (range: CustomTopDateRange) => void;
+  onRequestCustomTopGuestLogin?: () => void;
 }
 
 const POPULAR_BROWSE_TAGS: readonly string[] = [
@@ -106,9 +125,21 @@ const TOP_PERIODS: Array<{ key: TopPeriod; label: string }> = [
   { key: "daily", label: "今日" },
   { key: "weekly", label: "本周" },
   { key: "monthly", label: "本月" },
+  { key: "quarterly", label: "本季" },
   { key: "yearly", label: "今年" },
   { key: "all", label: "全部" },
 ];
+
+const CUSTOM_TOP_ORDERS: Array<{ key: CustomTopOrder; label: string }> = [
+  { key: "likes", label: "按赞数" },
+  { key: "views", label: "按浏览量" },
+  { key: "posts", label: "按回复数" },
+];
+
+function defaultDateIsoOffset(daysAgo: number): string {
+  const d = new Date(Date.now() - daysAgo * 86_400_000);
+  return d.toISOString().slice(0, 10);
+}
 
 interface FeedTopicRowProps {
   topic: TopicSummary;
@@ -119,7 +150,12 @@ interface FeedTopicRowProps {
   isReadDimmed: boolean;
   isUnread: boolean;
   currentSort: FeedSort;
-  onSelectTopic: (topic: TopicSummary) => void;
+  keepOpenTopics?: boolean;
+  onSelectTopic: (
+    topic: TopicSummary,
+    resumeFloor?: number | null,
+    opts?: { newTab?: boolean }
+  ) => void;
 }
 
 const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
@@ -132,6 +168,7 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
     isReadDimmed,
     isUnread,
     currentSort,
+    keepOpenTopics = false,
     onSelectTopic,
   }) => {
     const catVis = resolveCategoryVisual(topic.categoryName || "", topic.categoryColorHex);
@@ -157,7 +194,24 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
         <div
           data-topic-id={topic.id}
           data-selected={selected ? "true" : "false"}
-          onClick={() => onSelectTopic(topic)}
+          onMouseDown={(e) => {
+            if (e.button === 1 && keepOpenTopics) {
+              e.preventDefault();
+            }
+          }}
+          onAuxClick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              onSelectTopic(topic, undefined, { newTab: true });
+            }
+          }}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey) {
+              onSelectTopic(topic, undefined, { newTab: true });
+            } else {
+              onSelectTopic(topic);
+            }
+          }}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
@@ -396,7 +450,31 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   centeredFeedMaxWidthPx,
   scrollToTopNonce = 0,
   onToggleReaderCollapse,
+  keepOpenTopics = false,
+  pendingFeedNewTopicsOnly = false,
+  customTopMode,
+  customTopAppliedRange = null,
+  onToggleCustomTopMode,
+  onApplyCustomTopRange,
+  onRequestCustomTopGuestLogin,
 }) => {
+  const [localCustomTopMode, setLocalCustomTopMode] = useState(false);
+  const effectiveCustomTopMode = customTopMode ?? localCustomTopMode;
+  const [customAfterDraft, setCustomAfterDraft] = useState<string>(
+    () => customTopAppliedRange?.after || defaultDateIsoOffset(30)
+  );
+  const [customBeforeDraft, setCustomBeforeDraft] = useState<string>(
+    () => customTopAppliedRange?.before || defaultDateIsoOffset(0)
+  );
+  const [customOrderDraft, setCustomOrderDraft] = useState<CustomTopOrder>(
+    () => customTopAppliedRange?.order || "likes"
+  );
+  useEffect(() => {
+    if (!customTopAppliedRange) return;
+    if (customTopAppliedRange.after) setCustomAfterDraft(customTopAppliedRange.after);
+    if (customTopAppliedRange.before) setCustomBeforeDraft(customTopAppliedRange.before);
+    if (customTopAppliedRange.order) setCustomOrderDraft(customTopAppliedRange.order);
+  }, [customTopAppliedRange]);
   const [catDrawerOpen, setCatDrawerOpen] = useState(false);
   const [tagDrawerOpen, setTagDrawerOpen] = useState(false);
   const [tagDraftEditedSinceOpen, setTagDraftEditedSinceOpen] = useState(false);
@@ -926,27 +1004,163 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
           </div>
         </div>
 
-        {/* 热门二级周期胶囊 */}
+        {/* 热门二级周期胶囊（含「本季」与「自定义」日期区间排行） */}
         {currentSort === "top" && (
-          <div className="lindo-no-drag no-scrollbar mt-2 flex items-center gap-1.5 overflow-x-auto pt-0.5">
-            {TOP_PERIODS.map((p) => {
-              const active = topPeriod === p.key;
-              return (
-                <button
-                  key={p.key}
-                  type="button"
-                  onClick={() => onSelectTopPeriod(p.key)}
-                  className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer"
-                  style={{
-                    backgroundColor: active ? "var(--active-chip-bg)" : "var(--subtle-surface)",
-                    color: active ? "var(--active-chip-text)" : "var(--ink-secondary)",
-                  }}
-                >
-                  {p.label}
-                </button>
-              );
-            })}
-          </div>
+          <>
+            <div className="lindo-no-drag no-scrollbar mt-2 flex items-center gap-1.5 overflow-x-auto pt-0.5">
+              {TOP_PERIODS.map((p) => {
+                const active = !effectiveCustomTopMode && topPeriod === p.key;
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    data-testid={`top-period-${p.key}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      if (effectiveCustomTopMode) {
+                        setLocalCustomTopMode(false);
+                        onToggleCustomTopMode?.(false);
+                      }
+                      onSelectTopPeriod(p.key);
+                    }}
+                    className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: active ? "var(--active-chip-bg)" : "var(--subtle-surface)",
+                      color: active ? "var(--active-chip-text)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                data-testid="top-period-custom-pill"
+                aria-pressed={effectiveCustomTopMode}
+                onClick={() => {
+                  if (!isAuthorized) {
+                    (onRequestCustomTopGuestLogin ?? onOpenAuth)();
+                    return;
+                  }
+                  const next = !effectiveCustomTopMode;
+                  setLocalCustomTopMode(next);
+                  onToggleCustomTopMode?.(next);
+                }}
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: effectiveCustomTopMode
+                    ? "var(--active-chip-bg)"
+                    : "var(--subtle-surface)",
+                  color: effectiveCustomTopMode
+                    ? "var(--active-chip-text)"
+                    : "var(--ink-secondary)",
+                }}
+              >
+                自定义
+              </button>
+            </div>
+
+            {effectiveCustomTopMode && (
+              <div
+                data-testid="top-custom-range-bar"
+                className="lindo-no-drag mt-2 space-y-2 rounded-xl p-2.5"
+                style={{
+                  height: "auto",
+                  backgroundColor: "var(--subtle-surface)",
+                  border: "0.5px solid var(--hairline)",
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.8px]">
+                  <input
+                    type="date"
+                    aria-label="开始日期"
+                    data-testid="top-custom-after-input"
+                    value={customAfterDraft}
+                    onChange={(e) => setCustomAfterDraft(e.target.value)}
+                    className="h-[28px] min-w-[122px] flex-1 rounded-lg px-2 text-[11.8px] tabular-nums outline-none"
+                    style={{
+                      backgroundColor: "var(--card-surface)",
+                      border: "0.5px solid var(--hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+                  <span style={{ color: "var(--ink-tertiary)" }}>至</span>
+                  <input
+                    type="date"
+                    aria-label="结束日期"
+                    data-testid="top-custom-before-input"
+                    value={customBeforeDraft}
+                    onChange={(e) => setCustomBeforeDraft(e.target.value)}
+                    className="h-[28px] min-w-[122px] flex-1 rounded-lg px-2 text-[11.8px] tabular-nums outline-none"
+                    style={{
+                      backgroundColor: "var(--card-surface)",
+                      border: "0.5px solid var(--hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {CUSTOM_TOP_ORDERS.map((ord) => {
+                      const active = customOrderDraft === ord.key;
+                      return (
+                        <button
+                          key={ord.key}
+                          type="button"
+                          data-testid={`top-custom-order-${ord.key}`}
+                          aria-pressed={active}
+                          onClick={() => setCustomOrderDraft(ord.key)}
+                          className="rounded-full px-2.5 py-0.5 text-[11.2px] font-medium transition-colors cursor-pointer"
+                          style={{
+                            backgroundColor: active ? "var(--active-chip-bg)" : "var(--card-surface)",
+                            color: active ? "var(--active-chip-text)" : "var(--ink-secondary)",
+                            border: "0.5px solid var(--hairline)",
+                          }}
+                        >
+                          {ord.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="top-custom-apply-btn"
+                    disabled={!customAfterDraft && !customBeforeDraft}
+                    onClick={() => {
+                      if (!isAuthorized) {
+                        (onRequestCustomTopGuestLogin ?? onOpenAuth)();
+                        return;
+                      }
+                      let after = customAfterDraft.trim();
+                      let before = customBeforeDraft.trim();
+                      if (after && before && after > before) {
+                        const tmp = after;
+                        after = before;
+                        before = tmp;
+                        setCustomAfterDraft(after);
+                        setCustomBeforeDraft(before);
+                      }
+                      scrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+                      onApplyCustomTopRange?.({
+                        after,
+                        before,
+                        order: customOrderDraft,
+                      });
+                    }}
+                    className="h-[26px] shrink-0 rounded-full px-3 text-[11.5px] font-semibold transition-opacity hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--publish-btn-bg)",
+                      color: "var(--publish-btn-fg)",
+                    }}
+                  >
+                    应用
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {/* 当前激活的分类 / 标签筛选条 */}
@@ -1343,10 +1557,14 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
             onApplyPendingNew();
           }}
-          className="lindo-glass-pill lindo-updates-pill pointer-events-auto absolute top-full left-1/2 mt-1.5 inline-flex h-[30px] -translate-x-1/2 items-center gap-1.5 whitespace-nowrap px-3.5 text-xs font-medium tabular-nums"
+          className="lindo-glass-pill lindo-updates-pill pointer-events-auto absolute top-full left-1/2 mt-1.5 inline-flex h-[30px] w-max -translate-x-1/2 items-center gap-1.5 whitespace-nowrap px-3.5 text-xs font-medium tabular-nums"
         >
           <SmoothRefreshIcon spinning={false} size={13} />
-          <span>{formatPendingFeedBannerText(currentSort, pendingNewCount)}</span>
+          <span>
+            {formatPendingFeedBannerText(currentSort, pendingNewCount, {
+              newTopicsOnly: pendingFeedNewTopicsOnly,
+            })}
+          </span>
         </button>
       )}
     </div>
@@ -1560,7 +1778,22 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => onSelectTopic(pinnedTopics[0])}
+                        onMouseDown={(e) => {
+                          if (e.button === 1 && keepOpenTopics) e.preventDefault();
+                        }}
+                        onAuxClick={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            onSelectTopic(pinnedTopics[0], undefined, { newTab: true });
+                          }
+                        }}
+                        onClick={(e) => {
+                          if (e.metaKey || e.ctrlKey) {
+                            onSelectTopic(pinnedTopics[0], undefined, { newTab: true });
+                          } else {
+                            onSelectTopic(pinnedTopics[0]);
+                          }
+                        }}
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12.5px] font-medium transition-colors hover:opacity-85 cursor-pointer"
                         style={{
                           color:
@@ -1621,7 +1854,22 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                             <button
                               type="button"
                               data-topic-id={pinned.id}
-                              onClick={() => onSelectTopic(pinned)}
+                              onMouseDown={(e) => {
+                                if (e.button === 1 && keepOpenTopics) e.preventDefault();
+                              }}
+                              onAuxClick={(e) => {
+                                if (e.button === 1) {
+                                  e.preventDefault();
+                                  onSelectTopic(pinned, undefined, { newTab: true });
+                                }
+                              }}
+                              onClick={(e) => {
+                                if (e.metaKey || e.ctrlKey) {
+                                  onSelectTopic(pinned, undefined, { newTab: true });
+                                } else {
+                                  onSelectTopic(pinned);
+                                }
+                              }}
                               className={`cursor-pointer flex w-full items-center gap-2 px-4 py-2 text-left transition-colors ${
                                 selected ? "" : "lindo-interactive"
                               }`}
@@ -1714,6 +1962,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                     isReadDimmed={isReadDimmed}
                     isUnread={isUnread}
                     currentSort={currentSort}
+                    keepOpenTopics={keepOpenTopics}
                     onSelectTopic={onSelectTopic}
                   />
                 );

@@ -1316,16 +1316,37 @@ export const TopicTocPopover: React.FC<{
   );
 };
 
+function formatMiniTimelineDate(iso?: string): string {
+  const raw = (iso || "").trim();
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 10);
+  const nowYear = new Date().getFullYear();
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  if (y !== nowYear) {
+    return `${y}/${m}/${day}`;
+  }
+  return `${m}月${day}日`;
+}
+
 export const ReaderFloorScrubberRail: React.FC<{
   lastFloor: number;
   thumbRef: React.RefObject<HTMLDivElement | null>;
   onSelectFloor: (floor: number, mode: "exact" | "nearest" | "last") => void;
-}> = ({ lastFloor, thumbRef, onSelectFloor }) => {
+  persistentTimeline?: {
+    currentFloor: number;
+    createdAt?: string;
+    lastPostedAt?: string;
+  } | null;
+}> = ({ lastFloor, thumbRef, onSelectFloor, persistentTimeline = null }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [preview, setPreview] = useState<{ floor: number; ratio: number; dragging: boolean } | null>(null);
   const draggingRef = useRef(false);
 
-  if (lastFloor < 6) return null;
+  const showPersistent = Boolean(persistentTimeline && lastFloor >= 2);
+  if (lastFloor < 6 && !showPersistent) return null;
 
   const resolveFromClientY = (clientY: number) => {
     const el = trackRef.current;
@@ -1340,85 +1361,138 @@ export const ReaderFloorScrubberRail: React.FC<{
     return { floor, ratio };
   };
 
+  const startDateLabel = showPersistent
+    ? formatMiniTimelineDate(persistentTimeline?.createdAt)
+    : "";
+  const endDateLabel = showPersistent
+    ? formatMiniTimelineDate(persistentTimeline?.lastPostedAt)
+    : "";
+  const currentClamped = showPersistent
+    ? Math.min(lastFloor, Math.max(1, persistentTimeline?.currentFloor ?? 1))
+    : 1;
+
   return (
     <div
-      ref={trackRef}
-      data-testid="reader-floor-scrubber-rail"
-      aria-label="楼层快速跳转滑轨"
-      onPointerEnter={(e) => {
-        const hit = resolveFromClientY(e.clientY);
-        if (hit) setPreview({ ...hit, dragging: draggingRef.current });
-      }}
-      onPointerMove={(e) => {
-        const hit = resolveFromClientY(e.clientY);
-        if (hit) setPreview({ ...hit, dragging: draggingRef.current });
-      }}
-      onPointerLeave={() => {
-        if (!draggingRef.current) setPreview(null);
-      }}
-      onPointerDown={(e) => {
-        if (e.button !== 0) return;
-        e.preventDefault();
-        draggingRef.current = true;
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          // ignore synthetic test events without pointerId capture
-        }
-        const hit = resolveFromClientY(e.clientY);
-        if (hit) setPreview({ ...hit, dragging: true });
-      }}
-      onPointerUp={(e) => {
-        const hit = resolveFromClientY(e.clientY) ?? preview;
-        const wasDragging = draggingRef.current;
-        draggingRef.current = false;
-        try {
-          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-          }
-        } catch {
-          // ignore
-        }
-        setPreview(null);
-        if (hit && (wasDragging || e.button === 0)) {
-          const mode = hit.floor <= 1 ? "exact" : hit.floor >= lastFloor ? "last" : "nearest";
-          onSelectFloor(hit.floor, mode);
-        }
-      }}
-      onPointerCancel={() => {
-        draggingRef.current = false;
-        setPreview(null);
-      }}
-      className="group absolute right-1 top-[70px] bottom-[62px] z-20 flex w-4 cursor-pointer items-center justify-center select-none"
+      className={`absolute right-1.5 top-[70px] bottom-[62px] z-20 flex flex-col items-end justify-between select-none ${
+        showPersistent ? "pointer-events-none" : ""
+      }`}
     >
+      {showPersistent && startDateLabel && (
+        <span
+          data-testid="reader-mini-timeline-start"
+          className="mb-1.5 pr-1 text-[10.2px] font-medium tabular-nums whitespace-nowrap w-max"
+          style={{ color: "var(--ink-tertiary)" }}
+        >
+          {startDateLabel}
+        </span>
+      )}
+
       <div
-        className="relative h-full w-[3px] rounded-full transition-opacity duration-150 opacity-25 group-hover:opacity-85"
-        style={{
-          backgroundColor: "color-mix(in srgb, var(--ink-tertiary) 42%, transparent)",
-          opacity: preview ? 0.92 : undefined,
+        ref={trackRef}
+        data-testid="reader-floor-scrubber-rail"
+        aria-label="楼层快速跳转滑轨"
+        onPointerEnter={(e) => {
+          const hit = resolveFromClientY(e.clientY);
+          if (hit) setPreview({ ...hit, dragging: draggingRef.current });
         }}
+        onPointerMove={(e) => {
+          const hit = resolveFromClientY(e.clientY);
+          if (hit) setPreview({ ...hit, dragging: draggingRef.current });
+        }}
+        onPointerLeave={() => {
+          if (!draggingRef.current) setPreview(null);
+        }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          draggingRef.current = true;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore synthetic test events without pointerId capture
+          }
+          const hit = resolveFromClientY(e.clientY);
+          if (hit) setPreview({ ...hit, dragging: true });
+        }}
+        onPointerUp={(e) => {
+          const hit = resolveFromClientY(e.clientY) ?? preview;
+          const wasDragging = draggingRef.current;
+          draggingRef.current = false;
+          try {
+            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // ignore
+          }
+          setPreview(null);
+          if (hit && (wasDragging || e.button === 0)) {
+            const mode = hit.floor <= 1 ? "exact" : hit.floor >= lastFloor ? "last" : "nearest";
+            onSelectFloor(hit.floor, mode);
+          }
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+          setPreview(null);
+        }}
+        className="group pointer-events-auto relative flex min-h-0 flex-1 w-4 cursor-pointer items-center justify-center"
       >
         <div
-          ref={thumbRef}
-          className="pointer-events-none absolute left-1/2 h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform duration-75"
+          className={`relative h-full w-[3px] rounded-full transition-opacity duration-150 ${
+            showPersistent ? "opacity-45 group-hover:opacity-90" : "opacity-25 group-hover:opacity-85"
+          }`}
           style={{
-            top: "0%",
-            backgroundColor: "var(--brand-gold)",
-          }}
-        />
-      </div>
-      {preview && (
-        <div
-          className="pointer-events-none absolute right-5 -translate-y-1/2 rounded-full px-2.5 py-1 text-[11.5px] font-semibold tabular-nums shadow-lg whitespace-nowrap w-max"
-          style={{
-            top: `${Math.round(preview.ratio * 1000) / 10}%`,
-            backgroundColor: "var(--card-surface)",
-            border: "0.5px solid var(--hairline)",
-            color: preview.dragging ? "var(--brand-gold)" : "var(--ink-primary)",
+            backgroundColor: "color-mix(in srgb, var(--ink-tertiary) 42%, transparent)",
+            opacity: preview ? 0.92 : undefined,
           }}
         >
-          #{preview.floor} / {lastFloor} 楼
+          <div
+            ref={thumbRef}
+            className="pointer-events-none absolute left-1/2 h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform duration-75"
+            style={{
+              top: "0%",
+              backgroundColor: "var(--brand-gold)",
+            }}
+          />
         </div>
+
+        {showPersistent && !preview && (
+          <div
+            data-testid="reader-persistent-mini-timeline"
+            className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 rounded-full px-2 py-0.5 text-[10.8px] font-semibold tabular-nums whitespace-nowrap w-max"
+            style={{
+              backgroundColor: "color-mix(in srgb, var(--card-surface) 88%, transparent)",
+              border: "0.5px solid var(--hairline)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            {currentClamped} / {lastFloor}
+          </div>
+        )}
+
+        {preview && (
+          <div
+            className="pointer-events-none absolute right-5 -translate-y-1/2 rounded-full px-2.5 py-1 text-[11.5px] font-semibold tabular-nums shadow-lg whitespace-nowrap w-max"
+            style={{
+              top: `${Math.round(preview.ratio * 1000) / 10}%`,
+              backgroundColor: "var(--card-surface)",
+              border: "0.5px solid var(--hairline)",
+              color: preview.dragging ? "var(--brand-gold)" : "var(--ink-primary)",
+            }}
+          >
+            #{preview.floor} / {lastFloor} 楼
+          </div>
+        )}
+      </div>
+
+      {showPersistent && endDateLabel && (
+        <span
+          data-testid="reader-mini-timeline-end"
+          className="mt-1.5 pr-1 text-[10.2px] font-medium tabular-nums whitespace-nowrap w-max"
+          style={{ color: "var(--ink-tertiary)" }}
+        >
+          {endDateLabel}
+        </span>
       )}
     </div>
   );

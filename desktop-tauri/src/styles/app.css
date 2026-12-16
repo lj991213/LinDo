@@ -2987,3 +2987,45 @@ html.lindo-theme-lightweight :is(.lindo-feature-row,.lindo-feature-icon,.lindo-f
   animation-play-state: paused !important;
   transition: none !important;
 }
+
+/* ==================== LD-023: Immersive Reader Mode (Scoped strictly to TopicReaderPane) ==================== */
+[data-immersive-reader="true"] {
+  transition: background-color 180ms ease, color 180ms ease;
+}
+
+[data-immersive-reader="true"] .lindo-topic-headline {
+  font-family: var(--reader-immersive-font, var(--font-sans));
+  font-size: calc(22px * var(--font-scale) * var(--reader-immersive-scale, 1));
+  line-height: 1.42;
+}
+
+[data-immersive-reader="true"] .lindo-cooked {
+  font-family: var(--reader-immersive-font, var(--font-sans));
+  font-size: calc(15.5px * var(--font-scale) * var(--reader-immersive-scale, 1));
+  line-height: 1.78;
+}
+
+[data-immersive-reader="true"] .lindo-cooked-reply {
+  font-size: calc(14.8px * var(--font-scale) * var(--reader-immersive-scale, 1));
+  line-height: 1.72;
+}
+
+[data-immersive-reader="true"] .lindo-cooked h1 { font-size: 1.42em; }
+[data-immersive-reader="true"] .lindo-cooked h2 { font-size: 1.26em; }
+[data-immersive-reader="true"] .lindo-cooked h3 { font-size: 1.14em; }
+[data-immersive-reader="true"] .lindo-cooked h4 { font-size: 1.05em; }
+[data-immersive-reader="true"] .lindo-cooked h5 { font-size: 0.98em; }
+[data-immersive-reader="true"] .lindo-cooked h6 { font-size: 0.92em; }
+
+[data-immersive-reader="true"] .lindo-immersive-avatar {
+  opacity: 0.58;
+  transition: opacity 140ms ease;
+}
+[data-immersive-reader="true"] .lindo-immersive-avatar:hover {
+  opacity: 1;
+}
+
+[data-immersive-reader="true"] .lindo-immersive-soft-meta {
+  opacity: 0.68;
+}
+

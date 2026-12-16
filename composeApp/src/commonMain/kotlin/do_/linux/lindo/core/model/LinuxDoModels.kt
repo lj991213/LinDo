@@ -455,6 +455,37 @@ data class PostItemModel(
     val userSignature: String? = null
 )
 
+@Immutable
+@Serializable
+data class TopicMapParticipant(
+    val userId: Int,
+    val username: String,
+    val displayName: String = "",
+    val avatarUrl: String = "",
+    val postCount: Int = 1
+)
+
+@Immutable
+@Serializable
+data class TopicMapLink(
+    val url: String,
+    val title: String = "",
+    val domain: String = "",
+    val clicks: Int = 0,
+    val isInternal: Boolean = false,
+    val isAttachment: Boolean = false
+)
+
+@Immutable
+@Serializable
+data class TopicMapInfo(
+    val createdAt: String = "",
+    val lastPostedAt: String = "",
+    val participantCount: Int = 0,
+    val participants: List<TopicMapParticipant> = emptyList(),
+    val links: List<TopicMapLink> = emptyList()
+)
+
 /**
  * 完整话题详情模型
  */
@@ -501,7 +532,8 @@ data class TopicDetailModel(
     val hasAcceptedAnswer: Boolean = false,
     val lastPosterUsername: String? = null,
     val replyCost: Int = 0,
-    val viewerParticipated: Boolean = false
+    val viewerParticipated: Boolean = false,
+    val topicMap: TopicMapInfo? = null
 )
 
 /**
