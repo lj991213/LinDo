@@ -2366,6 +2366,101 @@ html.lindo-theme-lightweight .lindo-floor-flash {
   animation-duration: 0.75s;
 }
 
+/* ==================== 增强阅读弹窗 ==================== */
+/* 弹窗根节点：焦点由组件自行管理，不显示默认描边 */
+.lindo-enhanced-modal {
+  outline: none;
+}
+
+/* 内容滚动区：阻止滚动穿透，并稳定预留滚动条宽度避免布局抖动 */
+.lindo-enhanced-scroll {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+/* 跳转楼层后的短暂高亮动画 */
+.lindo-enhanced-flash {
+  animation: lindo-floor-flash 1.6s ease-out;
+  border-radius: 10px;
+}
+
+/* 根评论之间的分隔线，最后一条不显示 */
+.lindo-enhanced-comments > .lindo-enhanced-post {
+  border-bottom: 1px solid var(--hairline-soft);
+}
+
+.lindo-enhanced-comments > .lindo-enhanced-post:last-child {
+  border-bottom: none;
+}
+
+/* 嵌套回复层级线；深层回复使用更紧凑的缩进 */
+.lindo-enhanced-children {
+  margin-left: 16px;
+  padding-left: 10px;
+  border-left: 1px solid color-mix(in srgb, var(--brand-gold) 30%, var(--hairline));
+}
+
+.lindo-enhanced-children-deep {
+  margin-left: 8px;
+  padding-left: 8px;
+}
+
+/* 正文图片可点击放大，视频限制最大高度 */
+.lindo-enhanced-cooked img:not(.emoji):not(.avatar):not(.site-icon) {
+  cursor: zoom-in;
+}
+
+.lindo-enhanced-cooked video {
+  max-height: min(68vh, 560px);
+}
+
+/* Boost 短评内的富文本段落连排显示 */
+.lindo-enhanced-boost-html p {
+  margin: 0;
+  display: inline;
+}
+
+.lindo-enhanced-boost-html p + p {
+  margin-left: 3px;
+}
+
+.lindo-enhanced-boost-html img.emoji {
+  width: 14px;
+  height: 14px;
+  vertical-align: -2px;
+}
+
+/* 投票标题/选项富文本与图片尺寸约束 */
+.lindo-enhanced-poll-html p {
+  margin: 0;
+}
+
+.lindo-enhanced-poll-html img:not(.emoji) {
+  max-height: 180px;
+  border-radius: 6px;
+}
+
+.lindo-enhanced-poll-html img.emoji {
+  width: 16px;
+  height: 16px;
+  vertical-align: -3px;
+}
+
+/* 减少动态效果模式下缩短高亮动画 */
+html.lindo-reduce-motion .lindo-enhanced-flash {
+  animation-duration: 0.7s;
+}
+
+/* 窄屏下弹窗几乎铺满视口，避免左右留白过多 */
+@media (max-width: 640px) {
+  .lindo-enhanced-modal {
+    width: calc(100vw - 12px);
+    height: calc(100vh - 12px);
+    max-height: none;
+    border-radius: 14px;
+  }
+}
+
 .lindo-accepted-floor {
   position: relative;
 }

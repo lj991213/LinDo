@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { LinDoIcons } from "./LinDoIcons";
 import { AvatarWithFlair } from "./SecondaryScreens";
@@ -1331,16 +1331,240 @@ function formatMiniTimelineDate(iso?: string): string {
   return `${m}月${day}日`;
 }
 
+/**
+ * 楼层导航胶囊与「跳转楼层」弹层：
+ * - 由首页阅读器与增强阅读弹窗共用，保证两处跳楼交互一致
+ * - 支持外部注入按钮/徽章 ref，以兼容首页对楼层徽章的命令式更新
+ * - 弹层打开时点击外部或按 Esc 仅关闭弹层，不触发外层弹窗关闭
+ */
+export const ReaderFloorNavigation: React.FC<{
+  /** 当前可见楼层（用于徽章展示与弹层初始值）。 */
+  currentFloor: number;
+  /** 话题最高楼层。 */
+  lastFloor: number;
+  /** 选择楼层后回调，mode 用于区分精确跳转、邻近楼层与末楼对齐。 */
+  onSelectFloor: (floor: number, mode: "exact" | "nearest" | "last") => void;
+  /** 打开弹层时获取最新当前楼层（避免传入状态滞后）。 */
+  getCurrentFloor?: () => number;
+  /** 变化时自动关闭弹层（例如切换话题）。 */
+  resetKey?: string | number;
+  /** 可选的外部按钮 ref。 */
+  buttonRef?: React.RefObject<HTMLButtonElement | null>;
+  /** 可选的外部徽章文本节点 ref；首页用它做 144Hz 命令式更新。 */
+  badgeTextRef?: React.RefObject<HTMLSpanElement | null>;
+}> = ({
+  currentFloor,
+  lastFloor,
+  onSelectFloor,
+  getCurrentFloor,
+  resetKey,
+  buttonRef,
+  badgeTextRef,
+}) => {
+  // 弹层开关、输入框文本；未注入外部 ref 时使用组件内部 ref。
+  const [open, setOpen] = useState(false);
+  const [inputVal, setInputVal] = useState("1");
+  const internalButtonRef = useRef<HTMLButtonElement | null>(null);
+  const internalBadgeRef = useRef<HTMLSpanElement | null>(null);
+  const resolvedButtonRef = buttonRef ?? internalButtonRef;
+  const resolvedBadgeRef = badgeTextRef ?? internalBadgeRef;
+  const getCurrentFloorRef = useRef(getCurrentFloor);
+  getCurrentFloorRef.current = getCurrentFloor;
+  // 将当前楼层收敛到有效范围，供初始输入值和无障碍徽章使用。
+  const clampedCurrent = Math.max(
+    1,
+    Math.min(lastFloor, Math.floor(Number(currentFloor) || 1))
+  );
+
+  // 在布局阶段同步徽章文本，优先读取最新实时楼层，避免 144Hz 滚动期间被滞后 state 覆盖。
+  useLayoutEffect(() => {
+    if (resolvedBadgeRef.current) {
+      const liveRaw = getCurrentFloorRef.current?.() ?? clampedCurrent;
+      const liveClamped = Math.max(
+        1,
+        Math.min(lastFloor, Math.floor(Number(liveRaw) || 1))
+      );
+      resolvedBadgeRef.current.textContent = `${liveClamped} / ${lastFloor} 楼`;
+    }
+  }, [clampedCurrent, lastFloor, resolvedBadgeRef]);
+
+  // 话题等外部标识变化时收起弹层。
+  useEffect(() => {
+    setOpen(false);
+  }, [resetKey]);
+
+  // 弹层打开期间：点击外部关闭；Esc 捕获阶段拦截并只关闭弹层。
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (event: MouseEvent) => {
+      const target = event.target as Element | null;
+      if (!target?.closest("[data-floor-navigation]")) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingEvent(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        // 阻止事件继续传播到同目标或外层监听器，避免同时关闭增强阅读弹窗。
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        setOpen(false);
+        resolvedButtonRef.current?.focus({ preventScroll: true });
+      }
+    };
+    // 使用捕获阶段监听键盘事件，确保先于外层弹窗的 Escape 处理执行。
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, resolvedButtonRef]);
+
+  /** 校验楼层后关闭弹层、恢复按钮焦点并触发跳转。 */
+  const selectFloor = (
+    floor: number,
+    mode: "exact" | "nearest" | "last" = "exact"
+  ) => {
+    if (!Number.isSafeInteger(floor) || floor < 1) return;
+    setOpen(false);
+    resolvedButtonRef.current?.focus({ preventScroll: true });
+    onSelectFloor(floor, mode);
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          // 打开弹层时从 getCurrentFloor 取最新楼层填入输入框，而非依赖可能滞后的 props。
+          if (!open) {
+            const cur = Math.max(
+              1,
+              Math.min(
+                lastFloor,
+                Math.floor(Number(getCurrentFloor?.() ?? clampedCurrent) || 1)
+              )
+            );
+            setInputVal(String(cur));
+          }
+          setOpen((value) => !value);
+        }}
+        ref={resolvedButtonRef}
+        data-floor-navigation=""
+        title="楼层导航"
+        aria-expanded={open}
+        className="lindo-reader-glass gap-1 px-3 text-[12px] font-medium tabular-nums"
+      >
+        <span className="sr-only">楼层导航，</span>
+        <span ref={resolvedBadgeRef} />
+        <LinDoIcons.ChevronUp size={12} className={open ? "rotate-180" : undefined} />
+      </button>
+
+      {open && (
+        <div
+          data-floor-navigation=""
+          className="pointer-events-auto absolute bottom-[calc(100%+8px)] right-0 z-30 w-[280px] max-w-full rounded-2xl p-3.5 shadow-2xl"
+          style={{
+            backgroundColor: "var(--subtle-surface)",
+            border: "0.5px solid var(--hairline)",
+          }}
+        >
+          <div
+            className="flex items-center justify-between text-[12px] font-semibold"
+            style={{ color: "var(--ink-primary)" }}
+          >
+            <span>跳转楼层</span>
+            <span className="tabular-nums" style={{ color: "var(--brand-gold)" }}>
+              #{inputVal} / {lastFloor}
+            </span>
+          </div>
+          {/* 拖动滑轨松手后才真正跳转，避免拖动过程中频繁触发滚动 */}
+          <input
+            type="range"
+            aria-label="选择楼层"
+            min={1}
+            max={lastFloor}
+            value={Number(inputVal) || 1}
+            onChange={(e) => setInputVal(e.target.value)}
+            onPointerUp={(e) => selectFloor(e.currentTarget.valueAsNumber, "nearest")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                selectFloor(e.currentTarget.valueAsNumber, "nearest");
+              }
+            }}
+            className="mt-2.5 w-full accent-amber-400 cursor-pointer"
+          />
+          <div className="mt-2.5 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => selectFloor(1)}
+              className="lindo-interactive rounded-lg px-2.5 py-1 text-[11.5px]"
+              style={{
+                backgroundColor: "var(--tonal-pill)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              首楼
+            </button>
+            <input
+              type="number"
+              aria-label="楼层号"
+              min={1}
+              value={inputVal}
+              onChange={(e) => setInputVal(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  selectFloor(e.currentTarget.valueAsNumber);
+                }
+              }}
+              className="min-w-0 flex-1 rounded-lg bg-transparent px-2 py-1 text-center text-[12px] tabular-nums outline-none"
+              style={{
+                border: "0.5px solid var(--hairline)",
+                color: "var(--ink-primary)",
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => selectFloor(Number(inputVal))}
+              disabled={!Number.isSafeInteger(Number(inputVal)) || Number(inputVal) < 1}
+              className="lindo-interactive rounded-lg px-2 py-1 text-[11.5px] disabled:opacity-50"
+              style={{ color: "var(--active-chip-text)" }}
+            >
+              跳转
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFloor(lastFloor, "last")}
+              className="lindo-interactive ml-auto rounded-lg px-2.5 py-1 text-[11.5px]"
+              style={{
+                backgroundColor: "var(--tonal-pill)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              末楼
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
 export const ReaderFloorScrubberRail: React.FC<{
   lastFloor: number;
   thumbRef: React.RefObject<HTMLDivElement | null>;
   onSelectFloor: (floor: number, mode: "exact" | "nearest" | "last") => void;
+  /** 用户开始拖动滑轨时触发，供增强阅读弹窗取消未完成的异步定位。 */
+  onScrubStart?: () => void;
   persistentTimeline?: {
     currentFloor: number;
     createdAt?: string;
     lastPostedAt?: string;
   } | null;
-}> = ({ lastFloor, thumbRef, onSelectFloor, persistentTimeline = null }) => {
+}> = ({ lastFloor, thumbRef, onSelectFloor, onScrubStart, persistentTimeline = null }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [preview, setPreview] = useState<{ floor: number; ratio: number; dragging: boolean } | null>(null);
   const draggingRef = useRef(false);
@@ -1404,6 +1628,8 @@ export const ReaderFloorScrubberRail: React.FC<{
         }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
+          // 先通知调用方中断旧跳转，再开始拖拽；松手时才通过 onSelectFloor 触发新跳转。
+          onScrubStart?.();
           e.preventDefault();
           draggingRef.current = true;
           try {
@@ -1448,6 +1674,7 @@ export const ReaderFloorScrubberRail: React.FC<{
         >
           <div
             ref={thumbRef}
+            data-testid="reader-floor-scrubber-thumb"
             className="pointer-events-none absolute left-1/2 h-3.5 w-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform duration-75"
             style={{
               top: "0%",

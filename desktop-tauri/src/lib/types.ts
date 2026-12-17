@@ -68,6 +68,7 @@ export interface UserPreferences {
   mouseSideButtonToggleFeed?: boolean;
   multiTabBrowserClickMode?: boolean;
   pendingFeedNewTopicsOnly?: boolean;
+  enhanceReading?: boolean;
   readerFontFamily?: ReaderFontFamily;
   readerFontStep?: number;
   readerWidthMode?: ReaderWidthMode;
@@ -366,6 +367,10 @@ export interface PostPollModel {
   title?: string;
   isPublic?: boolean;
   myVotes?: string[];
+  /** 投票截止时间（ISO 字符串）。 */
+  close?: string;
+  /** 服务端下发的当前用户投票权限；false 时禁止投票。 */
+  canVote?: boolean;
 }
 
 export interface PostRevisionDetail {

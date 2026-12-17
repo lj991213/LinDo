@@ -204,6 +204,8 @@ pub struct UserPreferences {
     pub multi_tab_browser_click_mode: bool,
     #[serde(default)]
     pub pending_feed_new_topics_only: bool,
+    #[serde(default)]
+    pub enhance_reading: bool,
     #[serde(default = "default_reader_font_family")]
     pub reader_font_family: String,
     #[serde(default)]
@@ -332,6 +334,7 @@ impl Default for UserPreferences {
             mouse_side_button_toggle_feed: false,
             multi_tab_browser_click_mode: false,
             pending_feed_new_topics_only: false,
+            enhance_reading: false,
             reader_font_family: default_reader_font_family(),
             reader_font_step: 0,
             reader_width_mode: default_reader_width_mode(),
@@ -1155,6 +1158,8 @@ mod tests {
     fn floating_refresh_preferences_default_off_and_roundtrip() {
         let legacy_prefs: UserPreferences = serde_json::from_str(r#"{"appearance":"dark"}"#).unwrap();
         assert!(!legacy_prefs.floating_refresh_button);
+        // 旧版状态文件没有 enhanceReading 字段时，必须默认关闭。
+        assert!(!legacy_prefs.enhance_reading);
         assert!(!legacy_prefs.show_exact_post_time);
         assert!(!legacy_prefs.expand_floor_replies_by_default);
         assert!(legacy_prefs.compact_adjacent_reply_quote);
@@ -1168,6 +1173,7 @@ mod tests {
         let path = dir.join("tauri_state.json");
         let mut st = PersistedState::default();
         st.preferences.floating_refresh_button = true;
+        st.preferences.enhance_reading = true;
         st.preferences.show_exact_post_time = true;
         st.preferences.expand_floor_replies_by_default = true;
         st.preferences.compact_adjacent_reply_quote = false;
@@ -1177,12 +1183,14 @@ mod tests {
 
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"floatingRefreshButton\""));
+        assert!(raw.contains("\"enhanceReading\""));
         assert!(raw.contains("\"expandFloorRepliesByDefault\""));
         assert!(raw.contains("\"compactAdjacentReplyQuote\""));
         assert!(raw.contains("\"floatingRefreshEdge\""));
         assert!(raw.contains("\"floatingRefreshYRatio\""));
         let reloaded: PersistedState = serde_json::from_str(&raw).unwrap();
         assert!(reloaded.preferences.floating_refresh_button);
+        assert!(reloaded.preferences.enhance_reading);
         assert!(raw.contains("\"showExactPostTime\""));
         assert!(reloaded.preferences.show_exact_post_time);
         assert!(reloaded.preferences.expand_floor_replies_by_default);

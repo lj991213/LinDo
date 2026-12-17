@@ -2451,6 +2451,14 @@ function parsePollsOnPost(p: any): PostPollModel[] {
         title: pl.title ? String(pl.title) : undefined,
         isPublic: pl.public === true || String(pl.public || "").toLowerCase() === "true",
         myVotes,
+        // 投票截止时间（ISO 字符串）与显式投票权限（兼容 snake_case / camelCase）。
+        close: pl.close ? String(pl.close) : undefined,
+        canVote:
+          typeof pl.can_vote === "boolean"
+            ? pl.can_vote
+            : typeof pl.canVote === "boolean"
+              ? pl.canVote
+              : undefined,
       };
     })
     .filter((x: PostPollModel | null): x is PostPollModel => Boolean(x));
@@ -3482,6 +3490,65 @@ export async function fetchPostReplies(
   return arr.map((r) => parsePostModel(r, fallbackTopicId));
 }
 
+/**
+ * 增强阅读：站内嵌套树接口（`/n/-/{topicId}.json`）。
+ * 私信等不支持树形结构的话题会被站点重定向到标准话题 JSON，由调用方降级处理。
+ */
+export async function fetchNestedTopicTree(
+  topicId: number,
+  page = 0,
+  opts?: { background?: boolean }
+): Promise<any> {
+  // 增强阅读使用 sort=old 保证楼层顺序稳定；page=0 时省略分页参数。
+  let url = `https://linux.do/n/-/${topicId}.json?sort=old`;
+  if (page > 0) url += `&page=${page}`;
+  return getJsonOrThrow(url, Boolean(opts?.background));
+}
+
+/** 读取指定楼层某一页的直接子回复（depth=1 只展开一层）。 */
+export async function fetchNestedTopicChildren(
+  topicId: number,
+  postNumber: number,
+  page = 0,
+  opts?: { background?: boolean }
+): Promise<any> {
+  return getJsonOrThrow(
+    `https://linux.do/n/-/${topicId}/children/${postNumber}.json?sort=old&page=${page}&depth=1`,
+    Boolean(opts?.background)
+  );
+}
+
+/** 读取指定楼层的全部直接子回复分页（每条子回复可继续携带下级 children）。 */
+export async function fetchAllNestedTopicChildren(
+  topicId: number,
+  postNumber: number,
+  opts?: { background?: boolean }
+): Promise<any[]> {
+  // 按楼层 ID 去重并记录已取得页，循环分页直到 has_more 为 false。
+  const children: any[] = [];
+  const seen = new Set<number>();
+  let page = 0;
+  // guard 为安全上限，避免服务端分页标记异常时陷入死循环。
+  for (let guard = 0; guard < 100; guard++) {
+    const response = await fetchNestedTopicChildren(topicId, postNumber, page, opts);
+    const batch = Array.isArray(response?.children) ? response.children : [];
+    let added = 0;
+    for (const post of batch) {
+      const id = Number(post?.id || 0);
+      if (id > 0 && seen.has(id)) continue;
+      if (id > 0) seen.add(id);
+      children.push(post);
+      added++;
+    }
+    if (!response?.has_more) return children;
+    // 分页没有新增任何楼层时直接报错，避免重复请求同一页。
+    if (added === 0) throw new SiteError(`楼层 #${postNumber} 的子回复分页没有继续推进`);
+    const responsePage = Number(response?.page);
+    page = Number.isFinite(responsePage) ? responsePage + 1 : page + 1;
+  }
+  throw new SiteError(`楼层 #${postNumber} 的子回复分页超过安全上限`);
+}
+
 export async function fetchTopicAiSummary(topicId: number): Promise<string> {
   const endpointJson = `https://linux.do/discourse-ai/summarization/t/${topicId}.json`;
   const endpointBare = `https://linux.do/discourse-ai/summarization/t/${topicId}`;
@@ -3550,6 +3617,38 @@ export async function togglePostReaction(postId: number, reactionId = "heart"): 
   );
   if (data && data.id) {
     return parsePostModel(data, Number(data.topic_id || 0));
+  }
+  return null;
+}
+
+/**
+ * 标准 Discourse 核心点赞（不走 discourse-reactions）：
+ * 点赞 `POST /post_actions.json`，取消点赞 `DELETE /post_actions/{postId}.json?post_action_type_id=2`。
+ * 返回服务端下发的完整楼层（若接口只返回最小回执则返回 null，由调用方本地更新状态）。
+ */
+export async function toggleCorePostLike(
+  postId: number,
+  wasLiked: boolean
+): Promise<PostItemModel | null> {
+  if (!postId || postId <= 0) return null;
+  // 已点赞时调用 DELETE 取消，否则 POST 表单创建核心点赞动作（type_id=2）。
+  const data = await mutateJsonOrThrow(
+    wasLiked
+      ? `https://linux.do/post_actions/${postId}.json?post_action_type_id=2`
+      : "https://linux.do/post_actions.json",
+    wasLiked ? "DELETE" : "POST",
+    wasLiked
+      ? undefined
+      : {
+          id: String(postId),
+          post_action_type_id: "2",
+          flag_topic: "false",
+        }
+  );
+  // 不同接口版本可能把楼层包在 `{ post }` 中，也可能直接返回楼层对象。
+  const postObj = data?.post && typeof data.post === "object" ? data.post : data;
+  if (postObj && postObj.id && postObj.post_number) {
+    return parsePostModel(postObj, Number(postObj.topic_id || 0));
   }
   return null;
 }
