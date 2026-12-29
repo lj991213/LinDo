@@ -337,6 +337,34 @@ describe("Desktop UX Wave Polish (Items 3, 4, 5, 7)", () => {
     expect(rightPane().dataset.collapsed).toBe("false");
     expect(leftPane().dataset.centered).toBe("false");
 
+    // Given the split view is open, the divider is keyboard-operable and exposes its current ratio.
+    const splitDivider = appEl.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(splitDivider.tabIndex).toBe(0);
+    expect(splitDivider.getAttribute("aria-valuenow")).toBe("42");
+    expect(splitDivider.getAttribute("aria-valuetext")).toBe("左侧话题流 42%");
+    await act(async () => {
+      splitDivider.focus();
+      splitDivider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(splitDivider.getAttribute("aria-valuenow")).toBe("44");
+    expect(splitDivider.getAttribute("aria-valuetext")).toBe("左侧话题流 44%");
+    await act(async () => {
+      splitDivider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", shiftKey: true, bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(splitDivider.getAttribute("aria-valuenow")).toBe("39");
+    await act(async () => {
+      splitDivider.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(splitDivider.getAttribute("aria-valuenow")).toBe("28");
+    await act(async () => {
+      splitDivider.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(splitDivider.getAttribute("aria-valuenow")).toBe("62");
+
     // 1. Collapse right reader from top-right feed header button (Shot 1 red box)
     const collapseRightBtn = appEl.querySelector<HTMLButtonElement>('button[aria-label="收起右侧阅读栏"]')!;
     expect(collapseRightBtn).not.toBeNull();

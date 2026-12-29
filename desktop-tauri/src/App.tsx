@@ -5575,18 +5575,40 @@ export const App: React.FC = () => {
                       role="separator"
                       aria-orientation="vertical"
                       aria-label="左右拖动调整栏宽，双击恢复默认比例"
-                      title="左右拖动调整栏宽 · 双击恢复默认"
+                      aria-valuemin={28}
+                      aria-valuemax={62}
+                      aria-valuenow={Math.round(safeSplitFraction * 100)}
+                      aria-valuetext={`左侧话题流 ${Math.round(safeSplitFraction * 100)}%`}
+                      tabIndex={0}
+                      title="左右拖动调整栏宽 · 方向键微调 · Shift+方向键大步调整 · Home/End 定位 · 双击恢复默认"
                       onMouseDown={startSplitDrag}
                       onDoubleClick={() =>
                         updatePreferences({ ...preferences, splitFraction: 0.42 })
                       }
-                      className="group absolute inset-y-0 -left-[6px] w-[12px] cursor-col-resize"
+                      onKeyDown={(event) => {
+                        if (event.altKey || event.ctrlKey || event.metaKey) return;
+                        const isStep = event.key === "ArrowLeft" || event.key === "ArrowRight";
+                        const isEdge = event.key === "Home" || event.key === "End";
+                        if (!isStep && !isEdge) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const current = sanitizeSplitFraction(preferencesRef.current.splitFraction);
+                        const step = event.shiftKey ? 0.05 : 0.02;
+                        const next = isEdge
+                          ? event.key === "Home" ? 0.28 : 0.62
+                          : current + (event.key === "ArrowRight" ? step : -step);
+                        updatePreferences({
+                          ...preferencesRef.current,
+                          splitFraction: Math.max(0.28, Math.min(0.62, next)),
+                        });
+                      }}
+                      className="group absolute inset-y-0 -left-[6px] w-[12px] cursor-col-resize rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--brand-gold)]"
                     >
                       <div
                         className={`pointer-events-none mx-auto h-full w-[2px] transition-opacity duration-150 ${
                           isDraggingSplit
                             ? "opacity-100"
-                            : "opacity-0 group-hover:opacity-90"
+                            : "opacity-0 group-hover:opacity-90 group-focus-visible:opacity-90"
                         }`}
                         style={{ backgroundColor: "var(--brand-gold)" }}
                       />
