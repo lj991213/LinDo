@@ -349,6 +349,7 @@ export async function fetchTopicDetail(
     filterSummary?: boolean;
     trackVisit?: boolean;
     forceRefresh?: boolean;
+    background?: boolean;
   } = {}
 ): Promise<TopicDetailModel> {
   const canUseCache =
@@ -377,7 +378,7 @@ export async function fetchTopicDetail(
       onlyOpUsername: opts.onlyOpUsername ?? null,
       summaryFilter: Boolean(opts.filterSummary),
       trackVisit: shouldTrack,
-      background: false,
+      background: Boolean(opts.background),
       retryTransientWithoutTrack: false,
     });
   } catch (err) {
@@ -553,6 +554,7 @@ export async function fetchTopicDetail(
     recordConfirmedTopicFloorForNotifications(detail.id, lastReadPostNum);
   }
   if (
+    (posts.length > 0 || streamIds.length > 0) &&
     !opts.onlyOpUsername &&
     !opts.filterSummary &&
     (!opts.targetPostNumber || opts.targetPostNumber <= 1)

@@ -908,6 +908,7 @@ html.lindo-theme-lightweight .lindo-menu-entry-row .lindo-menu-chevron {
    `letter-spacing`, or `.5px` subpixel sizes are active (GitHub #5). Keep Linux reading
    surfaces on the clean integer-pixel shaping path without autospace or fractional tracking. */
 html[data-platform="linux"] .lindo-topic-headline,
+html[data-platform="linux"] .lindo-enhanced-title,
 html[data-platform="linux"] .lindo-feed-title,
 html[data-platform="linux"] .lindo-cooked,
 html[data-platform="linux"] .lindo-cooked-reply,
@@ -2420,10 +2421,64 @@ html.lindo-theme-lightweight .lindo-floor-flash {
   outline: none;
 }
 
+.lindo-enhanced-title {
+  letter-spacing: var(--headline-tracking, 0.005em);
+  text-autospace: normal;
+}
+
+.lindo-enhanced-info-toggle {
+  display: none;
+}
+
+/* 与应用单栏断点一致，短窗口也给正文让出空间。 */
+@media (max-width: 859px), (max-height: 640px) {
+  .lindo-enhanced-modal .lindo-enhanced-title {
+    display: block;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .lindo-enhanced-info-toggle {
+    display: inline-flex;
+  }
+
+  .lindo-enhanced-info[data-expanded="false"] {
+    display: none;
+  }
+}
+
+/* 顶栏在窄屏独占一行，给右侧关闭按钮留出空间。 */
+.lindo-enhanced-modal [role="toolbar"] {
+  max-width: calc(100% - 38px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+/* 弹窗主体容器已位于固定 header 下方，统一贴顶并限制最大高度避免短窗口底部被 overflow-hidden 裁切。 */
+.lindo-enhanced-modal [data-in-topic-find],
+.lindo-enhanced-modal [data-reader-popover="toc"],
+.lindo-enhanced-modal [data-reader-popover="summary"] {
+  top: 8px;
+  right: 12px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 16px);
+}
+
+.lindo-enhanced-modal [data-in-topic-find] input {
+  min-width: 0;
+}
+
 /* 内容滚动区：阻止滚动穿透，并稳定预留滚动条宽度避免布局抖动 */
 .lindo-enhanced-scroll {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+}
+
+/* 保留整个弹窗的滚动区域和滑轨位置，只调整沉浸阅读正文列宽。 */
+.lindo-enhanced-modal[data-immersive-reader="true"] .lindo-enhanced-scroll > * {
+  max-width: var(--enhanced-track-width);
+  margin-inline: auto;
 }
 
 /* 跳转楼层后的短暂高亮动画 */

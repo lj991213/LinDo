@@ -1,3 +1,5 @@
+import { readerModifierKey, handleReaderShortcut, ReaderLinkActions, ReaderSummaryPopover, ReaderTopActions, type ReaderTopActionsProps, useReaderSummary } from "./reader/ReaderTopActions";
+import { hasHigherReaderOverlay, useReaderPanels } from "./reader/useReaderPanels";
 import { copyTextSafely } from "../lib/clipboard";
 import { collectLightboxGalleryForTarget } from "./reader/readerMediaHelpers";
 import { cookedHtmlToMarkdown, cookedHtmlToPlainText } from "../lib/topicExporter";
@@ -9,7 +11,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { usePaneHeader } from "../lib/usePaneHeader";
-import { isImeComposingEvent, matchesShortcutKey } from "../lib/imeGuard";
+import { isImeComposingEvent } from "../lib/imeGuard";
 import { resolveEffectiveViewedFloor } from "../lib/topicReadState";
 import {
   LinDoCategoryBadge,
@@ -30,7 +32,7 @@ import type {
 import { acceptPostSolution, canShowPostBoostAction, isPostOwnedByCurrentUser, isPostReactionBlocked, deletePostBoost, deletePostFloor, fetchPollVoters, flagPost, removePollVote, removeTopicBookmarks, setTopicNotificationLevel, togglePostBookmark, togglePostReaction, voteInPoll } from "../lib/posts/api";
 import { archivePrivateMessage } from "../lib/chat/api";
 import { desktopScreenTrack } from "../lib/timings/api";
-import { fetchPostByNumber, fetchPostLocationById, fetchPostReplies, fetchPostsByIds, fetchSiteCustomEmojis, fetchSiteEnabledReactions, fetchTopicAiSummary, fetchTopicDetail, fetchTopicTailNewPosts, getEnabledReactionsSync } from "../lib/topics/api";
+import { fetchPostByNumber, fetchPostLocationById, fetchPostReplies, fetchPostsByIds, fetchSiteCustomEmojis, fetchSiteEnabledReactions, fetchTopicDetail, fetchTopicTailNewPosts, getEnabledReactionsSync } from "../lib/topics/api";
 import { handleTitlebarMouseDown } from "../lib/bootstrap";
 import { hasViewerParticipatedInTopic, isLotteryTopicTags } from "../lib/mappers/discourseMappers";
 import { markManualRetryIntent, SiteError, useServerWait } from "../lib/session/desktopSessionContext";
@@ -186,20 +188,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     },
     [rawOnOpenComposer, detail, summary?.tags, currentUser]
   );
-  const isNonMacPlatform = (() => {
-    if (typeof document !== "undefined") {
-      const dp = document.documentElement.dataset.platform;
-      if (dp === "windows" || dp === "linux") return true;
-      if (dp === "macos") return false;
-    }
-    if (typeof navigator !== "undefined") {
-      const plat = `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
-      if (plat.includes("win") || plat.includes("linux")) return true;
-      if (plat.includes("mac")) return false;
-    }
-    return false;
-  })();
-  const modKey = isNonMacPlatform ? "Ctrl+" : "⌘";
+  const modKey = readerModifierKey();
   const header = usePaneHeader();
   const headerHeightRef = header.heightRef;
   const replyFetchQueue = useMemo(() => createReplyFetchQueue(), [detail?.id]);
@@ -241,12 +230,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
   const headlineRef = useRef<HTMLHeadingElement | null>(null);
   const [headlineAboveToolbar, setHeadlineAboveToolbar] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const { panel, setPanel, compact } = useReaderPanels(scrollContainerRef, summary?.id);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [aiSummaryOpen, setAiSummaryOpen] = useState(false);
-  const [aiSummaryText, setAiSummaryText] = useState<string | null>(null);
-  const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
+  const { text: aiSummaryText, loading: aiSummaryLoading, load: loadAiSummary } = useReaderSummary(summary?.id);
   const [flashTarget, setFlashTarget] = useState<{ topicId: number; floor: number } | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [flashInlineReply, setFlashInlineReply] = useState<{ topicId: number; postId: number } | null>(null);
@@ -922,8 +908,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     initialReminderAt?: string | null;
     postSnapshot?: PostItemModel | null;
   } | null>(null);
-  const [tocOpen, setTocOpen] = useState(false);
-  const [findOpen, setFindOpen] = useState(false);
   const [titleDetailExpanded, setTitleDetailExpanded] = useState(false);
   useEffect(() => {
     setTitleDetailExpanded(false);
@@ -940,9 +924,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       prevImmersiveTopicIdRef.current = nextTopicId;
       const shouldStartImmersive = Boolean(nextTopicId !== null && defaultImmersiveRef.current);
       setImmersiveMode(shouldStartImmersive);
-      if (!shouldStartImmersive) {
-        setImmersivePopoverOpen(false);
-      }
     }
   }, [summary?.id]);
   const autoCollapsedFeedForImmersiveRef = useRef(false);
@@ -977,12 +958,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       }
     };
   }, []);
-  const [immersivePopoverOpen, setImmersivePopoverOpen] = useState(false);
   const [immersiveAnchorRect, setImmersiveAnchorRect] = useState<{
     top: number;
     right: number;
   } | null>(null);
-  const immersiveTypographyBtnRef = useRef<HTMLButtonElement | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [expandedParentByPostId, setExpandedParentByPostId] = useState<Record<number, boolean>>({});
   const [localReaderPrefs, setLocalReaderPrefs] = useState<{
@@ -1040,9 +1019,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     [onUpdateReaderTypography]
   );
 
-  const openImmersiveTypographyPopover = useCallback((btnEl?: HTMLElement | null) => {
-    const node = btnEl ?? immersiveTypographyBtnRef.current;
-    if (node && typeof window !== "undefined") {
+  const openImmersiveTypographyPopover = useCallback((node: HTMLElement) => {
+    if (typeof window !== "undefined") {
       const rect = node.getBoundingClientRect();
       if (rect.width > 0 || rect.height > 0) {
         setImmersiveAnchorRect({
@@ -1051,8 +1029,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         });
       }
     }
-    setImmersivePopoverOpen((v) => !v);
-  }, []);
+    setPanel("typography");
+  }, [setPanel]);
 
   const [footnotePopover, setFootnotePopover] = useState<{
     html: string;
@@ -1068,46 +1046,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
   useEffect(() => {
     const onReaderKey = (e: KeyboardEvent) => {
-      if (!summary?.id || !allowFindShortcut) return;
-      if (isImeComposingEvent(e)) return;
-      if (
-        e.ctrlKey &&
-        e.altKey &&
-        !e.metaKey &&
-        !e.shiftKey &&
-        matchesShortcutKey(e, "r", "KeyR")
-      ) {
-        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
-        const activeEl = document.activeElement as HTMLElement | null;
-        const activeTag = (activeEl?.tagName || "").toUpperCase();
-        if (activeTag === "TEXTAREA" || activeTag === "INPUT" || activeEl?.isContentEditable) {
-          return;
-        }
-        e.preventDefault();
-        setImmersiveMode((prev) => {
-          const next = !prev;
-          if (!next) setImmersivePopoverOpen(false);
-          return next;
-        });
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && matchesShortcutKey(e, "f", "KeyF")) {
-        if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
-        // Don't hijack Find inside an open ComposerModal / input overlay
-        const activeEl = document.activeElement as HTMLElement | null;
-        const activeTag = (activeEl?.tagName || "").toUpperCase();
-        if (activeTag === "TEXTAREA" || activeEl?.isContentEditable) return;
-        if (activeTag === "INPUT" && !activeEl?.closest("[data-in-topic-find='1']")) return;
-        e.preventDefault();
-        setFindOpen(true);
-        if (activeEl?.closest("[data-in-topic-find='1']") && activeEl instanceof HTMLInputElement) {
-          activeEl.select();
-        }
-      }
+      const root = scrollContainerRef.current;
+      if ((!e.ctrlKey && !e.metaKey) || !summary?.id || !allowFindShortcut || !root || hasHigherReaderOverlay(root)) return;
+      handleReaderShortcut(e, () => {
+        setImmersiveMode((v) => !v);
+        setPanel(null);
+      }, () => {
+        // An expanded title hides the toolbar. Make Find available for focus return.
+        setTitleDetailExpanded(false);
+        setPanel("find");
+      });
     };
     window.addEventListener("keydown", onReaderKey);
     return () => window.removeEventListener("keydown", onReaderKey);
-  }, [summary?.id, allowFindShortcut]);
+  }, [summary?.id, allowFindShortcut, setPanel]);
 
   const visibleFloorRef = useRef(1);
   const viewportFloorCallback = useRef(onViewportFloor);
@@ -1651,10 +1603,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   useLayoutEffect(() => {
     if (prevTopicResetIdRef.current === summary?.id) return;
     prevTopicResetIdRef.current = summary?.id;
-    setMoreMenuOpen(false);
+    setPanel(null);
     setNotifMenuOpen(false);
-    setAiSummaryOpen(false);
-    setAiSummaryText(null);
     setFloorNavOpen(false);
     setSelectionQuote(null);
     setActiveReactionPickerPostId(null);
@@ -1671,9 +1621,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     setResolvedParentMap({});
     setLoadingParentFloors(new Set());
     setReturnFloor(null);
-    setTocOpen(false);
-    setFindOpen(false);
-    setImmersivePopoverOpen(false);
     setExportModalOpen(false);
     setExpandedParentByPostId({});
     setFootnotePopover(null);
@@ -1688,7 +1635,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     attemptedParentFloorsRef.current = new Set();
     locallyViewedRef.current = new Set();
     setLocallyViewedFloors(new Set());
-  }, [summary?.id, cancelActiveJumpWatch]);
+  }, [summary?.id, cancelActiveJumpWatch, setPanel]);
 
   useEffect(() => {
     if (!detail || detail.id !== summary?.id || onlyOpFilter || summaryFilter || isFilterSwitching) return;
@@ -1698,16 +1645,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   }, [detail?.id, detail?.posts, summary?.id, onlyOpFilter, summaryFilter, isFilterSwitching]);
 
   useEffect(() => {
-    if (activeFloorMorePostId === null && activeFloorCopyPostId === null && activeReactionPickerPostId === null && !aiSummaryOpen && !floorNavOpen && !titleDetailExpanded) return;
+    if (activeFloorMorePostId === null && activeFloorCopyPostId === null && activeReactionPickerPostId === null && !floorNavOpen && !titleDetailExpanded) return;
     const onDocDown = (ev: MouseEvent) => {
       const target = ev.target as HTMLElement | null;
       if (floorNavOpen && !target?.closest("[data-floor-navigation]")) setFloorNavOpen(false);
       if (target?.closest("[data-floor-popover]")) return;
-      if (target?.closest("[data-ai-summary-popover]")) return;
       setActiveFloorMorePostId(null);
       setActiveFloorCopyPostId(null);
       setActiveReactionPickerPostId(null);
-      setAiSummaryOpen(false);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (isImeComposingEvent(ev)) return;
@@ -1722,7 +1667,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         setActiveFloorMorePostId(null);
         setActiveFloorCopyPostId(null);
         setActiveReactionPickerPostId(null);
-        setAiSummaryOpen(false);
       }
     };
     const onScrollOrResize = () => {
@@ -1756,7 +1700,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       window.removeEventListener("resize", onScrollOrResize);
       scroller?.removeEventListener("scroll", onScrollOrResize);
     };
-  }, [activeFloorMorePostId, activeFloorCopyPostId, activeReactionPickerPostId, aiSummaryOpen, floorNavOpen, titleDetailExpanded]);
+  }, [activeFloorMorePostId, activeFloorCopyPostId, activeReactionPickerPostId, floorNavOpen, titleDetailExpanded]);
 
   // Guard Linux WebKitGTK (and all desktops) against GTK's fatal image-missing.png loader when /tmp is full.
   useEffect(() => {
@@ -3253,6 +3197,158 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       topicTitle !== `话题 #${summary.id}`
   );
 
+  const toolbarProps: ReaderTopActionsProps = {
+    topicId: summary.id,
+    collapsed: isTitleExpandedInHeader,
+    modKey,
+    tocOpen: panel === "toc",
+    onToggleToc: post1Headings.length >= 3 ? () => setPanel(panel === "toc" ? null : "toc") : undefined,
+    immersive: immersiveMode,
+    onToggleImmersive: () => {
+      setPanel(null);
+      setImmersiveMode(!immersiveMode);
+    },
+    typographyOpen: panel === "typography",
+    onTypography: openImmersiveTypographyPopover,
+    findOpen: panel === "find",
+    onToggleFind: () => setPanel(panel === "find" ? null : "find"),
+    summaryOpen: panel === "summary",
+    onToggleSummary: detail?.summarizable || detail?.hasSummary ? () => {
+      if (panel !== "summary" && !aiSummaryText && !aiSummaryLoading) void loadAiSummary();
+      setPanel(panel === "summary" ? null : "summary");
+    } : undefined,
+    refreshing: isLoading || readerManualRefreshing,
+    refreshFailed: Boolean(errorMessage || readerRefreshFailed),
+    onRefresh: async () => {
+      if (isLoading || readerManualRefreshing) return;
+      setReaderRefreshFailed(false);
+      setReaderManualRefreshing(true);
+      try {
+        const res = await onRefresh({
+          currentFloor: visibleFloorRef.current,
+          inPlace: true,
+        });
+        if (res && typeof res === "object") {
+          if (res.error) {
+            setReaderRefreshFailed(true);
+            setToastMsg(res.error);
+          } else {
+            cachedPostsByIdRef.current.clear();
+            if (!onlyOpFilter && !summaryFilter && detailRef.current) {
+              for (const p of detailRef.current.posts) cachedPostsByIdRef.current.set(p.id, p);
+            }
+            if (res.addedReplies && res.addedReplies > 0) {
+              setToastMsg(`已更新，新增 ${res.addedReplies} 条回复`);
+            }
+          }
+        }
+      } catch (err: any) {
+        setReaderRefreshFailed(true);
+        setToastMsg(err?.message || "刷新失败，请稍后重试");
+      } finally {
+        setReaderManualRefreshing(false);
+      }
+    },
+    pinned: isPinned,
+    onTogglePin,
+    bookmarked: isTopTopicBookmarked,
+    quickBookmark: quickSilentBookmark,
+    onBookmark: async () => {
+      if (!isAuthorized) {
+        onRequestGuestLogin("登录后收藏话题", "收藏后可在「我的 · 收藏」随时回看");
+        return;
+      }
+      if (!summary) return;
+      const usePostTarget = resolvedTopPostId > 0;
+      const targetId = usePostTarget ? resolvedTopPostId : summary.id;
+      const targetType: "Post" | "Topic" = usePostTarget ? "Post" : "Topic";
+      if (!quickSilentBookmark) {
+        setPanel("bookmark");
+        setBookmarkModalTarget({
+          postId: targetId,
+          postNumber: 1,
+          bookmarkableType: targetType,
+          isTopicLevel: true,
+          isCurrentlyBookmarked: isTopTopicBookmarked,
+          existingBookmarkId: resolvedTopBookmarkId,
+          initialName: firstPost?.bookmarkName ?? detail?.bookmarkName ?? null,
+          initialReminderAt:
+            firstPost?.bookmarkReminderAt ?? detail?.bookmarkReminderAt ?? null,
+          postSnapshot: firstPost,
+        });
+        return;
+      }
+      try {
+        if (isTopTopicBookmarked && !resolvedTopBookmarkId) {
+          await removeTopicBookmarks(summary.id);
+          if (firstPost) {
+            onAppendPosts(
+              [
+                {
+                  ...firstPost,
+                  bookmarked: false,
+                  bookmarkId: null,
+                  bookmarkName: null,
+                  bookmarkReminderAt: null,
+                },
+              ],
+              "after"
+            );
+          }
+          onUpdateDetail?.((prev) => ({
+            ...prev,
+            bookmarked: false,
+            bookmarkId: null,
+            bookmarkName: null,
+            bookmarkReminderAt: null,
+          }));
+          setToastMsg("已移除书签");
+          return;
+        }
+        if (!usePostTarget) {
+          setPanel("bookmark");
+          setBookmarkModalTarget({
+            postId: summary.id,
+            postNumber: 1,
+            bookmarkableType: "Topic",
+            isTopicLevel: true,
+            isCurrentlyBookmarked: isTopTopicBookmarked,
+            existingBookmarkId: resolvedTopBookmarkId,
+            initialName: detail?.bookmarkName ?? null,
+            initialReminderAt: detail?.bookmarkReminderAt ?? null,
+            postSnapshot: null,
+          });
+          return;
+        }
+        const nextId = await togglePostBookmark(resolvedTopPostId, resolvedTopBookmarkId);
+        if (firstPost) {
+          onAppendPosts(
+            [
+              {
+                ...firstPost,
+                bookmarked: Boolean(nextId),
+                bookmarkId: nextId,
+                ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
+              },
+            ],
+            "after"
+          );
+        }
+        onUpdateDetail?.((prev) => ({
+          ...prev,
+          bookmarked: Boolean(nextId),
+          bookmarkId: nextId,
+          ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
+        }));
+        setToastMsg(nextId ? "已加入书签" : "已移除书签");
+      } catch (e: any) {
+        setToastMsg(e?.message || "操作未成功");
+      }
+    },
+    moreOpen: panel === "more",
+    onToggleMore: () => setPanel(panel === "more" ? null : "more"),
+  };
+
   const topBar = (
     <div
       ref={header.ref}
@@ -3406,307 +3502,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           )}
         </div>
 
-        <div
-          data-testid="reader-top-actions-capsule"
-          aria-hidden={isTitleExpandedInHeader || undefined}
-          className={`lindo-glass-pill lindo-no-drag flex h-9 shrink-0 items-center gap-0.5 transition-[max-width,opacity,transform,padding,margin] duration-200 ease-out ${
-            isTitleExpandedInHeader
-              ? "pointer-events-none max-w-0 overflow-hidden px-0 -ml-2 opacity-0 translate-x-6 border-transparent"
-              : "px-1 opacity-100 translate-x-0"
-          }`}
-          data-ai-summary-popover="1"
-        >
-          {post1Headings.length >= 3 && (
-            <button
-              type="button"
-              onClick={() => {
-                setAiSummaryOpen(false);
-                setTocOpen((v) => !v);
-              }}
-              title="正文目录"
-              aria-label="正文目录"
-              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-              style={{
-                color: tocOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
-              }}
-            >
-              <LinDoIcons.ListBullet size={16} />
-            </button>
-          )}
-          <button
-            type="button"
-            data-testid="reader-immersive-toggle"
-            aria-label="沉浸阅读"
-            aria-pressed={immersiveMode}
-            title="沉浸阅读 (Ctrl+Alt+R)"
-            onClick={(e) => {
-              const next = !immersiveMode;
-              setImmersiveMode(next);
-              if (!next) {
-                setImmersivePopoverOpen(false);
-              } else {
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width > 0 || rect.height > 0) {
-                  setImmersiveAnchorRect({
-                    top: rect.bottom + 8,
-                    right: Math.max(12, window.innerWidth - rect.right),
-                  });
-                }
-              }
-            }}
-            className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-            style={{
-              color: immersiveMode ? "var(--brand-gold)" : "var(--ink-secondary)",
-            }}
-          >
-            <LinDoIcons.BookOpen size={15.5} />
-          </button>
-          {immersiveMode && (
-            <button
-              ref={immersiveTypographyBtnRef}
-              type="button"
-              data-testid="reader-immersive-typography-btn"
-              aria-label="沉浸阅读排版设置"
-              aria-expanded={immersivePopoverOpen}
-              title="排版与护眼纸色设置"
-              onClick={(e) => openImmersiveTypographyPopover(e.currentTarget)}
-              className="lindo-interactive flex h-7 items-center justify-center rounded-full px-2 text-[11.5px] font-semibold whitespace-nowrap w-max"
-              style={{
-                backgroundColor: immersivePopoverOpen ? "var(--active-chip-bg)" : "var(--subtle-surface)",
-                color: immersivePopoverOpen ? "var(--active-chip-text)" : "var(--ink-primary)",
-              }}
-            >
-              Aa
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setFindOpen((v) => !v)}
-            title={`帖内查找 (${modKey}F)`}
-            aria-label="帖内查找"
-            className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-            style={{
-              color: findOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
-            }}
-          >
-            <LinDoIcons.Search size={15.5} />
-          </button>
-          {(detail?.summarizable || detail?.hasSummary) && (
-            <button
-              type="button"
-              onClick={async () => {
-                const next = !aiSummaryOpen;
-                setAiSummaryOpen(next);
-                if (next && !aiSummaryText && !aiSummaryLoading) {
-                  setAiSummaryLoading(true);
-                  try {
-                    const txt = await fetchTopicAiSummary(summary.id);
-                    setAiSummaryText(txt);
-                  } catch (e: any) {
-                    setAiSummaryText(e?.message || "总结暂时不可用");
-                  } finally {
-                    setAiSummaryLoading(false);
-                  }
-                }
-              }}
-              title="AI 话题总结"
-              aria-label="AI 话题总结"
-              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-              style={{
-                color: aiSummaryOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
-              }}
-            >
-              <LinDoIcons.Sparkles
-                size={16}
-                style={{ color: "var(--brand-gold)", opacity: aiSummaryOpen ? 1 : 0.85 }}
-              />
-            </button>
-          )}
-
-          <button
-            type="button"
-            disabled={isLoading || readerManualRefreshing}
-            onClick={async () => {
-              if (isLoading || readerManualRefreshing) return;
-              setReaderRefreshFailed(false);
-              setReaderManualRefreshing(true);
-              try {
-                const res = await onRefresh({
-                  currentFloor: visibleFloorRef.current,
-                  inPlace: true,
-                });
-                if (res && typeof res === "object") {
-                  if (res.error) {
-                    setReaderRefreshFailed(true);
-                    setToastMsg(res.error);
-                  } else {
-                    cachedPostsByIdRef.current.clear();
-                    if (!onlyOpFilter && !summaryFilter && detailRef.current) {
-                      for (const p of detailRef.current.posts) cachedPostsByIdRef.current.set(p.id, p);
-                    }
-                    if (res.addedReplies && res.addedReplies > 0) {
-                      setToastMsg(`已更新，新增 ${res.addedReplies} 条回复`);
-                    }
-                  }
-                }
-              } catch (err: any) {
-                setReaderRefreshFailed(true);
-                setToastMsg(err?.message || "刷新失败，请稍后重试");
-              } finally {
-                setReaderManualRefreshing(false);
-              }
-            }}
-            title="刷新当前话题"
-            className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full disabled:opacity-70"
-            style={{
-              color: isLoading || readerManualRefreshing ? "var(--brand-gold)" : "var(--ink-secondary)",
-            }}
-          >
-            <SmoothRefreshIcon
-              spinning={isLoading || readerManualRefreshing}
-              failed={Boolean(errorMessage || readerRefreshFailed)}
-              resetKey={summary.id}
-              size={16.5}
-            />
-          </button>
-
-          {onTogglePin && (
-            <button
-              type="button"
-              onClick={onTogglePin}
-              title={isPinned ? "取消固定" : "固定到侧边栏"}
-              aria-label={isPinned ? "取消固定帖子" : "固定帖子到侧边栏"}
-              aria-pressed={Boolean(isPinned)}
-              className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-              style={{
-                color: isPinned ? "var(--brand-gold)" : "var(--ink-secondary)",
-              }}
-            >
-              {isPinned ? (
-                <LinDoIcons.PinFilled size={16.5} />
-              ) : (
-                <LinDoIcons.Pin size={16.5} />
-              )}
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={async () => {
-              if (!isAuthorized) {
-                onRequestGuestLogin("登录后收藏话题", "收藏后可在「我的 · 收藏」随时回看");
-                return;
-              }
-              if (!summary) return;
-              const usePostTarget = resolvedTopPostId > 0;
-              const targetId = usePostTarget ? resolvedTopPostId : summary.id;
-              const targetType: "Post" | "Topic" = usePostTarget ? "Post" : "Topic";
-              if (!quickSilentBookmark) {
-                setBookmarkModalTarget({
-                  postId: targetId,
-                  postNumber: 1,
-                  bookmarkableType: targetType,
-                  isTopicLevel: true,
-                  isCurrentlyBookmarked: isTopTopicBookmarked,
-                  existingBookmarkId: resolvedTopBookmarkId,
-                  initialName: firstPost?.bookmarkName ?? detail?.bookmarkName ?? null,
-                  initialReminderAt:
-                    firstPost?.bookmarkReminderAt ?? detail?.bookmarkReminderAt ?? null,
-                  postSnapshot: firstPost,
-                });
-                return;
-              }
-              try {
-                if (isTopTopicBookmarked && !resolvedTopBookmarkId) {
-                  await removeTopicBookmarks(summary.id);
-                  if (firstPost) {
-                    onAppendPosts(
-                      [
-                        {
-                          ...firstPost,
-                          bookmarked: false,
-                          bookmarkId: null,
-                          bookmarkName: null,
-                          bookmarkReminderAt: null,
-                        },
-                      ],
-                      "after"
-                    );
-                  }
-                  onUpdateDetail?.((prev) => ({
-                    ...prev,
-                    bookmarked: false,
-                    bookmarkId: null,
-                    bookmarkName: null,
-                    bookmarkReminderAt: null,
-                  }));
-                  setToastMsg("已移除书签");
-                  return;
-                }
-                if (!usePostTarget) {
-                  setBookmarkModalTarget({
-                    postId: summary.id,
-                    postNumber: 1,
-                    bookmarkableType: "Topic",
-                    isTopicLevel: true,
-                    isCurrentlyBookmarked: isTopTopicBookmarked,
-                    existingBookmarkId: resolvedTopBookmarkId,
-                    initialName: detail?.bookmarkName ?? null,
-                    initialReminderAt: detail?.bookmarkReminderAt ?? null,
-                    postSnapshot: null,
-                  });
-                  return;
-                }
-                const nextId = await togglePostBookmark(resolvedTopPostId, resolvedTopBookmarkId);
-                if (firstPost) {
-                  onAppendPosts(
-                    [
-                      {
-                        ...firstPost,
-                        bookmarked: Boolean(nextId),
-                        bookmarkId: nextId,
-                        ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
-                      },
-                    ],
-                    "after"
-                  );
-                }
-                onUpdateDetail?.((prev) => ({
-                  ...prev,
-                  bookmarked: Boolean(nextId),
-                  bookmarkId: nextId,
-                  ...(nextId ? {} : { bookmarkName: null, bookmarkReminderAt: null }),
-                }));
-                setToastMsg(nextId ? "已加入书签" : "已移除书签");
-              } catch (e: any) {
-                setToastMsg(e?.message || "操作未成功");
-              }
-            }}
-            title={isTopTopicBookmarked ? "编辑主帖书签" : "收藏主帖"}
-            className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-            style={{
-              color: isTopTopicBookmarked ? "var(--brand-gold)" : "var(--ink-secondary)",
-            }}
-          >
-            {isTopTopicBookmarked ? (
-              <LinDoIcons.BookmarkFilled size={17.5} />
-            ) : (
-              <LinDoIcons.Bookmark size={17.5} />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMoreMenuOpen((v) => !v)}
-            title="更多操作"
-            className="lindo-interactive flex h-8 w-8 items-center justify-center rounded-full"
-            style={{
-              color: moreMenuOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
-            }}
-          >
-            <LinDoIcons.MoreHoriz size={18.5} />
-          </button>
-        </div>
+        <ReaderTopActions {...toolbarProps} compact={compact} />
       </header>
 
       {/* 极简后台安全确认细条（无背景色渲染、无多余解释文案、自然下推正文 32px） */}
@@ -3763,15 +3559,15 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       )}
 
       {/* 帖内查找悬浮条 (⌘F) */}
-      {findOpen && (
+      {panel === "find" && (
         <InTopicFindBar
           containerRef={scrollContainerRef}
-          onClose={() => setFindOpen(false)}
+          onClose={() => setPanel(null)}
         />
       )}
 
       {/* 长文目录大纲悬浮面板 */}
-      {tocOpen && post1Headings.length >= 3 && (
+      {panel === "toc" && post1Headings.length >= 3 && (
         <TopicTocPopover
           headings={post1Headings}
           onSelect={(item) => {
@@ -3795,71 +3591,23 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             }
             targetHeading?.scrollIntoView({ behavior: "smooth", block: "start" });
           }}
-          onClose={() => setTocOpen(false)}
+          onClose={() => setPanel(null)}
         />
       )}
 
-      {/* 右上角紧贴弹出的 AI 话题总结浮层（无论在第 1 楼还是第 1280 楼均可即点即看，无 header 分割线） */}
-      {aiSummaryOpen && (
-        <div
-          data-ai-summary-popover="1"
-          className="lindo-no-drag lindo-selectable absolute right-5 top-[52px] z-30 flex w-[388px] max-w-[calc(100%-32px)] flex-col rounded-2xl p-4 shadow-2xl select-text"
-          style={{
-            backgroundColor: "var(--card-surface)",
-            border: "0.5px solid var(--hairline)",
-          }}
-        >
-          <div className="mb-2 flex items-center justify-between">
-            <div
-              className="flex items-center gap-1.5 text-[13px] font-semibold"
-              style={{ color: "var(--ink-primary)" }}
-            >
-              <LinDoIcons.Sparkles size={14} style={{ color: "var(--brand-gold)" }} />
-              <span>AI 话题总结</span>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                title="重新获取总结"
-                disabled={aiSummaryLoading}
-                onClick={async () => {
-                  setAiSummaryLoading(true);
-                  try {
-                    const txt = await fetchTopicAiSummary(summary.id);
-                    setAiSummaryText(txt);
-                  } catch (e: any) {
-                    setAiSummaryText(e?.message || "总结暂时不可用");
-                  } finally {
-                    setAiSummaryLoading(false);
-                  }
-                }}
-                className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-full"
-                style={{ color: "var(--ink-tertiary)" }}
-              >
-                <SmoothRefreshIcon spinning={aiSummaryLoading} size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setAiSummaryOpen(false)}
-                className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-full"
-                style={{ color: "var(--ink-tertiary)" }}
-              >
-                <LinDoIcons.Close size={13.5} />
-              </button>
-            </div>
-          </div>
-          <div
-            className="lindo-scroll max-h-[min(360px,62vh)] overflow-y-auto text-[13.2px] leading-[1.68] whitespace-pre-wrap"
-            style={{ color: aiSummaryLoading ? "var(--ink-secondary)" : "var(--ink-body)" }}
-          >
-            {aiSummaryLoading ? "正在生成话题摘要…" : aiSummaryText || "暂无可用总结"}
-          </div>
-        </div>
+      {panel === "summary" && (
+        <ReaderSummaryPopover
+          loading={aiSummaryLoading}
+          text={aiSummaryText}
+          onRefresh={loadAiSummary}
+          onClose={() => setPanel(null)}
+        />
       )}
 
       {/* 二级更多操作条（自适应多行换行，完整展示所有动作，无横向裁切） */}
-      {moreMenuOpen && (
+      {panel === "more" && (
         <div
+          data-reader-popover="more"
           className="lindo-hairline-b shrink-0 text-[12.2px] font-medium"
           style={{ backgroundColor: "var(--subtle-surface)" }}
         >
@@ -3873,12 +3621,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   : "min(100%, 1120px)",
             }}
           >
+          {compact && <ReaderTopActions {...toolbarProps} overflow />}
           {canQuickEditMainPost && (
             <button
               type="button"
               disabled={loadingOpEdit}
               onClick={() => {
-                setMoreMenuOpen(false);
+                setPanel(null);
                 void handleQuickEditMainPost();
               }}
               className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 disabled:opacity-60"
@@ -3891,7 +3640,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           <button
             type="button"
             onClick={() => {
-              setMoreMenuOpen(false);
+              setPanel(null);
               onToggleOnlyOp();
             }}
             className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
@@ -3907,7 +3656,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               type="button"
               onClick={() => {
                 if (!isAuthorized) {
-                  setMoreMenuOpen(false);
+                  setPanel(null);
                   onRequestGuestLogin(
                     "登录后设置话题订阅状态",
                     "跟踪或关注话题可第一时间收到新回复通知"
@@ -3966,7 +3715,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             <button
               type="button"
               onClick={async () => {
-                setMoreMenuOpen(false);
+                setPanel(null);
                 const nextArchived = !detail.archived;
                 try {
                   await archivePrivateMessage(detail.id, nextArchived);
@@ -3987,32 +3736,30 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            data-testid="reader-more-immersive-btn"
-            aria-pressed={immersiveMode}
-            onClick={(e) => {
-              const next = !immersiveMode;
-              setImmersiveMode(next);
-              setMoreMenuOpen(false);
-              if (!next) {
-                setImmersivePopoverOpen(false);
-              } else {
-                openImmersiveTypographyPopover(e.currentTarget);
-              }
-            }}
-            className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
-            style={{ color: immersiveMode ? "var(--brand-gold)" : "var(--ink-primary)" }}
-          >
-            <LinDoIcons.BookOpen size={14} />
-            <span>{immersiveMode ? "退出沉浸阅读" : "沉浸阅读"}</span>
-          </button>
+          {!compact && (
+            <button
+              type="button"
+              data-testid="reader-more-immersive-btn"
+              aria-pressed={immersiveMode}
+              onClick={(e) => {
+                const next = !immersiveMode;
+                setImmersiveMode(next);
+                if (next) openImmersiveTypographyPopover(e.currentTarget);
+                else setPanel(null);
+              }}
+              className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
+              style={{ color: immersiveMode ? "var(--brand-gold)" : "var(--ink-primary)" }}
+            >
+              <LinDoIcons.BookOpen size={14} />
+              <span>{immersiveMode ? "退出沉浸阅读" : "沉浸阅读"}</span>
+            </button>
+          )}
 
           <button
             type="button"
             data-testid="reader-more-export-btn"
             onClick={() => {
-              setMoreMenuOpen(false);
+              setPanel(null);
               setExportModalOpen(true);
             }}
             className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
@@ -4022,38 +3769,17 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             <span>导出帖子</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              void copyTextSafely(`https://linux.do/t/topic/${summary.id}`);
-              setCopiedLink(true);
-              setTimeout(() => setCopiedLink(false), 1800);
-            }}
-            className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
-            style={{ color: copiedLink ? "var(--brand-gold)" : "var(--ink-primary)" }}
-          >
-            {copiedLink ? <LinDoIcons.Check size={14} /> : <LinDoIcons.Link size={14} />}
-            <span>{copiedLink ? "已复制链接" : "复制链接"}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMoreMenuOpen(false);
-              openUrl(`https://linux.do/t/topic/${summary.id}`);
-            }}
-            className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
-            style={{ color: "var(--ink-primary)" }}
-          >
-            <LinDoIcons.ExternalLink size={14} />
-            <span>浏览器打开</span>
-          </button>
+          <ReaderLinkActions
+            topicId={summary.id}
+            onClose={() => setPanel(null)}
+            onError={setToastMsg}
+          />
 
           {onToggleFeedCollapse && (
             <button
               type="button"
               onClick={() => {
-                setMoreMenuOpen(false);
+                setPanel(null);
                 onToggleFeedCollapse();
               }}
               title={feedCollapsed ? `展开左侧列表 (${modKey}→)` : `收起左侧列表，居中阅读 (${modKey}←)`}
@@ -7737,11 +7463,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   aria-label={immersiveMode ? "退出沉浸阅读" : "沉浸阅读"}
                   aria-pressed={immersiveMode}
                   title={immersiveMode ? "退出沉浸阅读 (Ctrl+Alt+R)" : "沉浸阅读 (Ctrl+Alt+R)"}
-                  onClick={() => {
-                    const next = !immersiveMode;
-                    setImmersiveMode(next);
-                    if (!next) setImmersivePopoverOpen(false);
-                  }}
+                  onClick={toolbarProps.onToggleImmersive}
                   className="lindo-interactive inline-flex h-full w-[36px] shrink-0 items-center justify-center overflow-hidden cursor-pointer"
                   style={{
                     color: immersiveMode ? "var(--brand-gold)" : "var(--ink-primary)",
@@ -8078,11 +7800,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             }
             setToastMsg(id ? (reminderAt ? "已保存书签并设置提醒" : "已保存书签") : "已移除书签");
           }}
-          onClose={() => setBookmarkModalTarget(null)}
+          onClose={() => {
+            if (bookmarkModalTarget.isTopicLevel) setPanel(null);
+            setBookmarkModalTarget(null);
+          }}
         />
       )}
 
-      {immersiveMode && immersivePopoverOpen && (
+      {immersiveMode && panel === "typography" && (
         <ImmersiveReaderTypographyPopover
           anchorRect={immersiveAnchorRect}
           fontFamily={effectiveReaderFontFamily}
@@ -8091,10 +7816,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           paperMode={effectiveReaderPaperMode}
           onChange={handleUpdateReaderTypography}
           onExitImmersive={() => {
-            setImmersivePopoverOpen(false);
+            setPanel(null);
             setImmersiveMode(false);
           }}
-          onClose={() => setImmersivePopoverOpen(false)}
+          onClose={() => setPanel(null)}
         />
       )}
 

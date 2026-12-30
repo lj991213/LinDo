@@ -65,7 +65,12 @@ export function usePinnedTopics(opts: UsePinnedTopicsOptions) {
   }, [normalizePinnedTopicList, pinnedTopicsRef, setPinnedTopics]);
 
   const togglePinTopic = useCallback(
-    (summary: TopicSummary, detail?: TopicDetailModel | null) => {
+    (
+      summary: Pick<TopicSummary, "id" | "title" | "tags" | "categoryId" | "categoryName" | "categoryColorHex"> &
+        Partial<Pick<TopicSummary, "slug" | "originalPoster">>,
+      detail?: Pick<TopicDetailModel, "title" | "categoryId" | "categoryName" | "categoryColorHex" |
+        "tags" | "opUsername" | "opAvatarTemplate" | "posts"> | null
+    ) => {
       if (!summary?.id || summary.id <= 0) return;
       const current = pinnedTopicsRef.current;
       if (current.some((item) => item.topicId === summary.id)) {

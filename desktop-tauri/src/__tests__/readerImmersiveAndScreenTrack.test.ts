@@ -172,6 +172,60 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("topic reader toolbar", () => {
+  it("keeps a single panel active and returns focus when a body press closes the outline", async () => {
+    const props = baseReaderProps();
+    props.detail!.posts[0].cookedHtml = "<h2>入门</h2><h2>示例</h2><h2>总结</h2>";
+    const el = mount(React.createElement(TopicReaderPane, props));
+    const find = el.querySelector<HTMLButtonElement>('button[aria-label="帖内查找"]')!;
+    const toc = el.querySelector<HTMLButtonElement>('button[aria-label="正文目录"]')!;
+    await act(async () => find.click());
+    expect(document.activeElement).toBe(el.querySelector('input[aria-label="在当前话题内查找"]'));
+    await act(async () => toc.click());
+    expect(el.querySelector('input[aria-label="在当前话题内查找"]')).toBeNull();
+    const close = el.querySelector<HTMLButtonElement>('button[aria-label="关闭正文目录"]')!;
+    expect(document.activeElement).toBe(close);
+    await act(async () => {
+      el.querySelector('[data-floor="1"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    expect(close.isConnected).toBe(false);
+    expect(document.activeElement).toBe(toc);
+  });
+
+  it("keeps secondary actions reachable through More in a narrow reader and returns to More on Escape", async () => {
+    vi.stubGlobal("innerWidth", 420);
+    const onTogglePin = vi.fn();
+    const props = baseReaderProps({ onTogglePin, showBackButton: true, defaultImmersiveReader: true });
+    props.detail!.posts[0].cookedHtml = "<h2>初识</h2><h2>配置</h2><h2>进阶</h2>";
+    props.detail!.summarizable = true;
+    const el = mount(React.createElement(TopicReaderPane, props));
+    const toolbar = el.querySelector('[role="toolbar"][aria-label="阅读操作"]')!;
+    const more = toolbar.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!;
+    expect(Array.from(toolbar.querySelectorAll("button"), button => button.ariaLabel)).toEqual([
+      "帖内查找", "收藏主帖", "更多操作",
+    ]);
+    expect(el.querySelector('button[aria-label="返回列表"]')).not.toBeNull();
+    expect(el.querySelector('button[aria-label="关闭当前帖子"]')).not.toBeNull();
+    await act(async () => more.click());
+    const menu = el.querySelector('[data-reader-popover="more"]')!;
+    expect(menu.contains(document.activeElement)).toBe(true);
+    for (const label of ["正文目录", "沉浸阅读", "沉浸阅读排版设置", "AI 话题总结", "刷新当前话题", "固定帖子到侧边栏"]) {
+      expect(menu.querySelectorAll('button[aria-label="' + label + '"]')).toHaveLength(1);
+    }
+    await act(async () => menu.querySelector<HTMLButtonElement>('button[aria-label="正文目录"]')!.click());
+    expect(menu.isConnected).toBe(false);
+    expect(document.activeElement).toBe(el.querySelector('button[aria-label="关闭正文目录"]'));
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(more);
+    await act(async () => more.click());
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="固定帖子到侧边栏"]')!.click());
+    expect(onTogglePin).toHaveBeenCalledTimes(1);
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+  });
+});
+
 describe("desktop-tauri v1.1.75-beta.4 reader UX parity", () => {
   it("expands top-bar title, smoothly retreats right actions capsule, and collapses on second click or Escape", async () => {
     const onCloseTopic = vi.fn();

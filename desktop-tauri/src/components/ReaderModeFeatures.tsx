@@ -21,6 +21,7 @@ import type {
   TopicSummary,
 } from "../lib/types";
 import { LinDoIcons } from "./LinDoIcons";
+import { useReaderDialogFocus } from "./reader/useReaderPanels";
 import { AvatarWithFlair } from "../screens/sharedUi";
 
 export const READER_FONT_OPTIONS: ReadonlyArray<{
@@ -560,6 +561,7 @@ export const ImmersiveReaderTypographyPopover: React.FC<{
   onExitImmersive,
   onClose,
 }) => {
+  const dialogRef = useReaderDialogFocus();
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -586,14 +588,19 @@ export const ImmersiveReaderTypographyPopover: React.FC<{
       }}
     >
       <div
+        ref={dialogRef}
+        data-reader-popover="typography"
         role="dialog"
+        aria-modal="true"
         aria-label="沉浸阅读排版设置"
         data-testid="immersive-typography-popover"
         onMouseDown={(e) => e.stopPropagation()}
         className="fixed z-50 w-[308px] max-w-[calc(100vw-24px)] rounded-2xl p-3.5 shadow-2xl select-none"
         style={{
           top: `${topPx}px`,
-          right: `${rightPx}px`,
+          right: `min(${rightPx}px, max(12px, 100vw - 320px))`,
+          maxHeight: `calc(100vh - ${topPx + 12}px)`,
+          overflowY: "auto",
           height: "auto",
           backgroundColor: "var(--card-surface)",
           border: "0.5px solid var(--hairline)",
@@ -607,6 +614,7 @@ export const ImmersiveReaderTypographyPopover: React.FC<{
           </div>
           <button
             type="button"
+            autoFocus
             aria-label="关闭排版设置"
             onClick={onClose}
             className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-full cursor-pointer"

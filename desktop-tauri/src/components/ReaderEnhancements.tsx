@@ -20,6 +20,7 @@ import {
 import { prepareCookedHtml } from "../lib/cooked";
 import { isImeComposingEvent } from "../lib/imeGuard";
 import { useImeSearchInput } from "../lib/imeSearch";
+import { useReaderDialogFocus } from "./reader/useReaderPanels";
 import { formatRelativeTime } from "../lib/palette";
 
 const REACTION_EMOJI_MAP: Record<string, string> = {
@@ -410,6 +411,7 @@ export const BookmarkReminderModal: React.FC<{
   onClose,
 }) => {
   const initialParsed = useMemo(() => parseBookmarkName(initialName), [initialName]);
+  const dialogRef = useReaderDialogFocus();
   const [tags, setTags] = useState<string[]>(() => initialParsed.tags);
   const [tagDraft, setTagDraft] = useState("");
   const [note, setNote] = useState(() => initialParsed.note);
@@ -583,6 +585,8 @@ export const BookmarkReminderModal: React.FC<{
 
   const overlay = (
     <div
+      ref={dialogRef}
+      data-reader-popover="bookmark"
       role="dialog"
       aria-modal="true"
       aria-label={modalTitle}
@@ -605,6 +609,7 @@ export const BookmarkReminderModal: React.FC<{
           </span>
           <button
             type="button"
+            aria-label="关闭书签设置"
             onClick={onClose}
             className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
             style={{ color: "var(--ink-secondary)" }}
@@ -1167,7 +1172,8 @@ export const InTopicFindBar: React.FC<{
   return (
     <div
       data-in-topic-find="1"
-      className="absolute right-5 top-[52px] z-30 flex items-center gap-1.5 rounded-xl px-3 py-1.5 shadow-2xl"
+      data-reader-popover="find"
+      className="absolute right-5 top-[52px] z-30 flex max-w-[calc(100%-32px)] items-center gap-1.5 rounded-xl px-3 py-1.5 shadow-2xl"
       style={{
         backgroundColor: "var(--card-surface)",
         border: "0.5px solid var(--hairline)",
@@ -1177,6 +1183,7 @@ export const InTopicFindBar: React.FC<{
       <input
         ref={inputRef}
         type="text"
+        aria-label="在当前话题内查找"
         {...queryInput.inputProps}
         onKeyDown={(e) => {
           if (isImeComposingEvent(e)) return;
@@ -1189,7 +1196,7 @@ export const InTopicFindBar: React.FC<{
           }
         }}
         placeholder="在当前话题内查找..."
-        className="w-44 bg-transparent text-[12.5px] outline-none"
+        className="w-44 min-w-0 bg-transparent text-[12.5px] outline-none"
         style={{ color: "var(--ink-primary)" }}
       />
       <span className="min-w-[42px] text-right text-[11px] tabular-nums" style={{ color: "var(--ink-tertiary)" }}>
@@ -1200,6 +1207,7 @@ export const InTopicFindBar: React.FC<{
         disabled={count === 0}
         onClick={() => focusHit(activeIdx - 1)}
         title="上一个 (Shift+Enter)"
+        aria-label="上一个匹配项"
         className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-md disabled:opacity-35"
         style={{ color: "var(--ink-secondary)" }}
       >
@@ -1210,6 +1218,7 @@ export const InTopicFindBar: React.FC<{
         disabled={count === 0}
         onClick={() => focusHit(activeIdx + 1)}
         title="下一个 (Enter)"
+        aria-label="下一个匹配项"
         className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-md disabled:opacity-35"
         style={{ color: "var(--ink-secondary)" }}
       >
@@ -1219,6 +1228,7 @@ export const InTopicFindBar: React.FC<{
         type="button"
         onClick={onClose}
         title="关闭 (Esc)"
+        aria-label="关闭帖内查找"
         className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-md"
         style={{ color: "var(--ink-tertiary)" }}
       >
@@ -1265,26 +1275,28 @@ export const TopicTocPopover: React.FC<{
 }> = ({ headings, onSelect, onClose }) => {
   return (
     <div
+      data-reader-popover="toc"
       className="absolute right-5 top-[52px] z-30 flex max-h-[60vh] w-[268px] flex-col overflow-hidden rounded-xl shadow-2xl"
       style={{
         backgroundColor: "var(--card-surface)",
         border: "0.5px solid var(--hairline)",
       }}
     >
-      <div className="lindo-hairline-b flex items-center justify-between px-3.5 py-2">
+      <div className="lindo-hairline-b flex shrink-0 items-center justify-between px-3.5 py-1.5">
         <span className="text-[12px] font-semibold" style={{ color: "var(--ink-primary)" }}>
           正文目录（{headings.length}）
         </span>
         <button
           type="button"
+          aria-label="关闭正文目录"
           onClick={onClose}
-          className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-full"
+          className="lindo-interactive -mr-1.5 flex h-8 w-8 items-center justify-center rounded-full"
           style={{ color: "var(--ink-tertiary)" }}
         >
-          <LinDoIcons.Close size={13} />
+          <LinDoIcons.Close size={14} />
         </button>
       </div>
-      <div className="lindo-scroll flex-1 py-1.5 px-1.5 space-y-0.5">
+      <div className="lindo-scroll min-h-0 flex-1 overflow-y-auto py-1.5 px-1.5 space-y-0.5">
         {headings.map((h) => (
           <button
             key={`${h.index}_${h.text}`}

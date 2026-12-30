@@ -183,7 +183,11 @@ const TAURI_MOCK_INIT_SCRIPT = `(() => {
       created_at: "2026-12-20T05:45:00.000Z",
     },
   ];
-  const preferences = { appearance: "light", autoOpenFirstTopic: false, enableAnimations: false };
+  const preferences = {
+    appearance: "light", autoOpenFirstTopic: false, enableAnimations: false,
+    enhanceReading: location.search === "?enhanced",
+  };
+  if (preferences.enhanceReading) topics[0].title += " · Windows、macOS 和 Linux 小窗口的长标题与悬停提示";
   let callbackId = 0;
 
   function mockResponse(url) {
@@ -379,6 +383,23 @@ const TAURI_MOCK_INIT_SCRIPT = `(() => {
         if (op === "fetch_topic_feed" || op === "fetch_custom_range_top_topics" || op === "fetch_read_history_topics") {
           return { topics: camelTopics, hasMore: false, nextCursor: null };
         }
+        if (op === "fetch_nested_topic_tree") {
+          const id = Number(params.topicId);
+          const meta = camelTopics.find((item) => item.id === id) || { ...camelTopics[0], id, title: "话题 #" + id };
+          const cooked = id === 711
+            ? "<h2>布局</h2>" + camelPosts[0].cooked + "<h2>视口尺寸</h2><p>宽屏和窄屏均需检查。</p>" +
+              "<p><a href='/t/712'>查看积分入口</a> · <a href='/t/711/2'>查看回复</a></p>" +
+              "<h2>操作按钮</h2><p>右上角可以切换阅读模式。</p>" + camelPosts[0].cooked.repeat(6)
+            : "<p>已打开目标话题。</p>";
+          return {
+            kind: "nested", meta,
+            opPost: { ...camelPosts[0], topicId: id, cooked },
+            roots: id === 711 ? [{ ...camelPosts[1], topicId: id, children: [] }] : [], hasMoreRoots: false, page: 0,
+          };
+        }
+        if (op === "fetch_topic_ai_summary") {
+          return { summary: "这是一段用于短窗口裁切校验的 AI 话题总结内容。\\n".repeat(18) };
+        }
         if (op === "fetch_topic_detail") {
           const tid = Number(params.topicId || 711);
           const t = camelTopics.find((item) => item.id === tid) || camelTopics[0];
@@ -394,6 +415,7 @@ const TAURI_MOCK_INIT_SCRIPT = `(() => {
             categoryId: t.categoryId,
             tags: t.tags,
             canCreatePost: true,
+            summarizable: preferences.enhanceReading,
             createdBy: t.originalPoster,
             stream: detailPosts.map((p) => p.id),
             posts: detailPosts,
@@ -697,6 +719,14 @@ async function clickNav(send, label) {
   }
   await evalJs(send, "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
   await sleep(180);
+}
+
+// CDP drives native focus navigation. DOM-dispatched KeyboardEvents skip the browser's Tab action.
+async function pressKey(send, key, { shift = false } = {}) {
+  const windowsVirtualKeyCode = { Tab: 9, Escape: 27 }[key];
+  for (const type of ["rawKeyDown", "keyUp"]) {
+    await send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode, modifiers: shift ? 8 : 0 });
+  }
 }
 
 /**
@@ -1274,6 +1304,184 @@ async function runSurfaceMatrix(send, port) {
     );
     await sleep(180);
   }
+
+  // Headless Chrome can start unfocused. Keep the window focused for keyboard trap checks.
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await setViewport(send, 1280, 820);
+  await send("Page.navigate", { url: `http://127.0.0.1:${port}/index.html?enhanced` });
+  await waitForSelector(send, `document.querySelector('[data-topic-id="711"]')`, "enhanced home feed");
+  await evalJs(send, `document.querySelector('[data-topic-id="711"]').click()`);
+  const reader = 'document.querySelector("[data-enhanced-reading-dialog]")';
+  const toolbar = `${reader}?.querySelector('[role="toolbar"]')`;
+  const first = `${toolbar}?.querySelector('[aria-label="正文目录"]')`;
+  const last = `${reader}?.querySelector('footer [aria-label="打开原贴"]')`;
+  await waitForSelector(send, `${first} && ${last}`, "enhanced reader header and footer");
+  await evalJs(send, `${last}.focus()`);
+  await pressKey(send, "Tab");
+  await waitForSelector(send, `document.activeElement === ${first}`, "Tab wraps from footer to header");
+  await pressKey(send, "Tab", { shift: true });
+  await waitForSelector(send, `document.activeElement === ${last}`, "Shift+Tab wraps from header to footer");
+  console.log("[ui-layout] PASS enhanced reader keyboard focus loop");
+
+  // A real mouse press runs the browser's default focus action after pointerdown.
+  await evalJs(send, `${first}.click()`);
+  const outlineClose = `${reader}.querySelector('[aria-label="关闭正文目录"]')`;
+  await waitForSelector(send, `document.activeElement === ${outlineClose}`, "focus inside the outline");
+  const point = await evalJs(send, `(() => {
+    const r = ${reader}.querySelector('[data-enhanced-cooked-floor="1"]').getBoundingClientRect();
+    return { x: r.left + 12, y: r.top + 12 };
+  })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+  }
+  await waitForSelector(send, `!${outlineClose} && document.activeElement === ${first}`, "outside click returns focus to outline trigger");
+
+  // Exercise the largest enhanced toolbar (TOC + summary + Aa) across wide, 640-760px mid, and 420px narrow viewports.
+  const more = `${reader}.querySelector('[data-testid="enhanced-reader-more-toolbar"]')`;
+  const openMore = async () => {
+    await evalJs(send, `${toolbar}.querySelector('[aria-label="更多操作"]').click()`);
+    await waitForSelector(send, `${more}?.innerText.includes("浏览器打开")`, "enhanced link actions");
+  };
+  const nonImmersiveTitlePx = await evalJs(send, `parseFloat(getComputedStyle(${reader}.querySelector('header h2')).fontSize)`);
+  await evalJs(send, `${toolbar}.querySelector('[aria-label="沉浸阅读"]').click()`);
+  const immersiveTitlePx = await evalJs(send, `parseFloat(getComputedStyle(${reader}.querySelector('header h2')).fontSize)`);
+  if (Math.abs(immersiveTitlePx - nonImmersiveTitlePx) > 0.5) {
+    throw new Error(`Immersive mode unexpectedly enlarged fixed modal header h2 (${nonImmersiveTitlePx}px -> ${immersiveTitlePx}px)`);
+  }
+  for (const [w, h] of [...viewports, [680, 780]]) {
+    await setViewport(send, w, h);
+    await openMore();
+    const isCompactToolbar = w < 800;
+    const secondary = isCompactToolbar ? more : toolbar;
+    const problem = await evalJs(send, `(() => {
+      const bar = ${toolbar};
+      const secondary = ${secondary};
+      const close = ${reader}.querySelector('[aria-label="关闭增强阅读"]');
+      const title = ${reader}.querySelector('header h2');
+      const bounds = bar.getBoundingClientRect();
+      if (!close || bar.scrollWidth > bar.clientWidth + 1 || bounds.left < 0 || bounds.right > close.getBoundingClientRect().left) {
+        return "toolbar clipped";
+      }
+      if (title.getBoundingClientRect().width < 180) {
+        return "header title squeezed: " + Math.round(title.getBoundingClientRect().width) + "px";
+      }
+      const primary = ["帖内查找", "收藏主帖", "更多操作"];
+      const extra = ["正文目录", "沉浸阅读", "沉浸阅读排版设置", "AI 话题总结", "刷新当前话题", "固定帖子到侧边栏"];
+      const visible = area => [...area.querySelectorAll('button')].filter(b => b.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+      const topButtons = visible(bar);
+      if (secondary !== bar && topButtons.length !== primary.length) return "unexpected primary actions: " + topButtons.map(b => b.ariaLabel);
+      for (const [area, labels] of [[bar, primary], [secondary, extra], [${reader}, ["关闭增强阅读"]]]) {
+        const buttons = visible(area);
+        for (const label of labels) {
+          const button = buttons.find(b => b.ariaLabel === label);
+          if (!button) return "missing action: " + label;
+          const r = button.getBoundingClientRect();
+          if (r.left < 0 || r.right > innerWidth || !button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) {
+            return "unreachable action: " + label;
+          }
+        }
+      }
+      return null;
+    })()`);
+    if (problem) {
+      await savePng(send, `FAIL-enhanced-toolbar-${w}.png`);
+      throw new Error(`Enhanced toolbar at ${w}x${h}: ${problem}`);
+    }
+    allIssues.push(...(await runAuditStep(send, "enhanced-toolbar", w, h)));
+    if (w === 1280 || w === 420) await savePng(send, `desktop-enhanced-toolbar-${w}.png`);
+    await evalJs(send, `${secondary}.querySelector('[aria-label="沉浸阅读排版设置"]').click()`);
+    await waitForSelector(send, `document.querySelector('[data-testid="immersive-typography-popover"]')`, "typography");
+    const inside = await evalJs(send, `(() => {
+      const r = document.querySelector('[data-testid="immersive-typography-popover"]').getBoundingClientRect();
+      return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+    })()`);
+    if (!inside) throw new Error(`Enhanced typography clipped at ${w}x${h}`);
+    await evalJs(send, `document.querySelector('[aria-label="关闭排版设置"]').click()`);
+    const findButton = `${toolbar}.querySelector('[aria-label="帖内查找"]')`;
+    const findInput = `${reader}.querySelector('input[aria-label="在当前话题内查找"]')`;
+    await evalJs(send, `${findButton}.click()`);
+    await waitForSelector(send, `document.activeElement === ${findInput}`, "enhanced find input focused");
+    allIssues.push(...(await runAuditStep(send, "enhanced-find", w, h)));
+    await pressKey(send, "Escape");
+    await waitForSelector(send, `!${findInput} && document.activeElement === ${findButton}`, "Escape returns focus to Find");
+  }
+
+  // Check short-window (420x560) TOC & AI Summary popovers sit flush below header and never clip at bottom.
+  await openMore();
+  await evalJs(send, `${more}.querySelector('[aria-label="沉浸阅读"]').click()`);
+  await waitForSelector(send, `!${more} && ${reader}.dataset.immersiveReader === "false"`, "exit immersive mode from More");
+  await setViewport(send, 420, 560);
+  for (const [label, popoverAttr] of [["正文目录", "toc"], ["AI 话题总结", "summary"]]) {
+    await openMore();
+    await evalJs(send, `${more}.querySelector('[aria-label="${label}"]').click()`);
+    const popSel = `${reader}.querySelector('[data-reader-popover="${popoverAttr}"]')`;
+    await waitForSelector(send, `Boolean(${popSel})`, `${label} popover at 420x560`);
+    const popProblem = await evalJs(send, `(() => {
+      const modalRect = ${reader}.getBoundingClientRect();
+      const headerRect = ${reader}.querySelector('header').getBoundingClientRect();
+      const footerRect = ${reader}.querySelector('footer').getBoundingClientRect();
+      const r = ${popSel}.getBoundingClientRect();
+      if (r.top < headerRect.bottom - 1 || r.top > headerRect.bottom + 20) {
+        return "detached from header: top=" + Math.round(r.top) + " headerBottom=" + Math.round(headerRect.bottom);
+      }
+      if (r.bottom > footerRect.top + 1 || r.bottom > modalRect.bottom - 4 || r.left < 0 || r.right > innerWidth) {
+        return "clipped in short modal: bottom=" + Math.round(r.bottom) + " footerTop=" + Math.round(footerRect.top);
+      }
+      return null;
+    })()`);
+    if (popProblem) throw new Error(`${label} popover geometry failed at 420x560: ${popProblem}`);
+    await pressKey(send, "Escape");
+    await waitForSelector(send, `!${popSel}`, `${label} closed via Escape`);
+  }
+
+  // Check the smaller non-immersive title, including a short window with the wide layout.
+  const info = `${reader}.querySelector('.lindo-enhanced-info')`;
+  const toggle = `${reader}.querySelector('.lindo-enhanced-info-toggle')`;
+  const scroll = `${reader}.querySelector('[data-enhanced-reading-scroll]')`;
+  for (const [w, h, compact] of [[900, 780, false], [900, 600, true], [680, 780, true], [420, 780, true], [420, 560, true]]) {
+    await setViewport(send, w, h);
+    const visible = await evalJs(send, `[${info}.offsetHeight > 0, ${toggle}.offsetHeight > 0]`);
+    if (visible[0] === compact || visible[1] !== compact) throw new Error(`Unexpected topic header at ${w}x${h}`);
+    if (!compact) continue;
+    const titleFits = await evalJs(send, `(() => {
+      const title = ${reader}.querySelector('header h2');
+      const style = getComputedStyle(title);
+      return title.clientWidth > 180 && title.scrollWidth > title.clientWidth &&
+        Math.abs(title.clientHeight - parseFloat(style.lineHeight)) < 1 &&
+        style.overflowX === "hidden" && style.textOverflow === "ellipsis" && title.title === title.textContent;
+    })()`);
+    if (!titleFits) throw new Error(`Expected a single ellipsized title with full hover text at ${w}x${h}`);
+    const before = await evalJs(send, `${scroll}.clientHeight`);
+    await evalJs(send, `${toggle}.click()`);
+    await waitForSelector(send, `${info}.offsetHeight && ${info}.innerText.includes('楼主 @') && ${info}.innerText.includes('#')`, "expanded topic metadata");
+    const saved = before - await evalJs(send, `${scroll}.clientHeight`);
+    if (saved <= 0) throw new Error("Collapsing the topic header did not free reading space");
+    console.log(`[ui-layout] PASS compact header @ ${w}x${h} (+${saved}px)`);
+    await evalJs(send, `${toggle}.click()`);
+    await waitForSelector(send, `!${info}.offsetHeight`, "collapsed topic metadata");
+  }
+  await savePng(send, "desktop-enhanced-compact.png");
+
+  // Return from both a topic and a floor link to the same paragraph of a long first post.
+  for (const [path, back] of [["712", "返回上一话题"], ["711/2", "返回上一位置"]]) {
+    await evalJs(send, `${scroll}.scrollTop = 100`);
+    await waitForSelector(send, `${scroll}.scrollTop === 100`, "source paragraph");
+    await evalJs(send, `${reader}.querySelector('a[href$="/t/${path}"]').click()`);
+    const button = `${reader}.querySelector('[aria-label="${back}"]')`;
+    await waitForSelector(send, `(() => {
+      const back = ${button};
+      if (!back) return false;
+      const r = back.getBoundingClientRect();
+      return r.left >= 0 && r.right <= innerWidth && back.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    })()`, back);
+    if (path === "712") {
+      await waitForSelector(send, `${reader}.innerText.includes('已打开目标话题')`, "linked topic");
+      await savePng(send, "desktop-enhanced-back.png");
+    } else await waitForSelector(send, `${scroll}.scrollTop > 150`, "linked floor");
+    await evalJs(send, `${button}.click()`);
+    await waitForSelector(send, `!${button} && Math.abs(${scroll}.scrollTop - 100) < 2`, "return to source paragraph");
+  }
+  console.log("[ui-layout] PASS enhanced link history and short-window popover geometry");
 
   // Dedicated Lv.1 profile check across 1280 & 420 to prove "Connect 进度" never overflows
   await openProfileFresh(send, port, 1, 1280, 820);

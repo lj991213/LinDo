@@ -35,6 +35,7 @@ export interface EnhancedReplyNode {
 /** 增强阅读弹窗展示所需的话题元信息。 */
 export interface EnhancedTopicMeta {
   title: string;
+  fancyTitle?: string;
   categoryId?: number;
   categoryName?: string;
   tags: string[];
@@ -43,6 +44,8 @@ export interface EnhancedTopicMeta {
   views?: number;
   bookmarked: boolean;
   bookmarkId?: number | null;
+  hasSummary?: boolean;
+  summarizable?: boolean;
   validReactions: string[];
   opUsername?: string;
   lastReadPostNumber?: number | null;
@@ -266,6 +269,12 @@ function buildMeta(
       toTrimmedString(topic?.title) ||
       toTrimmedString(data?.title) ||
       fallbackTitle,
+    fancyTitle:
+      toTrimmedString(m?.fancyTitle) ||
+      toTrimmedString(topic?.fancy_title) ||
+      toTrimmedString(data?.fancy_title) ||
+      toTrimmedString(data?.fancyTitle) ||
+      undefined,
     categoryId,
     categoryName:
       toTrimmedString(m?.categoryName) ||
@@ -278,6 +287,8 @@ function buildMeta(
     views,
     bookmarked,
     bookmarkId,
+    hasSummary: Boolean(m?.hasSummary ?? topic?.has_summary ?? data?.has_summary ?? data?.hasSummary),
+    summarizable: Boolean(m?.summarizable ?? topic?.summarizable ?? data?.summarizable),
     validReactions: normalizeReactionList(
       m?.validReactions ?? topic?.valid_reactions ?? data?.valid_reactions ?? opPost?.reactions?.map((r) => r.id)
     ),

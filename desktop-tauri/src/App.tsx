@@ -143,7 +143,7 @@ import { SideRail } from "./components/SideRail";
 import { HomeFeedPane } from "./components/HomeFeedPane";
 import { TopicReaderPane } from "./components/TopicReaderPane";
 import { ComposerModal } from "./components/ComposerModal";
-import { EnhancedReadingModal } from "./components/EnhancedReadingModal";
+import { EnhancedReadingModal, type EnhancedReadingHandle, type EnhancedReadingSnapshot } from "./components/EnhancedReadingModal";
 import {
   FloatingRefreshButton,
   clampFloatingRefreshYRatio,
@@ -574,11 +574,14 @@ export const App: React.FC = () => {
   } | null>(null);
   // 当前增强阅读弹窗要展示的话题；nonce 用于强制重建弹窗（同一话题再次点击时也能重新加载）。
   // 该状态同时作为阻塞浮层标记，暂停底层快捷键、背景动画、阅读计时等。
+  const enhancedReaderRef = useRef<EnhancedReadingHandle>(null);
   const [enhancedTopic, setEnhancedTopic] = useState<{
     topicId: number;
     targetPostNumber?: number | null;
     title?: string;
     nonce: number;
+    history: EnhancedReadingSnapshot[];
+    restore?: EnhancedReadingSnapshot;
   } | null>(null);
   const [globalNotice, setGlobalNoticeState] = useState<string | null>(null);
   const [globalNoticeNonce, setGlobalNoticeNonce] = useState(0);
@@ -1216,6 +1219,7 @@ export const App: React.FC = () => {
     browserLoginUntil.current = started + (boot.recentBrowserLoginMs ?? 0);
     const username = boot.state.currentUser?.username ?? null;
     if (accountOwner.current !== undefined && accountOwner.current !== username) {
+      setEnhancedTopic(null);
       clearTopicDetailCache();
       resetNotificationReadState();
       setLoginHint("none");
@@ -2632,7 +2636,14 @@ export const App: React.FC = () => {
   const openEnhancedTopic = useCallback(
     (tid: number, title?: string, postNumber?: number | null) => {
       if (!Number.isFinite(tid) || tid <= 0) return;
+      const reader = enhancedReaderRef.current;
+      const from = reader?.capture();
+      if (reader && from?.topicId === tid && postNumber && postNumber > 0) {
+        if (postNumber !== from.position.floor) reader.followFloorLink(postNumber);
+        return;
+      }
       setEnhancedTopic((prev) => ({
+        history: prev && from ? [...prev.history.slice(-15), from] : [],
         topicId: tid,
         title: title?.trim() || undefined,
         targetPostNumber: postNumber ?? null,
@@ -2641,6 +2652,21 @@ export const App: React.FC = () => {
     },
     []
   );
+
+  const goBackEnhancedTopic = useCallback(() => {
+    setEnhancedTopic((current) => {
+      const restore = current?.history.at(-1);
+      if (!current || !restore) return current;
+      return {
+        topicId: restore.topicId,
+        title: restore.title,
+        targetPostNumber: restore.position.floor,
+        nonce: current.nonce + 1,
+        history: current.history.slice(0, -1),
+        restore,
+      };
+    });
+  }, []);
 
   const handleSelectTopicFromHomeWide = useCallback(
     (t: TopicSummary, resumeFloor?: number | null, opts?: { newTab?: boolean }) => {
@@ -3895,7 +3921,7 @@ export const App: React.FC = () => {
           guestTarget.current = undefined;
           setAuthModalStartAdding(false);
           setShowAuthModal(false);
-        } else if (enhancedTopic) setEnhancedTopic(null); // 按 Esc 关闭增强阅读弹窗
+        } // 增强阅读自行按层处理 Esc，避免越过查找或书签浮层。
       }
     };
     const tryHandleMouseSideBack = (target: EventTarget | null): boolean => {
@@ -6512,7 +6538,7 @@ export const App: React.FC = () => {
           onStartChat={inspectedUserHideChat ? undefined : handleStartDirectChat}
           onOpenTopic={(tid, title, floor) => {
             // 用户名片内打开话题：开启增强阅读时关闭名片并改用增强阅读弹窗。
-            if (preferencesRef.current.enhanceReading === true) {
+            if (enhancedTopic || preferencesRef.current.enhanceReading === true) {
               setInspectedUsername(null);
               openEnhancedTopic(tid, title, floor ?? 0);
               return;
@@ -6644,6 +6670,9 @@ export const App: React.FC = () => {
         <EnhancedReadingModal
           key={`${enhancedTopic.topicId}:${enhancedTopic.nonce}`}
           topicId={enhancedTopic.topicId}
+          readerRef={enhancedReaderRef}
+          restore={enhancedTopic.restore}
+          onBack={enhancedTopic.history.length ? goBackEnhancedTopic : undefined}
           initialPostNumber={enhancedTopic.targetPostNumber ?? null}
           rememberedFloor={
             preferences.rememberReadingFloor !== false
@@ -6667,6 +6696,18 @@ export const App: React.FC = () => {
             openTopicById(tid, title, floor ?? undefined, false);
           }}
           onFloorSeen={handleFloorSeen}
+          defaultImmersiveReader={preferences.defaultImmersiveReader}
+          quickSilentBookmark={preferences.quickSilentBookmark}
+          readerFontFamily={preferences.readerFontFamily}
+          readerFontStep={preferences.readerFontStep}
+          readerWidthMode={preferences.readerWidthMode}
+          readerPaperMode={preferences.readerPaperMode}
+          onUpdateReaderTypography={handleUpdateReaderTypography}
+          isPinned={pinnedTopicIdSet.has(enhancedTopic.topicId)}
+          onTogglePin={(meta, op) => togglePinTopic(
+            { id: enhancedTopic.topicId, ...meta },
+            { ...meta, opUsername: op.username || meta.opUsername || "", posts: [op] }
+          )}
           onRequestGuestLogin={requestGuestLogin}
         />
       )}

@@ -788,6 +788,7 @@ describe("Desktop enhanced reading integration", () => {
 
     // 记录偏好保存请求，用于断言开关值确实持久化为 enhanceReading=true。
     const savedPrefsLog: any[] = [];
+    const savedPins: any[][] = [];
     const topicSummary = {
       id: 777,
       title: "增强阅读测试话题",
@@ -891,6 +892,10 @@ describe("Desktop enhanced reading integration", () => {
               preferences: { autoOpenFirstTopic: false, enhanceReading: false },
             },
           };
+        }
+        if (cmd === "save_pinned_topics") {
+          savedPins.push(args.topics);
+          return {};
         }
         if (cmd === "save_preferences") {
           savedPrefsLog.push(args?.preferences);
@@ -1045,6 +1050,35 @@ describe("Desktop enhanced reading integration", () => {
     expect(modal!.textContent).toContain("第一条评论内容");
     expect(topicRow()).toBeTruthy();
 
+    const toolbar = modal!.querySelector<HTMLElement>('header [role="toolbar"]')!;
+    await click(toolbar.querySelector('[title="固定到侧边栏"]'));
+    expect(savedPins.at(-1)).toMatchObject([{
+      topicId: 777, title: topicSummary.title, categoryName: "开发调优", tags: ["测试"],
+      authorUsername: nestedTree.opPost.username,
+    }]);
+    await click(toolbar.querySelector('[title="取消固定"]'));
+    expect(savedPins.at(-1)).toEqual([]);
+    await click(toolbar.querySelector('[title="更多操作"]'));
+    expect(modal!.textContent).toContain("复制链接");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(modal!.isConnected).toBe(true);
+    expect(modal!.textContent).not.toContain("复制链接");
+    await click(toolbar.querySelector('[title="收藏主帖"]'));
+    expect(document.querySelector('[aria-label="添加书签"]')).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector('[aria-label="添加书签"]')).toBeNull();
+    expect(modal!.isConnected).toBe(true);
+    await click(modal!.querySelector('[data-enhanced-footer="bookmark"]'));
+    expect(document.querySelector('[aria-label="添加书签"]')).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector('[aria-label="添加书签"]')).toBeNull();
+
     await click(modal!.querySelector('[aria-label="关闭增强阅读"]'));
     expect(document.body.querySelector('[data-enhanced-reading-modal="true"]')).toBeNull();
 
@@ -1058,6 +1092,430 @@ describe("Desktop enhanced reading integration", () => {
       await wait(60);
     });
     expect(document.body.querySelector('[data-enhanced-reading-modal="true"]')).toBeNull();
+  });
+
+  it("preserves rememberedFloor on bare linked topics and goes back through linked topics and floors", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    mockWindows("main");
+    const currentUser = { userId: 42, id: 42, username: "reader", displayName: "Reader", trustLevel: 3 };
+    const visits: number[] = [];
+    const previousScroll = HTMLElement.prototype.scrollIntoView;
+    const scrolled: string[] = [];
+    HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this.dataset.enhancedFloor ?? ""); };
+    mockIPC((cmd, args: any) => {
+      if (cmd === "bootstrap_state") return {
+        platform: "macos", isAuthorized: true,
+        state: {
+          currentUser,
+          preferences: { autoOpenFirstTopic: false, enhanceReading: true, rememberReadingFloor: true },
+          lastViewedFloorsByOwner: { reader: "3426280:4" },
+        },
+      };
+      if (cmd !== "discourse_call") return {};
+      const { op, params } = args;
+      if (op === "fetch_current_session") return { authenticated: true, currentUser };
+      if (op === "fetch_site_categories") return { source: "site", categories: [], rawRoot: {} };
+      if (op === "fetch_topic_feed") return {
+        topics: [{
+          id: 3426279, title: "话题 3426279", slug: "topic-3426279", postsCount: 12, replyCount: 11,
+          views: 120, likeCount: 8, highestPostNumber: 12, categoryId: 4, tags: ["测试"],
+          createdAt: "2026-12-20T05:00:00.000Z", lastPostedAt: "2026-12-20T06:00:00.000Z",
+          originalPoster: { userId: 42, username: "reader", name: "Reader", avatarTemplate: "" },
+        }],
+        hasMore: false,
+      };
+      if (op === "fetch_notifications_page") return { items: [] };
+      if (op === "fetch_chat_channels") return { rawRoot: { direct_message_channels: [], public_channels: [] } };
+      if (op === "fetch_nested_topic_tree" || op === "fetch_topic_detail") {
+        const id = params.topicId;
+        const data = makeEnhancedFloorTopicPayload();
+        data.meta.title = "话题 " + id;
+        data.opPost.topicId = id;
+        data.opPost.cooked = '<p><a href="https://linux.do/t/' + id + '/3">跳到三楼</a></p>';
+        data.roots.forEach((post) => { post.topicId = id; });
+        data.roots[1].cooked = '<p><a href="/t/topic/' + (id + 1) + '">查看下一篇无显式楼层</a></p>';
+        data.roots[2].cooked = '<p><a href="/t/topic/' + (id + 1) + '/3">查看再下一篇指定三楼</a></p>';
+        if (op === "fetch_topic_detail") return {
+          ...data.meta,
+          id,
+          fancyTitle: "话题 " + id + " :rocket:",
+          hasSummary: true,
+          stream: [101, ...data.roots.map((p) => p.id)],
+          posts: [data.opPost, ...data.roots],
+        };
+        visits.push(id);
+        return data;
+      }
+      return {};
+    }, { shouldMockEvents: true });
+    const dialog = () => document.querySelector<HTMLElement>("[data-enhanced-reading-dialog]")!;
+    const click = async (selector: string) => {
+      const control = dialog().querySelector<HTMLElement>(selector);
+      expect(control, selector).toBeTruthy();
+      await act(async () => { control!.click(); });
+    };
+    const settle = async () => act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    });
+    try {
+      host = document.body.appendChild(document.createElement("div"));
+      root = createRoot(host);
+      await act(async () => { root!.render(React.createElement(App)); });
+      await settle();
+      const feedRow = document.querySelector<HTMLElement>('[data-topic-id="3426279"]');
+      expect(feedRow).toBeTruthy();
+      await act(async () => { feedRow!.click(); });
+      await settle();
+      expect(dialog().querySelector("h2")?.classList.contains("lindo-topic-headline")).toBe(false);
+      expect(dialog().querySelector("h2")?.textContent).toContain("话题 3426279");
+      expect(dialog().querySelector('[aria-label="AI 话题总结"]')).toBeTruthy();
+      expect(dialog().querySelector('[aria-label="返回上一话题"]')).toBeNull();
+      await click('[data-enhanced-floor="1"] a');
+      expect(scrolled.at(-1)).toBe("3");
+      await click('[data-enhanced-footer="reply"]');
+      const draft = dialog().querySelector<HTMLTextAreaElement>("textarea")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "返回后继续写");
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      // Bare topic link without explicit floor restores topic 3426280's rememberedFloor (#4) instead of forcing #1.
+      await click('[data-enhanced-floor="3"] a');
+      await settle();
+      expect(dialog().querySelector("h2")?.textContent).toContain("话题 3426280");
+      expect(scrolled.at(-1)).toBe("4");
+      await click('[data-enhanced-floor="4"] a');
+      await settle();
+      expect(dialog().querySelector("h2")?.textContent).toContain("话题 3426281");
+      expect(scrolled.at(-1)).toBe("3");
+      await click('[aria-label="返回上一话题"]');
+      await settle();
+      expect(dialog().querySelector("h2")?.textContent).toContain("话题 3426280");
+      await click('[aria-label="返回上一话题"]');
+      await settle();
+      expect(dialog().querySelector("h2")?.textContent).toContain("话题 3426279");
+      expect(scrolled.at(-1)).toBe("3");
+      expect(dialog().querySelector("textarea")?.value).toBe("返回后继续写");
+      await click('[aria-label="返回上一位置"]');
+      expect(scrolled.at(-1)).toBe("1");
+      expect(dialog().querySelector('[aria-label^="返回上一"]')).toBeNull();
+      expect(visits).toEqual([3426279, 3426280, 3426281, 3426280, 3426279]);
+      await click('[aria-label="关闭增强阅读"]');
+      expect(dialog()).toBeNull();
+    } finally {
+      if (previousScroll) HTMLElement.prototype.scrollIntoView = previousScroll;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
+  async function openReader(overrides: Partial<React.ComponentProps<typeof EnhancedReadingModal>> = {}) {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const props = {
+      topicId: 777, isAuthorized: true, onClose: vi.fn(), onOpenImageLightbox: vi.fn(),
+      onInspectUser: vi.fn(), onOpenInAppUrl: vi.fn(), onRequestGuestLogin: vi.fn(),
+      onOpenNativeTopic: vi.fn(), onUpdateReaderTypography: vi.fn(), ...overrides,
+    };
+    await act(async () => { root!.render(React.createElement(EnhancedReadingModal, props)); });
+    const dialog = document.querySelector<HTMLElement>('[data-enhanced-reading-dialog]')!;
+    const button = (label: string) => Array.from(dialog.querySelectorAll<HTMLButtonElement>("header button"))
+      .find((el) => el.title === label || el.getAttribute("aria-label") === label)!;
+    const click = async (el: HTMLElement) => act(async () => { el.click(); });
+    const byText = (scope: Element, label: string) => Array.from(scope.querySelectorAll("button"))
+      .find((el) => el.textContent?.trim() === label)!;
+    return { props, dialog, button, click, byText };
+  }
+
+  const pointerDown = (target: Element) => act(async () => {
+    target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+  });
+
+  it("wraps Tab in both directions and yields keyboard focus to a higher dialog", async () => {
+    mockIPC((cmd, args: any) => cmd === "discourse_call" && args.op === "fetch_nested_topic_tree" ? makeEnhancedFloorTopicPayload() : {});
+    const { dialog, button } = await openReader({ onBack: vi.fn() });
+    const first = button("返回上一话题");
+    const last = dialog.querySelector<HTMLButtonElement>('[aria-label="打开原贴"]')!;
+    const tab = (shiftKey = false) => {
+      const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+      document.activeElement!.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    last.focus();
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(first);
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(last);
+
+    const overlay = document.body.appendChild(document.createElement("div"));
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    try {
+      const input = overlay.appendChild(document.createElement("input"));
+      input.focus();
+      expect(tab()).toBe(false);
+      expect(document.activeElement).toBe(input);
+    } finally {
+      overlay.remove();
+    }
+    first.focus();
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(last);
+  });
+
+  it("focuses the outline, keeps inside presses open and restores focus on outside press or toggle", async () => {
+    const data = makeEnhancedFloorTopicPayload();
+    data.opPost.cooked = "<h2>概览</h2><h2>开始</h2><h2>进阶</h2>";
+    mockIPC((cmd, args: any) => cmd === "discourse_call" && args.op === "fetch_nested_topic_tree" ? data : {});
+    const { dialog, button, click } = await openReader();
+    const trigger = button("正文目录");
+    await click(trigger);
+    const close = dialog.querySelector<HTMLButtonElement>('[aria-label="关闭正文目录"]')!;
+    expect(document.activeElement).toBe(close);
+    await pointerDown(close);
+    expect(close.isConnected).toBe(true);
+    await pointerDown(dialog.querySelector('[data-enhanced-floor="1"]')!);
+    expect(close.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    await click(trigger);
+    await pointerDown(trigger);
+    await click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("clears find highlights and the query on outside press and returns focus to Find", async () => {
+    mockIPC((cmd, args: any) => cmd === "discourse_call" && args.op === "fetch_nested_topic_tree" ? makeEnhancedFloorTopicPayload() : {});
+    const { dialog, button, click } = await openReader();
+    const trigger = button("帖内查找");
+    const input = () => dialog.querySelector<HTMLInputElement>('input[aria-label="在当前话题内查找"]')!;
+    const previousScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      await click(trigger);
+      expect(document.activeElement).toBe(input());
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), "楼内容");
+        input().dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
+      const next = dialog.querySelector<HTMLButtonElement>('[aria-label="下一个匹配项"]')!;
+      await pointerDown(next);
+      await click(next);
+      expect(dialog.querySelector('[data-enhanced-floor="3"] mark.is-active')).not.toBeNull();
+      await click(dialog.querySelector<HTMLButtonElement>('[aria-label="上一个匹配项"]')!);
+      await pointerDown(dialog.querySelector('[data-enhanced-floor="2"] mark.is-active')!);
+      expect(dialog.querySelector("mark.lindo-find-hit")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      await click(trigger);
+      expect(input().value).toBe("");
+      await click(dialog.querySelector<HTMLButtonElement>('[aria-label="关闭帖内查找"]')!);
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      if (previousScroll) HTMLElement.prototype.scrollIntoView = previousScroll;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
+  it("returns from a heading and a #post link via keyboard without dismissing the dialog", async () => {
+    const data = makeEnhancedFloorTopicPayload();
+    data.opPost.cooked = '<p><a href="#end">末节</a><a href="#post_5">五楼</a></p><h2 id="end">结语</h2>';
+    mockIPC((cmd, args: any) => cmd === "discourse_call" && args.op === "fetch_nested_topic_tree" ? data : {});
+    const { dialog, click, props } = await openReader();
+    const scrolled: string[] = [];
+    const previousScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this.dataset.enhancedFloor || this.id); };
+    try {
+      for (const href of ["#end", "#post_5"]) {
+        await click(dialog.querySelector<HTMLElement>('a[href="' + href + '"]')!);
+        expect(dialog.querySelector('[aria-label="返回上一位置"]')).toBeTruthy();
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "[", code: "BracketLeft", ctrlKey: true }));
+        });
+        expect(dialog.querySelector('[aria-label="返回上一位置"]')).toBeNull();
+      }
+      expect(scrolled).toEqual(["end", "1", "5", "1"]);
+      expect(props.onClose).not.toHaveBeenCalled();
+    } finally {
+      if (previousScroll) HTMLElement.prototype.scrollIntoView = previousScroll;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
+  it("uses the current enhanced topic for links and login, and scopes immersive mode, find and Escape to the dialog", async () => {
+    mockWindows("main");
+    const openUrl = vi.fn();
+    mockIPC((cmd, args: any) => {
+      if (cmd === "plugin:opener|open_url") openUrl(args.url);
+      if (cmd === "discourse_call" && args.op === "fetch_nested_topic_tree") return makeEnhancedFloorTopicPayload();
+      return {};
+    }, { shouldMockEvents: true });
+    const { dialog, button, click, byText, props } = await openReader({ isAuthorized: false });
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const previousScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    const key = (init: KeyboardEventInit) => act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    });
+    try {
+      await click(button("沉浸阅读"));
+      expect(dialog.dataset.immersiveReader).toBe("true");
+      expect(dialog.querySelector("footer")).toBeNull();
+      await click(button("沉浸阅读排版设置"));
+      const typography = document.querySelector('[data-testid="immersive-typography-popover"]')!;
+      await click(byText(typography, "衬线阅读"));
+      await click(byText(typography, "A+"));
+      expect(props.onUpdateReaderTypography).toHaveBeenCalledWith({ readerFontStep: 1 });
+      expect(dialog.dataset.readerFont).toBe("serif");
+      await key({ key: "Escape" });
+      expect(typography.isConnected).toBe(false);
+      await key({ key: "r", code: "KeyR", ctrlKey: true, altKey: true });
+      expect(dialog.dataset.immersiveReader).toBe("false");
+      await key({ key: "f", code: "KeyF", metaKey: true });
+      const input = dialog.querySelector<HTMLInputElement>("[data-in-topic-find] input")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "第 3 楼内容");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
+      expect(dialog.querySelector('[data-enhanced-floor="3"] mark.is-active')?.textContent).toBe("第 3 楼内容");
+      await key({ key: "Escape" });
+      expect(dialog.querySelector("mark.is-active")).toBeNull();
+      expect(props.onClose).not.toHaveBeenCalled();
+      await click(button("收藏主帖"));
+      expect(props.onRequestGuestLogin).toHaveBeenCalledWith("登录后收藏话题", expect.any(String));
+      await click(button("更多操作"));
+      const more = () => dialog.querySelector('[data-testid="enhanced-reader-more-toolbar"]')!;
+      await click(byText(more(), "复制链接"));
+      expect(writeText).toHaveBeenCalledWith("https://linux.do/t/topic/777");
+      await click(byText(more(), "浏览器打开"));
+      expect(openUrl).toHaveBeenCalledWith("https://linux.do/t/topic/777");
+      await click(button("更多操作"));
+      await click(byText(more(), "打开原贴"));
+      expect(props.onOpenNativeTopic).toHaveBeenCalledWith(777, "增强阅读测试话题", 1);
+    } finally {
+      if (previousScroll) HTMLElement.prototype.scrollIntoView = previousScroll;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("saves the main post bookmark, keeps both buttons in sync and preserves drafts across refresh and retry", async () => {
+    mockWindows("main");
+    let requests = 0;
+    const saves = vi.fn();
+    const deletes = vi.fn();
+    mockIPC((cmd, args: any) => {
+      if (cmd !== "discourse_call") return {};
+      if (args.op === "fetch_nested_topic_tree") {
+        const data = makeEnhancedFloorTopicPayload();
+        requests++;
+        if (requests === 2) throw new Error("暂时离线");
+        if (requests === 3) data.opPost.cooked = "<p>主楼更新成功</p>";
+        return data;
+      }
+      if (args.op === "save_bookmark") { saves(args.params); return { id: 908 }; }
+      if (args.op === "delete_bookmark") deletes(args.params);
+      return {};
+    }, { shouldMockEvents: true });
+    const { dialog, button, click, byText } = await openReader();
+    await click(button("收藏主帖"));
+    await click(byText(document.body, "保存书签"));
+    expect(saves).toHaveBeenCalledWith(expect.objectContaining({ bookmarkableId: 101, bookmarkableType: "Post" }));
+    expect(button("编辑主帖书签").getAttribute("aria-pressed")).toBe("true");
+    const footer = dialog.querySelector<HTMLButtonElement>('[data-enhanced-footer="bookmark"]')!;
+    expect(footer.getAttribute("aria-pressed")).toBe("true");
+    expect(footer.getAttribute("aria-label")).toBe("编辑主帖书签");
+    await click(footer);
+    await click(byText(document.body, "移除书签"));
+    expect(deletes).toHaveBeenCalledWith(expect.objectContaining({ bookmarkId: 908 }));
+    expect(button("收藏主帖").getAttribute("aria-pressed")).toBe("false");
+    await click(dialog.querySelector<HTMLButtonElement>('[data-enhanced-footer="reply"]')!);
+    const draft = () => dialog.querySelector<HTMLTextAreaElement>("[data-enhanced-reply-composer] textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft(), "保留我的回复");
+      draft().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(button("刷新当前话题"));
+    expect(dialog.textContent).toContain("刷新当前话题失败");
+    expect(dialog.textContent).toContain("主楼增强阅读内容");
+    expect(draft().value).toBe("保留我的回复");
+    await click(button("刷新当前话题"));
+    expect(requests).toBe(3);
+    expect(dialog.textContent).toContain("主楼更新成功");
+    expect(draft().value).toBe("保留我的回复");
+  });
+
+  it("keeps the active reply on refresh and uses quick bookmark on the first post even when reading a reply", async () => {
+    mockWindows("main");
+    const payload = makeEnhancedFloorTopicPayload();
+    const targets: number[] = [];
+    const saved: number[] = [];
+    const removed: number[] = [];
+    mockIPC((cmd, args: any) => {
+      if (cmd !== "discourse_call") return {};
+      if (args.op === "fetch_nested_topic_tree") return payload;
+      if (args.op === "fetch_topic_detail") {
+        targets.push(args.params.targetPostNumber);
+        return {
+          id: 777, title: payload.meta.title, postsCount: 12, highestPostNumber: 12,
+          stream: [101, ...payload.roots.map((post) => post.id)], posts: [payload.roots[3]],
+          hasSummary: true,
+        };
+      }
+      if (args.op === "fetch_topic_ai_summary") return { summary: "摘要内容" };
+      if (args.op === "save_bookmark") {
+        saved.push(args.params.bookmarkableId);
+        return { id: 990 };
+      }
+      if (args.op === "delete_bookmark") removed.push(args.params.bookmarkId);
+      return {};
+    }, { shouldMockEvents: true });
+    const previousScroll = HTMLElement.prototype.scrollIntoView;
+    const scrolled: string[] = [];
+    HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this.dataset.enhancedFloor ?? ""); };
+    try {
+      const { dialog, button, click } = await openReader({ quickSilentBookmark: true, defaultImmersiveReader: true });
+      expect(dialog.dataset.immersiveReader).toBe("true");
+      // Opening directly from floor 1 immediately discovers AI summary capability via background detail metadata.
+      expect(button("AI 话题总结")).toBeTruthy();
+      expect(targets).toEqual([null]);
+      await click(dialog.querySelector<HTMLButtonElement>('[title="楼层导航"]')!);
+      const floor = dialog.querySelector<HTMLInputElement>('[aria-label="楼层号"]')!;
+      await act(async () => {
+        floor.value = "5";
+        floor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      });
+      expect(scrolled.at(-1)).toBe("5");
+      scrolled.length = 0;
+      await click(button("刷新当前话题"));
+      expect(targets).toEqual([null, 5]);
+      expect(scrolled.at(-1)).toBe("5");
+      expect(dialog.querySelector('[title="楼层导航"]')?.textContent).toContain("5 / 12 楼");
+      await click(button("收藏主帖"));
+      expect(saved).toEqual([101]);
+      await click(button("取消收藏主帖"));
+      expect(removed).toEqual([990]);
+      await click(button("AI 话题总结"));
+      expect(dialog.textContent).toContain("摘要内容");
+      const close = dialog.querySelector<HTMLButtonElement>('[aria-label="关闭 AI 话题总结"]')!;
+      await pointerDown(close);
+      expect(close.isConnected).toBe(true);
+      await pointerDown(dialog.querySelector('[data-enhanced-floor="5"]')!);
+      expect(close.isConnected).toBe(false);
+      expect(document.activeElement).toBe(button("AI 话题总结"));
+      await click(button("AI 话题总结"));
+      expect(document.activeElement).toBe(dialog.querySelector('[title="重新获取总结"]'));
+      await click(dialog.querySelector<HTMLButtonElement>('[aria-label="关闭 AI 话题总结"]')!);
+      expect(document.activeElement).toBe(button("AI 话题总结"));
+    } finally {
+      if (previousScroll) HTMLElement.prototype.scrollIntoView = previousScroll;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
   });
 
   // 验证弹窗复用首页楼层导航与右侧滑轨：拖动滑轨松手跳楼、打开弹层、Esc 只关弹层、输入楼层跳转。
